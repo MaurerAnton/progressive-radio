@@ -107,18 +107,20 @@ jobs:
             $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
           }
           if (!$mj) { Write-Error "no libc++.modules.json in llvm-mingw"; exit 1 }
-          Write-Host "found $($mj.FullName)"
-          "PRADIO_MODULES_JSON=$($mj.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $mjPath = ($mj.FullName -replace '\\', '/')
+          Write-Host "found $mjPath"
+          "PRADIO_MODULES_JSON=$mjPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Configure
         shell: pwsh
         run: |
           $root = "$env:USERPROFILE\pradio-toolchain"
-          $mingw = "$root\llvm-mingw\bin"
+          $mingw = ($root + "\llvm-mingw\bin") -replace '\\', '/'
+          $ninja = ($root + "\ninja\ninja.exe") -replace '\\', '/'
           & "$root\cmake\bin\cmake.exe" -S . -B build-windows -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER="$mingw\${{ matrix.target }}-clang.exe" `
-            -DCMAKE_CXX_COMPILER="$mingw\${{ matrix.target }}-clang++.exe" `
-            -DCMAKE_MAKE_PROGRAM="$root\ninja\ninja.exe" `
+            -DCMAKE_C_COMPILER="$mingw/${{ matrix.target }}-clang.exe" `
+            -DCMAKE_CXX_COMPILER="$mingw/${{ matrix.target }}-clang++.exe" `
+            -DCMAKE_MAKE_PROGRAM="$ninja" `
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$env:PRADIO_MODULES_JSON" `
             -DCMAKE_CXX_SCAN_FOR_MODULES=ON `
             -DPRADIO_TESTS=OFF `

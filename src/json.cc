@@ -478,7 +478,7 @@ std::optional<std::string> extract_json_object(std::string_view text) {
     if (block_end == std::string_view::npos) break;
     std::string_view block = text.substr(block_start, block_end - block_start);
     if (const std::size_t nl = block.find('\n'); nl != std::string_view::npos) {
-      const std::string_view header = trim_view(block.substr(0, nl));
+      const std::string_view header = detail::trim_view(block.substr(0, nl));
       // Strip optional language tag (e.g., "json" or "JSON") when present.
       if (header.find('{') == std::string_view::npos && header.find(':') == std::string_view::npos) {
         block = block.substr(nl + 1);

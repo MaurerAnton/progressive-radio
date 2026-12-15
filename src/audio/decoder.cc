@@ -291,7 +291,8 @@ class StreamDecoder {
 
     switch (codec_) {
       case AudioCodec::mp3:
-        mp3_inited_ = (mp3dec_init(&mp3_dec_) == 0);
+        mp3dec_init(&mp3_dec_);
+        mp3_inited_ = true;
         break;
       case AudioCodec::opus:
         opus_ = new OpusState();
@@ -507,7 +508,8 @@ class StreamDecoder {
 
   static void opus_packet_cb(void* ctx, std::span<const std::uint8_t> packet,
                              std::int64_t /*granule_pos*/, bool /*bos*/, bool /*eos*/) {
-    auto* state = static_cast<OpusState*>(ctx);
+    auto* self = static_cast<StreamDecoder*>(ctx);
+    auto* state = self ? self->opus_ : nullptr;
     if (!state || packet.empty()) {
       return;
     }
@@ -571,7 +573,7 @@ class StreamDecoder {
     const std::size_t count = remaining_frames * static_cast<std::size_t>(state->channels);
     chunk.samples.assign(frame.begin() + static_cast<std::ptrdiff_t>(start_idx),
                          frame.begin() + static_cast<std::ptrdiff_t>(start_idx + count));
-    opus_chunks_.push_back(std::move(chunk));
+    self->opus_chunks_.push_back(std::move(chunk));
   }
 
   std::vector<PcmChunk> opus_chunks_;
@@ -581,7 +583,7 @@ class StreamDecoder {
       return;
     }
     opus_chunks_.clear();
-    ogg_parser_.process(opus_, &StreamDecoder::opus_packet_cb);
+    ogg_parser_.process(this, &StreamDecoder::opus_packet_cb);
     if (!opus_chunks_.empty()) {
       out.insert(out.end(),
                  std::make_move_iterator(opus_chunks_.begin()),
@@ -592,7 +594,8 @@ class StreamDecoder {
 
   static void vorbis_packet_cb(void* ctx, std::span<const std::uint8_t> packet,
                                std::int64_t granule_pos, bool /*bos*/, bool eos) {
-    auto* state = static_cast<VorbisState*>(ctx);
+    auto* self = static_cast<StreamDecoder*>(ctx);
+    auto* state = self ? self->vorbis_ : nullptr;
     if (!state || packet.empty()) {
       return;
     }
@@ -644,7 +647,7 @@ class StreamDecoder {
                           static_cast<std::size_t>(c)] = pcm[c][i];
           }
         }
-        vorbis_chunks_.push_back(std::move(chunk));
+        self->vorbis_chunks_.push_back(std::move(chunk));
       }
       vorbis_synthesis_read(&state->dsp, samples);
     }
@@ -657,7 +660,7 @@ class StreamDecoder {
       return;
     }
     vorbis_chunks_.clear();
-    ogg_parser_.process(vorbis_, &StreamDecoder::vorbis_packet_cb);
+    ogg_parser_.process(this, &StreamDecoder::vorbis_packet_cb);
     if (!vorbis_chunks_.empty()) {
       out.insert(out.end(),
                  std::make_move_iterator(vorbis_chunks_.begin()),
