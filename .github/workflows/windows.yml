@@ -49,6 +49,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          if (Test-Path "C:\Program Files\Git\usr\bin") {
+            "C:\Program Files\Git\usr\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           $root = "$env:USERPROFILE\pradio-toolchain"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           $mingw = "$root\llvm-mingw"
@@ -113,6 +117,10 @@ jobs:
       - name: Configure
         shell: pwsh
         run: |
+          # Put Git's modern GNU patch ahead of Strawberry Perl's 2.5.9.
+          if (Test-Path "C:\Program Files\Git\usr\bin") {
+            $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"
+          }
           $root = "$env:USERPROFILE\pradio-toolchain"
           $mingw = ($root + "\llvm-mingw\bin") -replace '\\', '/'
           $ninja = ($root + "\ninja\ninja.exe") -replace '\\', '/'
@@ -123,6 +131,7 @@ jobs:
             -DCMAKE_MAKE_PROGRAM="$ninja" `
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$env:PRADIO_MODULES_JSON" `
             -DCMAKE_CXX_SCAN_FOR_MODULES=ON `
+            -DPRADIO_GL=OFF `
             -DPRADIO_TESTS=OFF `
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
       - name: Build

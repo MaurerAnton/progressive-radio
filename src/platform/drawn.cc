@@ -13,7 +13,9 @@ import std;
 export namespace pradio::platform {
 
 bool gpu_available() {
-#if defined(__ANDROID__)
+#if defined(PRADIO_SOFTWARE_ONLY)
+  return false;
+#elif defined(__ANDROID__)
   return true;
 #else
   if (const char* forced = std::getenv("PRADIO_SOFTWARE");

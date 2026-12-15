@@ -104,6 +104,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" \
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$PRADIO_MODULES_JSON" \
             -DCMAKE_BUILD_RPATH="@executable_path/../Frameworks" \
+            -DPRADIO_GL=OFF \
             -DPRADIO_TESTS=OFF \
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
       - name: Build
