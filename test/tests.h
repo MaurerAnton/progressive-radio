@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Lightweight C++26 module-friendly unit test harness.
+// Included inside the global module fragment before `export module ...;`.
+#ifndef PRADIO_TESTS_H
+#define PRADIO_TESTS_H
+
+#include <cmath>
+#include <cstdio>
+#include <source_location>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace pradio::tests {
+
+inline std::vector<std::string>& failures() {
+  static std::vector<std::string> items;
+  return items;
+}
+
+inline std::size_t& checks() {
+  static std::size_t count = 0;
+  return count;
+}
+
+inline void note_check() { ++checks(); }
+
+inline void failed(std::string_view message,
+                   std::source_location where = std::source_location::current()) {
+  failures().push_back(std::string{where.file_name()} + ":" +
+                       std::to_string(where.line()) + ": " +
+                       std::string{message});
+}
+
+struct test_case {
+  void (*fn)() = nullptr;
+  std::string_view name;
+};
+
+inline std::vector<test_case>& registry() {
+  static std::vector<test_case> items;
+  return items;
+}
+
+struct registrar {
+  registrar(void (*fn)(), std::string_view name) {
+    registry().push_back(test_case{fn, name});
+  }
+};
+
+template <class Left, class Right>
+void expect_cond(bool ok,
+                 std::string_view expr,
+                 const Left&,
+                 const Right&,
+                 std::source_location where = std::source_location::current()) {
+  note_check();
+  if (!ok) failed(expr, where);
+}
+
+inline void expect_near(double lhs,
+                        double rhs,
+                        double eps,
+                        std::string_view expr,
+                        std::source_location where = std::source_location::current()) {
+  note_check();
+  if (!(std::fabs(lhs - rhs) <= eps)) {
+    failed(std::string{expr} + " (lhs=" + std::to_string(lhs) +
+               ", rhs=" + std::to_string(rhs) + ")",
+           where);
+  }
+}
+
+inline int run() {
+  for (const test_case& tc : registry()) {
+    const std::size_t before = failures().size();
+    tc.fn();
+    std::printf("%s %s\n",
+                failures().size() == before ? "PASS" : "FAIL",
+                tc.name.data());
+  }
+  if (!failures().empty()) {
+    std::printf("\n%zu of %zu checks failed:\n", failures().size(), checks());
+    for (const std::string& msg : failures()) {
+      std::printf("  %s\n", msg.c_str());
+    }
+    return 1;
+  }
+  std::printf("\nAll %zu checks passed.\n", checks());
+  return 0;
+}
+
+}  // namespace pradio::tests
+
+#define PRADIO_TEST(group, name)                                                \
+  static void pradio_test_##group##_##name();                                   \
+  static const ::pradio::tests::registrar pradio_reg_##group##_##name{          \
+      &pradio_test_##group##_##name, #group "." #name};                         \
+  static void pradio_test_##group##_##name()
+
+#define EXPECT_TRUE(cond)                                                       \
+  ::pradio::tests::expect_cond(static_cast<bool>(cond), "true: " #cond, (cond), true)
+#define EXPECT_FALSE(cond)                                                      \
+  ::pradio::tests::expect_cond(!static_cast<bool>(cond), "false: " #cond, (cond), false)
+#define EXPECT_EQ(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond((lhs) == (rhs), #lhs " == " #rhs, (lhs), (rhs))
+#define EXPECT_NE(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond(!((lhs) == (rhs)), #lhs " != " #rhs, (lhs), (rhs))
+#define EXPECT_LT(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond((lhs) < (rhs), #lhs " < " #rhs, (lhs), (rhs))
+#define EXPECT_LE(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond((lhs) <= (rhs), #lhs " <= " #rhs, (lhs), (rhs))
+#define EXPECT_GT(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond((lhs) > (rhs), #lhs " > " #rhs, (lhs), (rhs))
+#define EXPECT_GE(lhs, rhs)                                                     \
+  ::pradio::tests::expect_cond((lhs) >= (rhs), #lhs " >= " #rhs, (lhs), (rhs))
+#define EXPECT_NEAR(lhs, rhs, eps)                                              \
+  ::pradio::tests::expect_near(static_cast<double>(lhs),                        \
+                               static_cast<double>(rhs),                        \
+                               static_cast<double>(eps),                        \
+                               #lhs " ~= " #rhs)
+
+#endif

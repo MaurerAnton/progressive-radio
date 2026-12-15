@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Repository hygiene (SPDX, English-only, no template leftovers)
+        run: python3 tools/tidy.py
+      - name: Host-only Android packaging checks
+        run: python3 test/android_apk_test.py
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - id: clang-version
+        name: The compiler's version
+        run: echo "version=$(clang++ --version | head -1 | grep -oE '\+\+[0-9]+' | head -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: build
+          key: check-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'android/abis.json', '.github/workflows/check.yml', '.github/actions/desktop-setup/action.yml') }}-clang-${{ steps.clang-version.outputs.version }}
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DPRADIO_TESTS=ON \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+      - name: Build the C++26 module libraries
+        run: cmake --build build --target pradio_core pradio_net pradio_audio --parallel 4
+      - name: Build and run CTest unit tests
+        run: |
+          cmake --build build --parallel 4
+          ctest --test-dir build --output-on-failure
+      - name: Android packaging checks on host
+        run: python3 test/android_apk_test.py

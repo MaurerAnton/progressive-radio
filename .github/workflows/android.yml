@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: android
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'android/**'
+      - 'cmake/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/android.yml'
+      - '.github/actions/**'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'android/**'
+      - 'cmake/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/android.yml'
+      - '.github/actions/**'
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    concurrency:
+      group: android-${{ github.ref }}-${{ matrix.abi }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - uses: ./.github/actions/android-setup
+        with:
+          abi: ${{ matrix.abi }}
+      - uses: actions/cache@v4
+        with:
+          path: build-android
+          key: android-${{ matrix.abi }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'android/abis.json', '.github/workflows/android.yml') }}
+      - name: Configure
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_TOOLCHAIN_FILE="$HOME/.cache/pradio-android-${{ matrix.abi }}/cmake/target.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} \
+            -DANDROID_PLATFORM=android-28 \
+            -DPRADIO_ANDROID_SDL_DEX_DIR="$HOME/pradio-tools/sdl-dex/build-scripts/native-activity/dex" \
+            -DCME_BUILD_MACHINE_CXX_COMPILER=clang++-23 \
+            -DCME_BUILD_MACHINE_CXX_FLAGS='-stdlib=libc++ -fno-experimental-new-constant-interpreter' \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)" \
+            -DPRADIO_TESTS=OFF
+      - name: Build
+        run: cmake --build build-android --target progressive-radio -- -k 0
+      - name: Nothing packaged before
+        run: |
+          rm -f build-android/progressive-radio-*-${{ matrix.abi }}.apk \
+                build-android/progressive-radio-*-${{ matrix.abi }}-unsigned.apk
+          rm -rf build-android/apk
+      - name: Package APKs (stripped + debug, signed + unsigned)
+        run: cmake --build build-android --target progressive-radio-apk-out -- -k 0
+      - name: Verify APK contents, alignment, manifest and signature
+        run: |
+          set -euo pipefail
+          signed="$(ls build-android/progressive-radio-*-${{ matrix.abi }}.apk | head -1)"
+          unsigned="$(ls build-android/progressive-radio-*-${{ matrix.abi }}-unsigned.apk | head -1)"
+          debug_signed="build-android/apk/debug/progressive-radio-test-signed.apk"
+          debug_unsigned="build-android/apk/debug/progressive-radio-unsigned.apk"
+          test -f "$signed"
+          test -f "$unsigned"
+          test -f "$debug_signed"
+          test -f "$debug_unsigned"
+          echo "== signed stripped APK: $signed =="
+          unzip -l "$signed"
+          zipalign -c 4 "$signed"
+          zipalign -c 4 "$unsigned"
+          zipalign -c 4 "$debug_signed"
+          zipalign -c 4 "$debug_unsigned"
+          java -jar "$HOME/.cache/pradio-android-${{ matrix.abi }}/tools/apksigner.jar" verify \
+            --min-sdk-version 28 "$signed"
+          java -jar "$HOME/.cache/pradio-android-${{ matrix.abi }}/tools/apksigner.jar" verify \
+            --min-sdk-version 28 "$debug_signed"
+          dexdump -f "$signed" >/dev/null 2>&1 || unzip -p "$signed" classes.dex | head -c 4
+          # Verify debuggable differs between variants.
+          aapt2 dump xmltree --file AndroidManifest.xml "$signed" > /tmp/manifest-stripped.txt
+          aapt2 dump xmltree --file AndroidManifest.xml "$debug_signed" > /tmp/manifest-debug.txt
+          grep -q "org.progressiveradio.app" /tmp/manifest-stripped.txt
+          grep -q "progressive-radio" /tmp/manifest-stripped.txt
+          ! grep -q "android:debuggable" /tmp/manifest-stripped.txt
+          grep -q "android:debuggable" /tmp/manifest-debug.txt
+          python3 test/android_apk_test.py
+      - name: Upload signed stripped APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-${{ matrix.abi }}-apk
+          path: |
+            build-android/progressive-radio-*-${{ matrix.abi }}.apk
+            build-android/progressive-radio-*-${{ matrix.abi }}-unsigned.apk
+          if-no-files-found: error
+      - name: Upload debug APK and library
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-${{ matrix.abi }}-debug
+          path: |
+            build-android/apk/debug/progressive-radio-test-signed.apk
+            build-android/apk/debug/progressive-radio-unsigned.apk
+            build-android/libprogressive-radio.so
+          if-no-files-found: error

@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Setup -- clang 23, CMake 4.4.4, Ninja, gn
+
+description: >-
+  The toolchain a Linux desktop or web build of progressive-radio needs:
+  clang 23 with its libc++ (for `import std`), CMake 4.4.4, Ninja, gn for
+  Skia, windowing/audio development packages, and swap. Works on both
+  x86_64 and aarch64 runners.
+
+inputs:
+  llvm:
+    description: LLVM major version
+    required: false
+    default: '23'
+
+runs:
+  using: composite
+  steps:
+    - name: clang 23
+      shell: bash
+      run: |
+        set -euo pipefail
+        codename="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-noble}")"
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+          | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+        echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${{ inputs.llvm }} main" \
+          | sudo tee /etc/apt/sources.list.d/llvm${{ inputs.llvm }}.list
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          clang-${{ inputs.llvm }} lld-${{ inputs.llvm }} \
+          libc++-${{ inputs.llvm }}-dev libc++abi-${{ inputs.llvm }}-dev \
+          llvm-${{ inputs.llvm }} ninja-build python3 python3-pil \
+          pkg-config meson perl curl gnupg lsb-release \
+          software-properties-common zstd
+        # Replace the runner's clang links so every step finds LLVM 23.
+        sudo rm -f /usr/bin/clang /usr/bin/clang++ /usr/bin/llvm-config /usr/bin/clang-scan-deps
+        for tool in clang clang++ llvm-config clang-scan-deps; do
+          sudo ln -sf "/usr/lib/llvm-${{ inputs.llvm }}/bin/${tool}" "/usr/bin/${tool}"
+        done
+        sudo mkdir -p /lib/share/libc++
+        sudo ln -sfn "/usr/lib/llvm-${{ inputs.llvm }}/share/libc++/v1" /lib/share/libc++/v1
+        clang++ --version
+
+    - name: Window, audio and TLS headers
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+          libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev \
+          libgl1-mesa-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+          libssl-dev libnice-dev xorg-dev wayland-protocols nasm
+
+    - name: Cached toolchain downloads
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/pradio-toolchain
+        key: toolchain-${{ runner.arch }}-cmake-4.4.4-gn
+
+    - name: CMake 4.4.4
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd /tmp
+        case "$(uname -m)" in
+          x86_64) machine=x86_64 ;;
+          aarch64) machine=aarch64 ;;
+          *) echo "no CMake is kept for $(uname -m)"; exit 1 ;;
+        esac
+        kept="$HOME/.cache/pradio-toolchain"
+        mkdir -p "$kept"
+        if [ ! -x "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" ]; then
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+            -o cmake.tar.gz \
+            "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-linux-${machine}.tar.gz"
+          tar xzf cmake.tar.gz -C "$kept"
+        fi
+        sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" /usr/local/bin/cmake
+        sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/ctest" /usr/local/bin/ctest
+
+    - name: gn
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd /tmp
+        case "$(uname -m)" in
+          x86_64) machine=linux-amd64 ;;
+          aarch64) machine=linux-arm64 ;;
+          *) echo "no gn is kept for $(uname -m)"; exit 1 ;;
+        esac
+        kept="$HOME/.cache/pradio-toolchain"
+        mkdir -p "$kept"
+        if [ ! -x "$kept/gn-${machine}" ]; then
+          curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+            -o gn.zip "https://chrome-infra-packages.appspot.com/dl/gn/gn/${machine}/+/latest"
+          python3 -c "import zipfile; zipfile.ZipFile('gn.zip').extract('gn', 'gn-unpacked')"
+          install -m 755 gn-unpacked/gn "$kept/gn-${machine}"
+        fi
+        sudo ln -sf "$kept/gn-${machine}" /usr/local/bin/gn
+        gn --version
+
+    - name: Memory for template-heavy links
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${PRADIO_MEMORY_DONE:-0}" != "1" ]; then
+          PRADIO_SWAP_GB="${PRADIO_SWAP_GB:-32}" bash "$GITHUB_WORKSPACE/.github/scripts/memory.sh"
+          echo "PRADIO_MEMORY_DONE=1" >> "$GITHUB_ENV"
+        fi
+
+    - name: Say the toolchain
+      shell: bash
+      run: |
+        clang++ --version
+        cmake --version
+        ninja --version
+        gn --version

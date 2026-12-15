@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+export module pradio.app.requests;
+
+import std;
+import pradio.core;
+
+export namespace pradio::app {
+
+namespace req {
+
+struct PlayStation {
+  std::string station_id;
+  bool manual = true;
+};
+
+struct PlayDirectStation {
+  Station station;
+  bool add_to_active_folder = false;
+};
+
+struct StopPlayback {};
+struct ToggleMute {};
+struct SetVolume {
+  double volume = 0.85;
+};
+
+struct SelectTab {
+  NavTab tab = NavTab::now_playing;
+};
+
+struct SelectFolder {
+  std::string folder_id;
+};
+
+struct CreateFolder {
+  std::string name;
+};
+
+struct DeleteFolder {
+  std::string folder_id;
+};
+
+struct SetActiveSwitchFolder {
+  std::string folder_id;
+};
+
+struct AddStationToFolder {
+  Station station;
+  std::string folder_id;
+};
+
+struct RemoveStationFromFolder {
+  std::string station_id;
+  std::string folder_id;
+};
+
+struct AddCustomStation {
+  std::string name;
+  std::string stream_url;
+  std::string folder_id;
+};
+
+struct SearchDirectory {
+  std::string query;
+  std::string tag;
+  std::string country;
+};
+
+struct LoadTopVoted {};
+struct LoadTopClicked {};
+
+struct SetUniquenessMode {
+  UniquenessMode mode = UniquenessMode::algorithmic;
+};
+
+struct ToggleAutoSwitch {
+  bool enabled = false;
+};
+
+struct ForceUniquenessCheck {};
+struct SwitchToNextUnique {};
+struct MarkCurrentAsHeard {};
+struct TogglePinCurrentTrack {};
+struct ClearFingerprintVault {};
+struct SaveFingerprintVault {};
+
+struct ToggleTts {
+  bool enabled = false;
+};
+
+struct AnnounceNow {};
+
+struct SetSleepTimer {
+  std::int32_t minutes = 0;
+};
+
+struct SetThemeMode {
+  ThemeMode mode = ThemeMode::dark;
+};
+
+struct SetSeedPreset {
+  std::int32_t preset_index = 0;
+};
+
+struct SetPaletteStyle {
+  PaletteStyle style = PaletteStyle::tonal_spot;
+};
+
+struct SetUiScale {
+  std::int32_t percent = 100;
+};
+
+struct ToggleVisualizer {
+  bool enabled = true;
+};
+
+struct ToggleReducedMotion {
+  bool enabled = false;
+};
+
+struct UpdateAudioConfig {
+  AudioConfig config;
+};
+
+struct UpdateUniquenessConfig {
+  UniquenessConfig config;
+};
+
+struct UpdateLlmConfig {
+  LlmConfig config;
+};
+
+struct UpdateTtsConfig {
+  TtsConfig config;
+};
+
+struct SelectSettingsSection {
+  std::int32_t section = 0;
+};
+
+struct ImportPlaylistDialog {};
+struct ExportPlaylistDialog {};
+struct ResetSettings {};
+struct DismissToast {};
+
+}  // namespace req
+
+using Request = std::variant<
+    req::PlayStation,
+    req::PlayDirectStation,
+    req::StopPlayback,
+    req::ToggleMute,
+    req::SetVolume,
+    req::SelectTab,
+    req::SelectFolder,
+    req::CreateFolder,
+    req::DeleteFolder,
+    req::SetActiveSwitchFolder,
+    req::AddStationToFolder,
+    req::RemoveStationFromFolder,
+    req::AddCustomStation,
+    req::SearchDirectory,
+    req::LoadTopVoted,
+    req::LoadTopClicked,
+    req::SetUniquenessMode,
+    req::ToggleAutoSwitch,
+    req::ForceUniquenessCheck,
+    req::SwitchToNextUnique,
+    req::MarkCurrentAsHeard,
+    req::TogglePinCurrentTrack,
+    req::ClearFingerprintVault,
+    req::SaveFingerprintVault,
+    req::ToggleTts,
+    req::AnnounceNow,
+    req::SetSleepTimer,
+    req::SetThemeMode,
+    req::SetSeedPreset,
+    req::SetPaletteStyle,
+    req::SetUiScale,
+    req::ToggleVisualizer,
+    req::ToggleReducedMotion,
+    req::UpdateAudioConfig,
+    req::UpdateUniquenessConfig,
+    req::UpdateLlmConfig,
+    req::UpdateTtsConfig,
+    req::SelectSettingsSection,
+    req::ImportPlaylistDialog,
+    req::ExportPlaylistDialog,
+    req::ResetSettings,
+    req::DismissToast>;
+
+class RequestQueue {
+public:
+  void push(Request r) {
+    std::scoped_lock lock(mu_);
+    items_.push_back(std::move(r));
+  }
+
+  [[nodiscard]] std::vector<Request> drain() {
+    std::scoped_lock lock(mu_);
+    std::vector<Request> out;
+    out.swap(items_);
+    return out;
+  }
+
+  [[nodiscard]] bool empty() const {
+    std::scoped_lock lock(mu_);
+    return items_.empty();
+  }
+
+private:
+  mutable std::mutex mu_;
+  std::vector<Request> items_;
+};
+
+}  // namespace pradio::app

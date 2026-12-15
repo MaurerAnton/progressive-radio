@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Web (Emscripten) RadioEngine overlay using HTMLAudioElement + WebAudio.
+module;
+
+#include <emscripten.h>
+
+export module pradio.audio.engine;
+
+import std;
+import pradio.core;
+
+export namespace pradio::audio {
+
+using PcmTapFn = void (*)(std::span<const float> interleaved, std::int32_t sample_rate,
+                          std::int32_t channels, void* user);
+using MetaCallbackFn = void (*)(const TrackMeta& meta, void* user);
+using StateCallbackFn = void (*)(PlaybackState state, std::string_view detail, void* user);
+
+EM_JS(void, pradio_web_play, (const char* url, const char* name), {
+  if (!window.__pradioAudio) {
+    const audio = new Audio();
+    audio.crossOrigin = "anonymous";
+    audio.preload = "none";
+    window.__pradioAudio = audio;
+    window.__pradioGain = 0.85;
+    window.__pradioMuted = false;
+    window.__pradioDuck = false;
+    window.__pradioDuckRatio = 0.22;
+    audio.addEventListener("playing", () => {
+      if (Module.pradio_web_on_state) {
+        Module.pradio_web_on_state(3, "Streaming");
+      }
+    });
+    audio.addEventListener("waiting", () => {
+      if (Module.pradio_web_on_state) {
+        Module.pradio_web_on_state(2, "Buffering");
+      }
+    });
+    audio.addEventListener("error", () => {
+      if (Module.pradio_web_on_state) {
+        Module.pradio_web_on_state(4, "Playback error");
+      }
+    });
+  }
+  const audio = window.__pradioAudio;
+  const stationName = name ? UTF8ToString(name) : "";
+  audio.pause();
+  audio.src = UTF8ToString(url);
+  audio.volume = window.__pradioMuted ? 0 : Math.min(1, window.__pradioGain * (window.__pradioDuck ? window.__pradioDuckRatio : 1));
+  if (Module.pradio_web_on_state) {
+    Module.pradio_web_on_state(1, "Connecting to " + stationName);
+  }
+  audio.play().catch(() => {
+    if (Module.pradio_web_on_state) {
+      Module.pradio_web_on_state(4, "Autoplay or stream blocked");
+    }
+  });
+});
+
+EM_JS(void, pradio_web_stop, (), {
+  if (window.__pradioAudio) {
+    window.__pradioAudio.pause();
+    window.__pradioAudio.removeAttribute("src");
+    window.__pradioAudio.load();
+  }
+  if (Module.pradio_web_on_state) {
+    Module.pradio_web_on_state(0, "Stopped");
+  }
+});
+
+EM_JS(void, pradio_web_set_volume, (float vol, int muted), {
+  window.__pradioGain = vol;
+  window.__pradioMuted = !!muted;
+  if (window.__pradioAudio) {
+    window.__pradioAudio.volume = window.__pradioMuted
+        ? 0
+        : Math.min(1, window.__pradioGain * (window.__pradioDuck ? window.__pradioDuckRatio : 1));
+  }
+});
+
+EM_JS(void, pradio_web_set_ducking, (int active, float ratio), {
+  window.__pradioDuck = !!active;
+  window.__pradioDuckRatio = ratio;
+  if (window.__pradioAudio) {
+    window.__pradioAudio.volume = window.__pradioMuted
+        ? 0
+        : Math.min(1, window.__pradioGain * (window.__pradioDuck ? window.__pradioDuckRatio : 1));
+  }
+});
+
+class RadioEngine {
+ public:
+  RadioEngine() = default;
+  ~RadioEngine() { shutdown(); }
+
+  RadioEngine(const RadioEngine&) = delete;
+  RadioEngine& operator=(const RadioEngine&) = delete;
+
+  bool init_output() {
+    output_initialized_ = true;
+    return true;
+  }
+
+  void shutdown() {
+    pradio_web_stop();
+    state_ = PlaybackState::stopped;
+    {
+      std::lock_guard<std::mutex> lock(status_mu_);
+      status_detail_ = "Stopped";
+    }
+  }
+
+  void play(const Station& station) {
+    if (!output_initialized_) {
+      init_output();
+    }
+    active_codec_.store(AudioCodec::unknown, std::memory_order_release);
+    set_state(PlaybackState::connecting, "Connecting to " + station.name);
+    pradio_web_play(station.stream_url.c_str(), station.name.c_str());
+  }
+
+  void stop() {
+    pradio_web_stop();
+    active_codec_.store(AudioCodec::unknown, std::memory_order_release);
+    set_state(PlaybackState::stopped, "Stopped");
+  }
+
+  void set_volume(float vol) {
+    volume_ = std::clamp(vol, 0.0f, 1.5f);
+    pradio_web_set_volume(volume_, muted_ ? 1 : 0);
+  }
+
+  void set_muted(bool muted) {
+    muted_ = muted;
+    pradio_web_set_volume(volume_, muted_ ? 1 : 0);
+  }
+
+  void set_ducking(bool active, float duck_ratio) {
+    duck_active_ = active;
+    duck_ratio_ = std::clamp(duck_ratio, 0.0f, 1.0f);
+    pradio_web_set_ducking(duck_active_ ? 1 : 0, duck_ratio_);
+  }
+
+  void push_announcer_pcm(std::span<const float>, std::int32_t, std::int32_t) {
+    // Browser HTMLAudioElement handles radio playback; announcer audio uses browser TTS.
+  }
+
+  void clear_announcer_audio() {}
+
+  void set_callbacks(PcmTapFn tap, MetaCallbackFn meta, StateCallbackFn state, void* user) {
+    std::lock_guard<std::mutex> lock(cb_mu_);
+    tap_fn_ = tap;
+    meta_fn_ = meta;
+    state_fn_ = state;
+    cb_user_ = user;
+  }
+
+  PlaybackState state() const noexcept { return state_.load(std::memory_order_acquire); }
+
+  std::string status_detail() const {
+    std::lock_guard<std::mutex> lock(status_mu_);
+    return status_detail_;
+  }
+
+  AudioCodec active_codec() const noexcept { return active_codec_.load(std::memory_order_acquire); }
+
+ private:
+  void set_state(PlaybackState s, std::string_view detail) {
+    state_.store(s, std::memory_order_release);
+    std::string copy(detail);
+    {
+      std::lock_guard<std::mutex> lock(status_mu_);
+      status_detail_ = copy;
+    }
+    StateCallbackFn fn = nullptr;
+    void* user = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(cb_mu_);
+      fn = state_fn_;
+      user = cb_user_;
+    }
+    if (fn) {
+      fn(s, copy, user);
+    }
+  }
+
+  std::atomic<PlaybackState> state_{PlaybackState::stopped};
+  std::atomic<AudioCodec> active_codec_{AudioCodec::unknown};
+  bool output_initialized_ = false;
+  float volume_ = 0.85f;
+  bool muted_ = false;
+  bool duck_active_ = false;
+  float duck_ratio_ = 0.22f;
+
+  mutable std::mutex status_mu_;
+  std::string status_detail_ = "Idle";
+
+  std::mutex cb_mu_;
+  PcmTapFn tap_fn_ = nullptr;
+  MetaCallbackFn meta_fn_ = nullptr;
+  StateCallbackFn state_fn_ = nullptr;
+  void* cb_user_ = nullptr;
+};
+
+}  // namespace pradio::audio

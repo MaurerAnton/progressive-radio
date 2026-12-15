@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# Windows builds use the llvm-mingw distribution (clang 23 + libc++ headers,
+# static/shared libs and libc++.modules.json) with CMake 4.4.4 and Ninja.
+# Both x86_64 and arm64 packages contain the full toolchain, with target
+# wrappers named <triple>-clang++ and Windows-hosted llvm tools.
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs: windows-2025
+            pkg: llvm-mingw-20261202-ucrt-x86_64.zip
+            target: x86_64-w64-mingw32
+            cmake_zip: cmake-4.4.4-windows-x86_64.zip
+          - arch: arm64
+            runs: windows-11-arm
+            pkg: llvm-mingw-20261202-ucrt-aarch64.zip
+            target: aarch64-w64-mingw32
+            cmake_zip: cmake-4.4.4-windows-arm64.zip
+    name: windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cached toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~\pradio-toolchain
+          key: toolchain-windows-${{ matrix.arch }}-llvm-mingw-20261202-cmake-4.4.4
+      - name: Install llvm-mingw, CMake 4.4.4 and Ninja
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:USERPROFILE\pradio-toolchain"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $mingw = "$root\llvm-mingw"
+          if (!(Test-Path "$mingw\bin\clang++.exe")) {
+            $zip = "$root\${{ matrix.pkg }}"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $zip "https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/${{ matrix.pkg }}"
+            7z x -y -o"$root\mingw-unpack" $zip | Out-Null
+            $inner = Get-ChildItem "$root\mingw-unpack" -Directory | Select-Object -First 1
+            Move-Item $inner.FullName $mingw
+          }
+          $cmake = "$root\cmake"
+          if (!(Test-Path "$cmake\bin\cmake.exe")) {
+            $zip = "$root\${{ matrix.cmake_zip }}"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $zip "https://github.com/Kitware/CMake/releases/download/v4.4.4/${{ matrix.cmake_zip }}"
+            7z x -y -o"$root\cmake-unpack" $zip | Out-Null
+            $inner = Get-ChildItem "$root\cmake-unpack" -Directory | Select-Object -First 1
+            Move-Item $inner.FullName $cmake
+          }
+          $ninja = "$root\ninja"
+          New-Item -ItemType Directory -Force -Path $ninja | Out-Null
+          if (!(Test-Path "$ninja\ninja.exe")) {
+            $nzip = "$env:USERPROFILE\pradio-toolchain\ninja-win.zip"
+            if ('${{ matrix.arch }}' -eq 'arm64') {
+              $nurl = 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-winarm64.zip'
+            } else {
+              $nurl = 'https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip'
+            }
+            curl.exe -fsSL --retry 5 --retry-delay 10 -o $nzip $nurl
+            7z x -y -o"$ninja" $nzip | Out-Null
+          }
+          $gn = "$root\gn"
+          New-Item -ItemType Directory -Force -Path $gn | Out-Null
+          if (!(Test-Path "$gn\gn.exe")) {
+            $gzip = "$root\gn.zip"
+            curl.exe -fsSL --retry 5 --retry-delay 10 `
+              -o $gzip "https://chrome-infra-packages.appspot.com/dl/gn/gn/windows-amd64/+/latest"
+            7z x -y -o"$gn" $gzip | Out-Null
+          }
+          "$mingw\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cmake\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$ninja" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$gn" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$mingw\bin\${{ matrix.target }}-clang++.exe" --version
+          & "$cmake\bin\cmake.exe" --version
+          & "$ninja\ninja.exe" --version
+      - name: Find libc++.modules.json
+        shell: pwsh
+        run: |
+          $root = "$env:USERPROFILE\pradio-toolchain"
+          $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" |
+            Where-Object { $_.FullName -like '*${{ matrix.arch }}-w64*' -or $_.FullName -like '*${{ matrix.target }}*' } |
+            Select-Object -First 1
+          if (!$mj) {
+            $mj = Get-ChildItem "$root\llvm-mingw" -Recurse -Filter "libc++.modules.json" | Select-Object -First 1
+          }
+          if (!$mj) { Write-Error "no libc++.modules.json in llvm-mingw"; exit 1 }
+          Write-Host "found $($mj.FullName)"
+          "PRADIO_MODULES_JSON=$($mj.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Configure
+        shell: pwsh
+        run: |
+          $root = "$env:USERPROFILE\pradio-toolchain"
+          $mingw = "$root\llvm-mingw\bin"
+          & "$mingw\cmake.exe" -S . -B build-windows -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER="$mingw\${{ matrix.target }}-clang.exe" `
+            -DCMAKE_CXX_COMPILER="$mingw\${{ matrix.target }}-clang++.exe" `
+            -DCMAKE_MAKE_PROGRAM="$root\ninja\ninja.exe" `
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$env:PRADIO_MODULES_JSON" `
+            -DCMAKE_CXX_SCAN_FOR_MODULES=ON `
+            -DPRADIO_TESTS=OFF `
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+      - name: Build
+        shell: pwsh
+        run: |
+          $root = "$env:USERPROFILE\pradio-toolchain"
+          & "$root\llvm-mingw\bin\cmake.exe" --build build-windows --target progressive-radio --parallel 4 -- -k 0
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $staging = "dist-windows\progressive-radio-windows-${{ matrix.arch }}"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          Copy-Item build-windows\progressive-radio.exe $staging\
+          $root = "$env:USERPROFILE\pradio-toolchain"
+          # Carry llvm-mingw runtime DLLs when the build links shared libc++.
+          $targetRoot = Get-ChildItem "$root\llvm-mingw" -Directory -Filter "${{ matrix.target }}" | Select-Object -First 1
+          if ($targetRoot) {
+            Get-ChildItem $targetRoot.FullName -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ }
+          }
+          Get-ChildItem build-windows -Recurse -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ -ErrorAction SilentlyContinue }
+          Copy-Item LICENSE "$staging\LICENSE"
+          New-Item -ItemType Directory -Force -Path "$staging\fonts" | Out-Null
+          Copy-Item fonts\OpenSans-Regular.ttf,fonts\OpenSans-SemiBold.ttf "$staging\fonts\" -ErrorAction SilentlyContinue
+          Copy-Item fonts\OFL "$staging\fonts\OFL" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$staging\*" -DestinationPath "dist-windows\progressive-radio-windows-${{ matrix.arch }}.zip" -Force
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-windows-${{ matrix.arch }}
+          path: dist-windows/progressive-radio-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error

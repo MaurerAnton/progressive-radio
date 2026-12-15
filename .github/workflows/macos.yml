@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: macos
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# macOS builds use Homebrew's LLVM 23 (which ships libc++ headers and the
+# std module sources/libc++.modules.json), CMake 4.4.4 from Kitware, Ninja,
+# and gn from Chromium's package store.
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runs: macos-15
+            gn_arch: mac-arm64
+          - arch: x86_64
+            runs: macos-15-intel
+            gn_arch: mac-amd64
+    name: macos (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cached toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pradio-toolchain
+          key: toolchain-macos-${{ matrix.arch }}-cmake-4.4.4-gn
+      - name: Install LLVM 23, CMake 4.4.4, Ninja and gn
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm ninja || true
+          llvm="$(brew --prefix llvm)"
+          mkdir -p "$HOME/.cache/pradio-toolchain"
+          cmake_dir="$HOME/.cache/pradio-toolchain/cmake-4.4.4-macos-universal"
+          if [ ! -x "$cmake_dir/CMake.app/Contents/bin/cmake" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pradio-toolchain/cmake.tar.gz" \
+              "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-macos-universal.tar.gz"
+            tar xzf "$HOME/.cache/pradio-toolchain/cmake.tar.gz" \
+              -C "$HOME/.cache/pradio-toolchain"
+          fi
+          cmake_bin="$cmake_dir/CMake.app/Contents/bin"
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "$cmake_bin" >> "$GITHUB_PATH"
+          gn="$HOME/.cache/pradio-toolchain/gn-${{ matrix.gn_arch }}"
+          if [ ! -x "$gn" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pradio-toolchain/gn.zip" \
+              "https://chrome-infra-packages.appspot.com/dl/gn/gn/${{ matrix.gn_arch }}/+/latest"
+            python3 -c "import zipfile; zipfile.ZipFile('$HOME/.cache/pradio-toolchain/gn.zip').extract('gn', '$HOME/.cache/pradio-toolchain/gn-unpacked')"
+            install -m 755 "$HOME/.cache/pradio-toolchain/gn-unpacked/gn" "$gn"
+          fi
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$gn" /usr/local/bin/gn
+          "$llvm/bin/clang++" --version
+          "$cmake_bin/cmake" --version
+          ninja --version
+          gn --version
+      - name: Find libc++.modules.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$(brew --prefix llvm)"
+          json="$(find "$llvm" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          if [ -z "$json" ]; then
+            echo "::error::no libc++.modules.json in Homebrew llvm"
+            exit 1
+          fi
+          echo "found $json"
+          echo "PRADIO_MODULES_JSON=$json" >> "$GITHUB_ENV"
+          echo "PRADIO_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PRADIO_LLVM_PREFIX"
+          cmake -S . -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -nostdinc++ -isystem $llvm/include/c++/v1" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$PRADIO_MODULES_JSON" \
+            -DCMAKE_BUILD_RPATH="@executable_path/../Frameworks" \
+            -DPRADIO_TESTS=OFF \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+      - name: Build
+        shell: bash
+        run: cmake --build build-macos --target progressive-radio --parallel 4
+      - name: Package .app bundle and tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          name="progressive-radio-${version}-${commit}-macos-${{ matrix.arch }}"
+          app="build-macos/${name}/progressive-radio.app"
+          rm -rf "build-macos/${name}"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/fonts"
+          install -m 755 build-macos/progressive-radio "$app/Contents/MacOS/progressive-radio"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Progressive Radio</string>
+            <key>CFBundleDisplayName</key><string>Progressive Radio</string>
+            <key>CFBundleIdentifier</key><string>org.progressiveradio.app</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleExecutable</key><string>progressive-radio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          cp fonts/OFL "$app/Contents/Resources/fonts/OFL" 2>/dev/null || true
+          cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            "$app/Contents/Resources/fonts/" 2>/dev/null || true
+          tar -czf "build-macos/${name}.tar.gz" -C "build-macos/${name}" progressive-radio.app
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-macos-${{ matrix.arch }}
+          path: build-macos/progressive-radio-*-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error

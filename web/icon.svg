@@ -1,0 +1,19 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1A237E"/>
+      <stop offset="100%" stop-color="#00695C"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#80CBC4"/>
+      <stop offset="100%" stop-color="#B3E5FC"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <circle cx="256" cy="284" r="136" fill="none" stroke="url(#accent)" stroke-width="22" stroke-opacity="0.30"/>
+  <path d="M148 212 A136 136 0 0 1 364 212" fill="none" stroke="url(#accent)" stroke-width="24" stroke-linecap="round"/>
+  <path d="M188 242 A86 86 0 0 1 324 242" fill="none" stroke="#E0F2F1" stroke-width="24" stroke-linecap="round"/>
+  <circle cx="256" cy="296" r="46" fill="#E0F2F1"/>
+  <polygon points="244,274 282,296 244,318" fill="#0F2C4C"/>
+</svg>

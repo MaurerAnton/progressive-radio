@@ -1,0 +1,814 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// pradio.json: knot-backed JSON serialization/deserialization and helpers.
+export module pradio.json;
+
+import std;
+import knot;
+import pradio.core;
+
+export namespace pradio::json {
+
+std::string escape_json_string(std::string_view input);
+std::optional<std::string> extract_json_object(std::string_view text);
+
+std::string serialize_settings(const AppSettings& settings);
+std::expected<AppSettings, std::string> parse_settings(std::string_view text);
+
+std::string serialize_library(const LibraryState& library);
+std::expected<LibraryState, std::string> parse_library(std::string_view text);
+
+std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(std::string_view text);
+std::expected<std::vector<std::string>, std::string> parse_radio_browser_servers(std::string_view text);
+
+}  // namespace pradio::json
+
+namespace pradio::json::detail {
+
+struct audio_doc {
+  double volume = 0.85;
+  bool muted = false;
+  std::int32_t buffer_ms = 600;
+  std::int32_t sleep_timer_minutes = 0;
+  bool sleep_fade_out = true;
+  bool auto_reconnect = true;
+};
+consteval auto json_schema(knot::type<audio_doc>) { return knot::schema<audio_doc>(); }
+
+struct uniqueness_doc {
+  std::string mode = "algorithmic";
+  bool auto_switch_enabled = false;
+  std::string active_folder_id = "default";
+  std::int32_t check_interval_sec = 30;
+  double novelty_threshold = 0.68;
+  double hysteresis_margin = 0.12;
+  std::int32_t min_listen_sec = 25;
+  std::int32_t switch_cooldown_sec = 120;
+  std::int32_t recent_ban_sec = 600;
+  std::int32_t confirm_checks = 2;
+  bool background_probe_enabled = true;
+  std::int32_t probe_audio_sec = 6;
+  std::int32_t probe_interval_sec = 60;
+  bool data_saver_mode = false;
+  std::int32_t max_fingerprint_blocks = 8000;
+  bool persist_fingerprints = true;
+  std::vector<std::string> ad_keywords;
+};
+consteval auto json_schema(knot::type<uniqueness_doc>) { return knot::schema<uniqueness_doc>(); }
+
+struct llm_doc {
+  std::string provider = "openai_compatible";
+  std::string base_url = "https://api.openai.com/v1";
+  std::string api_key;
+  std::string model = "gpt-4o-mini";
+  std::string system_prompt_override;
+  std::map<std::string, std::string> custom_headers;
+  double temperature = 0.2;
+  std::int32_t max_tokens = 256;
+  std::int32_t timeout_ms = 12000;
+  std::int32_t min_interval_sec = 45;
+  std::int32_t max_requests_per_hour = 30;
+  std::int32_t max_requests_per_day = 200;
+};
+consteval auto json_schema(knot::type<llm_doc>) { return knot::schema<llm_doc>(); }
+
+struct tts_doc {
+  bool enabled = false;
+  std::string backend = "system";
+  bool announce_station = true;
+  bool announce_track = true;
+  std::string station_template = "Now playing {station}";
+  std::string track_template = "{station}: {title}";
+  double volume = 0.9;
+  double rate = 1.0;
+  double duck_ratio = 0.22;
+  std::int32_t debounce_ms = 2500;
+  std::int32_t min_gap_ms = 3000;
+  bool quiet_hours_enabled = false;
+  std::string quiet_start = "23:00";
+  std::string quiet_end = "07:00";
+  std::string remote_base_url = "https://api.openai.com/v1";
+  std::string remote_api_key;
+  std::string remote_model = "tts-1";
+  std::string remote_voice = "alloy";
+};
+consteval auto json_schema(knot::type<tts_doc>) { return knot::schema<tts_doc>(); }
+
+struct appearance_doc {
+  std::string theme_mode = "dark";
+  std::string palette_style = "tonal_spot";
+  std::int32_t seed_preset = 0;
+  std::int32_t ui_scale_percent = 100;
+  bool reduced_motion = false;
+  bool show_visualizer = true;
+};
+consteval auto json_schema(knot::type<appearance_doc>) { return knot::schema<appearance_doc>(); }
+
+struct settings_doc {
+  audio_doc audio;
+  uniqueness_doc uniqueness;
+  llm_doc llm;
+  tts_doc tts;
+  appearance_doc appearance;
+  std::string last_station_id;
+  std::string directory_mirror;
+};
+consteval auto json_schema(knot::type<settings_doc>) { return knot::schema<settings_doc>(); }
+
+struct audio_read_doc {
+  std::optional<double> volume;
+  std::optional<bool> muted;
+  std::optional<std::int32_t> buffer_ms;
+  std::optional<std::int32_t> sleep_timer_minutes;
+  std::optional<bool> sleep_fade_out;
+  std::optional<bool> auto_reconnect;
+};
+consteval auto json_schema(knot::type<audio_read_doc>) { return knot::schema<audio_read_doc>(); }
+
+struct uniqueness_read_doc {
+  std::optional<std::string> mode;
+  std::optional<bool> auto_switch_enabled;
+  std::optional<std::string> active_folder_id;
+  std::optional<std::int32_t> check_interval_sec;
+  std::optional<double> novelty_threshold;
+  std::optional<double> hysteresis_margin;
+  std::optional<std::int32_t> min_listen_sec;
+  std::optional<std::int32_t> switch_cooldown_sec;
+  std::optional<std::int32_t> recent_ban_sec;
+  std::optional<std::int32_t> confirm_checks;
+  std::optional<bool> background_probe_enabled;
+  std::optional<std::int32_t> probe_audio_sec;
+  std::optional<std::int32_t> probe_interval_sec;
+  std::optional<bool> data_saver_mode;
+  std::optional<std::int32_t> max_fingerprint_blocks;
+  std::optional<bool> persist_fingerprints;
+  std::optional<std::vector<std::string>> ad_keywords;
+};
+consteval auto json_schema(knot::type<uniqueness_read_doc>) { return knot::schema<uniqueness_read_doc>(); }
+
+struct llm_read_doc {
+  std::optional<std::string> provider;
+  std::optional<std::string> base_url;
+  std::optional<std::string> api_key;
+  std::optional<std::string> model;
+  std::optional<std::string> system_prompt_override;
+  std::optional<std::map<std::string, std::string>> custom_headers;
+  std::optional<double> temperature;
+  std::optional<std::int32_t> max_tokens;
+  std::optional<std::int32_t> timeout_ms;
+  std::optional<std::int32_t> min_interval_sec;
+  std::optional<std::int32_t> max_requests_per_hour;
+  std::optional<std::int32_t> max_requests_per_day;
+};
+consteval auto json_schema(knot::type<llm_read_doc>) { return knot::schema<llm_read_doc>(); }
+
+struct tts_read_doc {
+  std::optional<bool> enabled;
+  std::optional<std::string> backend;
+  std::optional<bool> announce_station;
+  std::optional<bool> announce_track;
+  std::optional<std::string> station_template;
+  std::optional<std::string> track_template;
+  std::optional<double> volume;
+  std::optional<double> rate;
+  std::optional<double> duck_ratio;
+  std::optional<std::int32_t> debounce_ms;
+  std::optional<std::int32_t> min_gap_ms;
+  std::optional<bool> quiet_hours_enabled;
+  std::optional<std::string> quiet_start;
+  std::optional<std::string> quiet_end;
+  std::optional<std::string> remote_base_url;
+  std::optional<std::string> remote_api_key;
+  std::optional<std::string> remote_model;
+  std::optional<std::string> remote_voice;
+};
+consteval auto json_schema(knot::type<tts_read_doc>) { return knot::schema<tts_read_doc>(); }
+
+struct appearance_read_doc {
+  std::optional<std::string> theme_mode;
+  std::optional<std::string> palette_style;
+  std::optional<std::int32_t> seed_preset;
+  std::optional<std::int32_t> ui_scale_percent;
+  std::optional<bool> reduced_motion;
+  std::optional<bool> show_visualizer;
+};
+consteval auto json_schema(knot::type<appearance_read_doc>) { return knot::schema<appearance_read_doc>(); }
+
+struct settings_read_doc {
+  std::optional<audio_read_doc> audio;
+  std::optional<uniqueness_read_doc> uniqueness;
+  std::optional<llm_read_doc> llm;
+  std::optional<tts_read_doc> tts;
+  std::optional<appearance_read_doc> appearance;
+  std::optional<std::string> last_station_id;
+  std::optional<std::string> directory_mirror;
+};
+consteval auto json_schema(knot::type<settings_read_doc>) { return knot::schema<settings_read_doc>(); }
+
+struct station_doc {
+  std::string id;
+  std::string name;
+  std::string stream_url;
+  std::string homepage;
+  std::string favicon_url;
+  std::string country;
+  std::string language;
+  std::vector<std::string> tags;
+  std::string codec;
+  std::int32_t bitrate = 0;
+  std::int32_t votes = 0;
+  bool is_custom = false;
+};
+consteval auto json_schema(knot::type<station_doc>) { return knot::schema<station_doc>(); }
+
+struct folder_doc {
+  std::string id;
+  std::string name;
+  std::vector<std::string> station_ids;
+};
+consteval auto json_schema(knot::type<folder_doc>) { return knot::schema<folder_doc>(); }
+
+struct history_entry_doc {
+  std::string station_id;
+  std::string station_name;
+  std::string track_title;
+  std::int64_t played_epoch_ms = 0;
+  std::int32_t duration_sec = 0;
+  double novelty_score = 1.0;
+  bool was_auto_switched = false;
+};
+consteval auto json_schema(knot::type<history_entry_doc>) { return knot::schema<history_entry_doc>(); }
+
+struct library_doc {
+  std::vector<station_doc> saved_stations;
+  std::vector<folder_doc> folders;
+  std::vector<history_entry_doc> history;
+};
+consteval auto json_schema(knot::type<library_doc>) { return knot::schema<library_doc>(); }
+
+struct station_read_doc {
+  std::optional<std::string> id;
+  std::optional<std::string> name;
+  std::optional<std::string> stream_url;
+  std::optional<std::string> homepage;
+  std::optional<std::string> favicon_url;
+  std::optional<std::string> country;
+  std::optional<std::string> language;
+  std::optional<std::vector<std::string>> tags;
+  std::optional<std::string> codec;
+  std::optional<std::int32_t> bitrate;
+  std::optional<std::int32_t> votes;
+  std::optional<bool> is_custom;
+};
+consteval auto json_schema(knot::type<station_read_doc>) { return knot::schema<station_read_doc>(); }
+
+struct folder_read_doc {
+  std::optional<std::string> id;
+  std::optional<std::string> name;
+  std::optional<std::vector<std::string>> station_ids;
+};
+consteval auto json_schema(knot::type<folder_read_doc>) { return knot::schema<folder_read_doc>(); }
+
+struct history_entry_read_doc {
+  std::optional<std::string> station_id;
+  std::optional<std::string> station_name;
+  std::optional<std::string> track_title;
+  std::optional<std::int64_t> played_epoch_ms;
+  std::optional<std::int32_t> duration_sec;
+  std::optional<double> novelty_score;
+  std::optional<bool> was_auto_switched;
+};
+consteval auto json_schema(knot::type<history_entry_read_doc>) { return knot::schema<history_entry_read_doc>(); }
+
+struct library_read_doc {
+  std::optional<std::vector<station_read_doc>> saved_stations;
+  std::optional<std::vector<folder_read_doc>> folders;
+  std::optional<std::vector<history_entry_read_doc>> history;
+};
+consteval auto json_schema(knot::type<library_read_doc>) { return knot::schema<library_read_doc>(); }
+
+struct rb_station_dto {
+  std::optional<std::string> stationuuid;
+  std::optional<std::string> name;
+  std::optional<std::string> url_resolved;
+  std::optional<std::string> url;
+  std::optional<std::string> homepage;
+  std::optional<std::string> favicon;
+  std::optional<std::string> country;
+  std::optional<std::string> language;
+  std::optional<std::string> tags;
+  std::optional<std::string> codec;
+  std::optional<std::int32_t> bitrate;
+  std::optional<std::int32_t> votes;
+};
+consteval auto json_schema(knot::type<rb_station_dto>) { return knot::schema<rb_station_dto>(); }
+
+[[nodiscard]] inline std::string format_knot_error(const knot::error& err) {
+  return std::format("JSON error: {} at offset {}", err.message, err.offset);
+}
+
+[[nodiscard]] inline std::string_view trim_view(std::string_view sv) noexcept {
+  std::size_t start = 0;
+  while (start < sv.size()) {
+    const char c = sv[start];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+      ++start;
+    } else {
+      break;
+    }
+  }
+  std::size_t end = sv.size();
+  while (end > start) {
+    const char c = sv[end - 1];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v') {
+      --end;
+    } else {
+      break;
+    }
+  }
+  return sv.substr(start, end - start);
+}
+
+[[nodiscard]] inline std::vector<std::string> split_tags(std::string_view raw) {
+  std::vector<std::string> tags;
+  std::size_t start = 0;
+  while (start <= raw.size()) {
+    const std::size_t comma = raw.find(',', start);
+    const std::string_view piece = comma == std::string_view::npos
+                                       ? raw.substr(start)
+                                       : raw.substr(start, comma - start);
+    const std::string cleaned = trim(piece);
+    if (!cleaned.empty()) {
+      tags.push_back(cleaned);
+    }
+    if (comma == std::string_view::npos) break;
+    start = comma + 1;
+  }
+  return tags;
+}
+
+[[nodiscard]] inline station_doc to_station_doc(const Station& s) {
+  return station_doc{
+      .id = s.id,
+      .name = s.name,
+      .stream_url = s.stream_url,
+      .homepage = s.homepage,
+      .favicon_url = s.favicon_url,
+      .country = s.country,
+      .language = s.language,
+      .tags = s.tags,
+      .codec = s.codec,
+      .bitrate = s.bitrate,
+      .votes = s.votes,
+      .is_custom = s.is_custom,
+  };
+}
+
+[[nodiscard]] inline Station from_station_read_doc(const station_read_doc& d) {
+  Station s;
+  s.id = trim(d.id.value_or(""));
+  s.name = trim(d.name.value_or(""));
+  s.stream_url = trim(d.stream_url.value_or(""));
+  s.homepage = trim(d.homepage.value_or(""));
+  s.favicon_url = trim(d.favicon_url.value_or(""));
+  s.country = trim(d.country.value_or(""));
+  s.language = trim(d.language.value_or(""));
+  s.tags = d.tags.value_or(std::vector<std::string>{});
+  s.codec = trim(d.codec.value_or(""));
+  s.bitrate = std::max<std::int32_t>(0, d.bitrate.value_or(0));
+  s.votes = d.votes.value_or(0);
+  s.is_custom = d.is_custom.value_or(false);
+  if (s.id.empty() && !s.stream_url.empty()) {
+    s.id = make_station_id(s.stream_url);
+  }
+  return s;
+}
+
+}  // namespace pradio::json::detail
+
+export namespace pradio::json {
+
+std::string escape_json_string(std::string_view input) {
+  constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(input.size() + 16);
+  for (const char ch : input) {
+    const auto byte = static_cast<unsigned char>(ch);
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (byte < 0x20) {
+          out += "\\u00";
+          out += kHex[(byte >> 4) & 0x0F];
+          out += kHex[byte & 0x0F];
+        } else {
+          out += ch;
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+std::optional<std::string> extract_json_object(std::string_view text) {
+  if (text.empty()) return std::nullopt;
+
+  auto find_balanced = [](std::string_view s, std::size_t open_pos) -> std::optional<std::size_t> {
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (std::size_t i = open_pos; i < s.size(); ++i) {
+      const char c = s[i];
+      if (in_string) {
+        if (escaped) {
+          escaped = false;
+        } else if (c == '\\') {
+          escaped = true;
+        } else if (c == '"') {
+          in_string = false;
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_string = true;
+      } else if (c == '{') {
+        ++depth;
+      } else if (c == '}') {
+        --depth;
+        if (depth == 0) return i;
+      }
+    }
+    return std::nullopt;
+  };
+
+  auto is_json_object = [](std::string_view candidate) -> bool {
+    auto parsed = knot::try_read<knot::value>(candidate);
+    return parsed && parsed->is<knot::value::object>();
+  };
+
+  std::optional<std::string> first_balanced;
+
+  auto find_in_region = [&](std::string_view region) -> std::optional<std::string> {
+    std::size_t pos = 0;
+    while ((pos = region.find('{', pos)) != std::string_view::npos) {
+      if (const auto close = find_balanced(region, pos)) {
+        std::string candidate(region.substr(pos, *close - pos + 1));
+        if (!first_balanced) {
+          first_balanced = candidate;
+        }
+        if (is_json_object(candidate)) {
+          return candidate;
+        }
+      }
+      ++pos;
+    }
+    return std::nullopt;
+  };
+
+  // Prefer candidates inside markdown fenced code blocks.
+  std::size_t fence = 0;
+  while ((fence = text.find("```", fence)) != std::string_view::npos) {
+    const std::size_t block_start = fence + 3;
+    const std::size_t block_end = text.find("```", block_start);
+    if (block_end == std::string_view::npos) break;
+    std::string_view block = text.substr(block_start, block_end - block_start);
+    if (const std::size_t nl = block.find('\n'); nl != std::string_view::npos) {
+      const std::string_view header = trim_view(block.substr(0, nl));
+      // Strip optional language tag (e.g., "json" or "JSON") when present.
+      if (header.find('{') == std::string_view::npos && header.find(':') == std::string_view::npos) {
+        block = block.substr(nl + 1);
+      }
+    }
+    if (auto found = find_in_region(block)) {
+      return found;
+    }
+    fence = block_end + 3;
+  }
+
+  if (auto found = find_in_region(text)) {
+    return found;
+  }
+  return first_balanced;
+}
+
+std::string serialize_settings(const AppSettings& settings) {
+  using namespace detail;
+  settings_doc doc;
+  doc.audio = audio_doc{
+      .volume = settings.audio.volume,
+      .muted = settings.audio.muted,
+      .buffer_ms = settings.audio.buffer_ms,
+      .sleep_timer_minutes = settings.audio.sleep_timer_minutes,
+      .sleep_fade_out = settings.audio.sleep_fade_out,
+      .auto_reconnect = settings.audio.auto_reconnect,
+  };
+  doc.uniqueness = uniqueness_doc{
+      .mode = std::string(to_string(settings.uniqueness.mode)),
+      .auto_switch_enabled = settings.uniqueness.auto_switch_enabled,
+      .active_folder_id = settings.uniqueness.active_folder_id,
+      .check_interval_sec = settings.uniqueness.check_interval_sec,
+      .novelty_threshold = settings.uniqueness.novelty_threshold,
+      .hysteresis_margin = settings.uniqueness.hysteresis_margin,
+      .min_listen_sec = settings.uniqueness.min_listen_sec,
+      .switch_cooldown_sec = settings.uniqueness.switch_cooldown_sec,
+      .recent_ban_sec = settings.uniqueness.recent_ban_sec,
+      .confirm_checks = settings.uniqueness.confirm_checks,
+      .background_probe_enabled = settings.uniqueness.background_probe_enabled,
+      .probe_audio_sec = settings.uniqueness.probe_audio_sec,
+      .probe_interval_sec = settings.uniqueness.probe_interval_sec,
+      .data_saver_mode = settings.uniqueness.data_saver_mode,
+      .max_fingerprint_blocks = settings.uniqueness.max_fingerprint_blocks,
+      .persist_fingerprints = settings.uniqueness.persist_fingerprints,
+      .ad_keywords = settings.uniqueness.ad_keywords,
+  };
+  doc.llm = llm_doc{
+      .provider = std::string(to_string(settings.llm.provider)),
+      .base_url = settings.llm.base_url,
+      .api_key = settings.llm.api_key,
+      .model = settings.llm.model,
+      .system_prompt_override = settings.llm.system_prompt_override,
+      .custom_headers = settings.llm.custom_headers,
+      .temperature = settings.llm.temperature,
+      .max_tokens = settings.llm.max_tokens,
+      .timeout_ms = settings.llm.timeout_ms,
+      .min_interval_sec = settings.llm.min_interval_sec,
+      .max_requests_per_hour = settings.llm.max_requests_per_hour,
+      .max_requests_per_day = settings.llm.max_requests_per_day,
+  };
+  doc.tts = tts_doc{
+      .enabled = settings.tts.enabled,
+      .backend = std::string(to_string(settings.tts.backend)),
+      .announce_station = settings.tts.announce_station,
+      .announce_track = settings.tts.announce_track,
+      .station_template = settings.tts.station_template,
+      .track_template = settings.tts.track_template,
+      .volume = settings.tts.volume,
+      .rate = settings.tts.rate,
+      .duck_ratio = settings.tts.duck_ratio,
+      .debounce_ms = settings.tts.debounce_ms,
+      .min_gap_ms = settings.tts.min_gap_ms,
+      .quiet_hours_enabled = settings.tts.quiet_hours_enabled,
+      .quiet_start = settings.tts.quiet_start,
+      .quiet_end = settings.tts.quiet_end,
+      .remote_base_url = settings.tts.remote_base_url,
+      .remote_api_key = settings.tts.remote_api_key,
+      .remote_model = settings.tts.remote_model,
+      .remote_voice = settings.tts.remote_voice,
+  };
+  doc.appearance = appearance_doc{
+      .theme_mode = std::string(to_string(settings.appearance.theme_mode)),
+      .palette_style = std::string(to_string(settings.appearance.palette_style)),
+      .seed_preset = settings.appearance.seed_preset,
+      .ui_scale_percent = settings.appearance.ui_scale_percent,
+      .reduced_motion = settings.appearance.reduced_motion,
+      .show_visualizer = settings.appearance.show_visualizer,
+  };
+  doc.last_station_id = settings.last_station_id;
+  doc.directory_mirror = settings.directory_mirror;
+  return knot::to_json_string(doc);
+}
+
+std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<settings_read_doc>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+
+  AppSettings out;
+  const auto& doc = *parsed;
+  if (doc.audio) {
+    const auto& a = *doc.audio;
+    if (a.volume) out.audio.volume = std::clamp(*a.volume, 0.0, 1.0);
+    if (a.muted) out.audio.muted = *a.muted;
+    if (a.buffer_ms) out.audio.buffer_ms = std::max<std::int32_t>(100, *a.buffer_ms);
+    if (a.sleep_timer_minutes) out.audio.sleep_timer_minutes = std::max<std::int32_t>(0, *a.sleep_timer_minutes);
+    if (a.sleep_fade_out) out.audio.sleep_fade_out = *a.sleep_fade_out;
+    if (a.auto_reconnect) out.audio.auto_reconnect = *a.auto_reconnect;
+  }
+  if (doc.uniqueness) {
+    const auto& u = *doc.uniqueness;
+    if (u.mode) out.uniqueness.mode = uniqueness_mode_from_string(*u.mode);
+    if (u.auto_switch_enabled) out.uniqueness.auto_switch_enabled = *u.auto_switch_enabled;
+    if (u.active_folder_id) out.uniqueness.active_folder_id = *u.active_folder_id;
+    if (u.check_interval_sec) out.uniqueness.check_interval_sec = std::max<std::int32_t>(5, *u.check_interval_sec);
+    if (u.novelty_threshold) out.uniqueness.novelty_threshold = std::clamp(*u.novelty_threshold, 0.0, 1.0);
+    if (u.hysteresis_margin) out.uniqueness.hysteresis_margin = std::clamp(*u.hysteresis_margin, 0.0, 1.0);
+    if (u.min_listen_sec) out.uniqueness.min_listen_sec = std::max<std::int32_t>(0, *u.min_listen_sec);
+    if (u.switch_cooldown_sec) out.uniqueness.switch_cooldown_sec = std::max<std::int32_t>(0, *u.switch_cooldown_sec);
+    if (u.recent_ban_sec) out.uniqueness.recent_ban_sec = std::max<std::int32_t>(0, *u.recent_ban_sec);
+    if (u.confirm_checks) out.uniqueness.confirm_checks = std::max<std::int32_t>(1, *u.confirm_checks);
+    if (u.background_probe_enabled) out.uniqueness.background_probe_enabled = *u.background_probe_enabled;
+    if (u.probe_audio_sec) out.uniqueness.probe_audio_sec = std::clamp<std::int32_t>(*u.probe_audio_sec, 2, 30);
+    if (u.probe_interval_sec) out.uniqueness.probe_interval_sec = std::max<std::int32_t>(10, *u.probe_interval_sec);
+    if (u.data_saver_mode) out.uniqueness.data_saver_mode = *u.data_saver_mode;
+    if (u.max_fingerprint_blocks) {
+      out.uniqueness.max_fingerprint_blocks = std::max<std::int32_t>(100, *u.max_fingerprint_blocks);
+    }
+    if (u.persist_fingerprints) out.uniqueness.persist_fingerprints = *u.persist_fingerprints;
+    if (u.ad_keywords) out.uniqueness.ad_keywords = *u.ad_keywords;
+  }
+  if (doc.llm) {
+    const auto& l = *doc.llm;
+    if (l.provider) out.llm.provider = llm_provider_kind_from_string(*l.provider);
+    if (l.base_url) out.llm.base_url = *l.base_url;
+    if (l.api_key) out.llm.api_key = *l.api_key;
+    if (l.model) out.llm.model = *l.model;
+    if (l.system_prompt_override) out.llm.system_prompt_override = *l.system_prompt_override;
+    if (l.custom_headers) out.llm.custom_headers = *l.custom_headers;
+    if (l.temperature) out.llm.temperature = std::clamp(*l.temperature, 0.0, 2.0);
+    if (l.max_tokens) out.llm.max_tokens = std::clamp<std::int32_t>(*l.max_tokens, 16, 4096);
+    if (l.timeout_ms) out.llm.timeout_ms = std::max<std::int32_t>(1000, *l.timeout_ms);
+    if (l.min_interval_sec) out.llm.min_interval_sec = std::max<std::int32_t>(0, *l.min_interval_sec);
+    if (l.max_requests_per_hour) out.llm.max_requests_per_hour = std::max<std::int32_t>(1, *l.max_requests_per_hour);
+    if (l.max_requests_per_day) out.llm.max_requests_per_day = std::max<std::int32_t>(1, *l.max_requests_per_day);
+  }
+  if (doc.tts) {
+    const auto& t = *doc.tts;
+    if (t.enabled) out.tts.enabled = *t.enabled;
+    if (t.backend) out.tts.backend = tts_backend_kind_from_string(*t.backend);
+    if (t.announce_station) out.tts.announce_station = *t.announce_station;
+    if (t.announce_track) out.tts.announce_track = *t.announce_track;
+    if (t.station_template) out.tts.station_template = *t.station_template;
+    if (t.track_template) out.tts.track_template = *t.track_template;
+    if (t.volume) out.tts.volume = std::clamp(*t.volume, 0.0, 1.0);
+    if (t.rate) out.tts.rate = std::clamp(*t.rate, 0.25, 3.0);
+    if (t.duck_ratio) out.tts.duck_ratio = std::clamp(*t.duck_ratio, 0.0, 1.0);
+    if (t.debounce_ms) out.tts.debounce_ms = std::max<std::int32_t>(0, *t.debounce_ms);
+    if (t.min_gap_ms) out.tts.min_gap_ms = std::max<std::int32_t>(0, *t.min_gap_ms);
+    if (t.quiet_hours_enabled) out.tts.quiet_hours_enabled = *t.quiet_hours_enabled;
+    if (t.quiet_start) out.tts.quiet_start = *t.quiet_start;
+    if (t.quiet_end) out.tts.quiet_end = *t.quiet_end;
+    if (t.remote_base_url) out.tts.remote_base_url = *t.remote_base_url;
+    if (t.remote_api_key) out.tts.remote_api_key = *t.remote_api_key;
+    if (t.remote_model) out.tts.remote_model = *t.remote_model;
+    if (t.remote_voice) out.tts.remote_voice = *t.remote_voice;
+  }
+  if (doc.appearance) {
+    const auto& a = *doc.appearance;
+    if (a.theme_mode) out.appearance.theme_mode = theme_mode_from_string(*a.theme_mode);
+    if (a.palette_style) out.appearance.palette_style = palette_style_from_string(*a.palette_style);
+    if (a.seed_preset) out.appearance.seed_preset = std::clamp<std::int32_t>(*a.seed_preset, 0, 7);
+    if (a.ui_scale_percent) out.appearance.ui_scale_percent = std::clamp<std::int32_t>(*a.ui_scale_percent, 75, 200);
+    if (a.reduced_motion) out.appearance.reduced_motion = *a.reduced_motion;
+    if (a.show_visualizer) out.appearance.show_visualizer = *a.show_visualizer;
+  }
+  if (doc.last_station_id) out.last_station_id = *doc.last_station_id;
+  if (doc.directory_mirror) out.directory_mirror = *doc.directory_mirror;
+  return out;
+}
+
+std::string serialize_library(const LibraryState& library) {
+  using namespace detail;
+  library_doc doc;
+  doc.saved_stations.reserve(library.saved_stations.size());
+  for (const auto& s : library.saved_stations) {
+    doc.saved_stations.push_back(to_station_doc(s));
+  }
+  doc.folders.reserve(library.folders.size());
+  for (const auto& f : library.folders) {
+    doc.folders.push_back(folder_doc{
+        .id = f.id,
+        .name = f.name,
+        .station_ids = f.station_ids,
+    });
+  }
+  doc.history.reserve(library.history.size());
+  for (const auto& h : library.history) {
+    doc.history.push_back(history_entry_doc{
+        .station_id = h.station_id,
+        .station_name = h.station_name,
+        .track_title = h.track_title,
+        .played_epoch_ms = h.played_epoch_ms,
+        .duration_sec = h.duration_sec,
+        .novelty_score = h.novelty_score,
+        .was_auto_switched = h.was_auto_switched,
+    });
+  }
+  return knot::to_json_string(doc);
+}
+
+std::expected<LibraryState, std::string> parse_library(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<library_read_doc>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+
+  LibraryState out;
+  if (parsed->saved_stations) {
+    out.saved_stations.reserve(parsed->saved_stations->size());
+    for (const auto& item : *parsed->saved_stations) {
+      Station st = from_station_read_doc(item);
+      if (!st.stream_url.empty() || !st.name.empty()) {
+        out.saved_stations.push_back(std::move(st));
+      }
+    }
+  }
+  if (parsed->folders) {
+    out.folders.reserve(parsed->folders->size());
+    for (const auto& item : *parsed->folders) {
+      FavoriteFolder f;
+      f.id = trim(item.id.value_or(""));
+      f.name = trim(item.name.value_or(""));
+      f.station_ids = item.station_ids.value_or(std::vector<std::string>{});
+      if (!f.id.empty() || !f.name.empty()) {
+        out.folders.push_back(std::move(f));
+      }
+    }
+  }
+  if (parsed->history) {
+    out.history.reserve(parsed->history->size());
+    for (const auto& item : *parsed->history) {
+      HistoryEntry h;
+      h.station_id = item.station_id.value_or("");
+      h.station_name = item.station_name.value_or("");
+      h.track_title = item.track_title.value_or("");
+      h.played_epoch_ms = item.played_epoch_ms.value_or(0);
+      h.duration_sec = item.duration_sec.value_or(0);
+      h.novelty_score = item.novelty_score.value_or(1.0);
+      h.was_auto_switched = item.was_auto_switched.value_or(false);
+      out.history.push_back(std::move(h));
+    }
+  }
+  return out;
+}
+
+std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<std::vector<rb_station_dto>>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+
+  std::vector<Station> stations;
+  stations.reserve(parsed->size());
+  for (const auto& d : *parsed) {
+    std::string url = trim(d.url_resolved.value_or(""));
+    if (url.empty()) {
+      url = trim(d.url.value_or(""));
+    }
+    if (url.empty()) continue;
+
+    Station st;
+    const std::string uuid = trim(d.stationuuid.value_or(""));
+    st.id = uuid.empty() ? make_station_id(url) : uuid;
+    st.name = trim(d.name.value_or(""));
+    if (st.name.empty()) {
+      st.name = url;
+    }
+    st.stream_url = std::move(url);
+    st.homepage = trim(d.homepage.value_or(""));
+    st.favicon_url = trim(d.favicon.value_or(""));
+    st.country = trim(d.country.value_or(""));
+    st.language = trim(d.language.value_or(""));
+    st.tags = split_tags(d.tags.value_or(""));
+    st.codec = trim(d.codec.value_or(""));
+    st.bitrate = std::max<std::int32_t>(0, d.bitrate.value_or(0));
+    st.votes = d.votes.value_or(0);
+    st.is_custom = false;
+    stations.push_back(std::move(st));
+  }
+  return stations;
+}
+
+std::expected<std::vector<std::string>, std::string> parse_radio_browser_servers(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<knot::value>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+  if (!parsed->is<knot::value::array>()) {
+    return std::unexpected(std::string("JSON error: expected array of servers"));
+  }
+
+  std::vector<std::string> servers;
+  const auto& arr = parsed->as<knot::value::array>();
+  servers.reserve(arr.size());
+  constexpr std::array<std::string_view, 4> kObjectKeys{"ip", "name", "url", "host"};
+  for (const auto& item : arr) {
+    if (item.is<std::string>()) {
+      std::string s = trim(item.as<std::string>());
+      if (!s.empty()) servers.push_back(std::move(s));
+    } else if (item.is<knot::value::object>()) {
+      for (const std::string_view key : kObjectKeys) {
+        const auto& field = item[key];
+        if (field.is<std::string>()) {
+          std::string s = trim(field.as<std::string>());
+          if (!s.empty()) {
+            servers.push_back(std::move(s));
+            break;
+          }
+        }
+      }
+    }
+  }
+  return servers;
+}
+
+}  // namespace pradio::json

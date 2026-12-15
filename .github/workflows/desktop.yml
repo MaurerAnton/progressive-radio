@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - machine: x86_64
+            runs: ubuntu-24.04
+          - machine: arm64
+            runs: ubuntu-24.04-arm
+    name: linux (${{ matrix.machine }})
+    runs-on: ${{ matrix.runs }}
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - uses: actions/cache@v4
+        with:
+          path: build-desktop
+          key: desktop-${{ matrix.machine }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', '.github/workflows/desktop.yml', '.github/actions/desktop-setup/action.yml') }}
+      - name: Nothing packaged before
+        run: rm -f build-desktop/progressive-radio-*-linux-${{ matrix.machine }}.tar.zst
+      - name: Configure
+        run: |
+          cmake -S . -B build-desktop -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DCMAKE_BUILD_RPATH='$ORIGIN' \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+      - name: Build
+        run: cmake --build build-desktop --target progressive-radio --parallel 4
+      - name: Say what it is called
+        id: called
+        run: |
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-desktop/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          echo "name=progressive-radio-${version}-${commit}-linux-${{ matrix.machine }}" >> "$GITHUB_OUTPUT"
+      - name: Package
+        run: |
+          set -euo pipefail
+          staging="build-desktop/${{ steps.called.outputs.name }}"
+          rm -rf "$staging"
+          mkdir -p "$staging/share/icons/hicolor/scalable/apps" \
+                   "$staging/share/applications" \
+                   "$staging/share/fonts/opensans"
+          install -m 755 build-desktop/progressive-radio "$staging/progressive-radio"
+          echo "what it needs:"
+          ldd build-desktop/progressive-radio || true
+          # Carry the clang 23 libc++/libunwind shared libraries beside the
+          # program; the RPATH ($ORIGIN) finds them there.
+          ldd build-desktop/progressive-radio \
+            | awk '$1 ~ /^(libc\+\+|libc\+\+abi|libunwind)/ && $2 == "=>" && $3 ~ /^\// {
+                     print $1 "\t" $3 }' \
+            | while IFS=$'\t' read -r asked found; do
+                cp -L "$found" "$staging/$asked"
+                echo "  carried beside it: $asked ($found)"
+              done
+          # Shared libraries built here (e.g. libSDL3 if ever shared).
+          for built in $(find build-desktop -maxdepth 6 -name '*.so*' -type f); do
+            name="$(basename "$built")"
+            if ldd build-desktop/progressive-radio | grep -q "$name"; then
+              cp -n "$built" "$staging/" || true
+            fi
+          done
+          cp LICENSE "$staging/LICENSE"
+          cp fonts/OFL "$staging/share/fonts/opensans/OFL" 2>/dev/null || true
+          cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            "$staging/share/fonts/opensans/" 2>/dev/null || true
+          cp packaging/linux/progressive-radio.desktop \
+            "$staging/share/applications/progressive-radio.desktop"
+          cp web/icon.svg \
+            "$staging/share/icons/hicolor/scalable/apps/progressive-radio.svg"
+          tar --zstd -cf "${staging}.tar.zst" -C build-desktop "$(basename "$staging")"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.called.outputs.name }}
+          path: build-desktop/progressive-radio-*-linux-${{ matrix.machine }}.tar.zst
+          if-no-files-found: error

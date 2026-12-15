@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Setup -- Android toolchain made from AOSP sources
+
+description: >-
+  A minimal Android NDK built with clang 23 from pinned AOSP sources and
+  LLVM runtimes, with libc++.modules.json, framework resources, and a
+  source-built apksigner. Supports arm64-v8a, armeabi-v7a, and x86_64.
+
+inputs:
+  abi:
+    description: Which ABI to build a toolchain for
+    required: false
+    default: arm64-v8a
+  platform:
+    description: The AOSP release every source is resolved through
+    required: false
+    default: android-14.0.0_r75
+  api:
+    description: The Android API level the runtimes are built for
+    required: false
+    default: '28'
+  swap:
+    description: Swap file size in GiB
+    required: false
+    default: '32'
+
+outputs:
+  sysroot-triple:
+    description: The sysroot triple directory name for this ABI
+    value: ${{ steps.abi.outputs.sysroot-triple }}
+
+runs:
+  using: composite
+  steps:
+    - name: Memory for template-heavy compilation
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${PRADIO_MEMORY_DONE:-0}" != "1" ]; then
+          PRADIO_SWAP_GB="${{ inputs.swap }}" bash "$GITHUB_WORKSPACE/.github/scripts/memory.sh"
+          echo "PRADIO_MEMORY_DONE=1" >> "$GITHUB_ENV"
+        fi
+
+    - name: Host tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y ninja-build meson python3 python3-pil \
+          openjdk-17-jdk-headless aapt zipalign dexdump generate-ninja nasm \
+          pkg-config perl curl gnupg lsb-release software-properties-common
+        if ! command -v clang-23 >/dev/null 2>&1; then
+          codename="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-noble}")"
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 libc++-23-dev libc++abi-23-dev
+        fi
+        echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+        sudo mkdir -p /lib/share/libc++
+        sudo ln -sfn /usr/lib/llvm-23/share/libc++/v1 /lib/share/libc++/v1
+        if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | grep -q '4\.4\.4'; then
+          case "$(uname -m)" in
+            x86_64) machine=x86_64 ;;
+            aarch64) machine=aarch64 ;;
+            *) echo "no CMake is kept for $(uname -m)"; exit 1 ;;
+          esac
+          kept="$HOME/.cache/pradio-toolchain"
+          mkdir -p "$kept"
+          if [ ! -x "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o /tmp/cmake.tar.gz \
+              "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-linux-${machine}.tar.gz"
+            tar xzf /tmp/cmake.tar.gz -C "$kept"
+          fi
+          sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" /usr/local/bin/cmake
+          sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/ctest" /usr/local/bin/ctest
+        fi
+        command -v aapt2 zipalign java javac keytool llvm-readelf llvm-strip clang-23 cmake ninja
+
+    - name: The tool that makes one
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/pradio-tools"
+        if [ ! -d "$HOME/pradio-tools/ndk-tool/.git" ]; then
+          git clone --depth 1 https://github.com/j4niwzis/minimal-android-ndk.cpp.git \
+            "$HOME/pradio-tools/ndk-tool"
+        fi
+        cd "$HOME/pradio-tools/ndk-tool"
+        git fetch --depth 1 origin 517d2f85f613dc07c71b98bad79e424a46e1a4c3 || true
+        git checkout 517d2f85f613dc07c71b98bad79e424a46e1a4c3
+        cmake -S . -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_CXX_COMPILER=clang++-23 \
+          -DCMAKE_CXX_FLAGS='-stdlib=libc++ -fno-experimental-new-constant-interpreter'
+        cmake --build build --parallel 4
+
+    - name: The activity classes generator
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ ! -d "$HOME/pradio-tools/sdl-dex/.git" ]; then
+          mkdir -p "$HOME/pradio-tools/sdl-dex"
+          git -C "$HOME/pradio-tools/sdl-dex" init
+          git -C "$HOME/pradio-tools/sdl-dex" remote add origin https://github.com/j4niwzis/SDL.git
+        fi
+        git -C "$HOME/pradio-tools/sdl-dex" fetch --depth 1 origin \
+          91c08de87b43fdecc824464fcce15499ccbc7101
+        git -C "$HOME/pradio-tools/sdl-dex" checkout FETCH_HEAD
+        test -f "$HOME/pradio-tools/sdl-dex/build-scripts/native-activity/dex/CMakeLists.txt"
+
+    - name: Toolchain manifest for the ABI
+      id: abi
+      shell: bash
+      env:
+        ABI: ${{ inputs.abi }}
+      run: |
+        set -euo pipefail
+        python3 "$GITHUB_WORKSPACE/tools/android_manifest.py" --abi "$ABI" --out "$GITHUB_WORKSPACE/android-toolchain.json"
+        echo "sysroot-triple=$(python3 "$GITHUB_WORKSPACE/tools/android_manifest.py" --abi "$ABI" --field sysroot-triple)" >> "$GITHUB_OUTPUT"
+
+    - id: toolchain
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/pradio-android-${{ inputs.abi }}
+        key: pradio-android-${{ inputs.abi }}-clang23-v1-${{ hashFiles('android/toolchain-sources.json', 'android/abis.json', 'android/icon-source.png', 'tools/make_icons.py') }}
+
+    - name: Build toolchain, resources and signer from source
+      if: steps.toolchain.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        ABI: ${{ inputs.abi }}
+      run: |
+        set -euo pipefail
+        root="$HOME/.cache/pradio-android-${{ inputs.abi }}"
+        build_root="$HOME/pradio-tools/ndk-${{ inputs.abi }}"
+        tool="$HOME/pradio-tools/ndk-tool/build/minimal-android-ndk"
+        manifest="$GITHUB_WORKSPACE/android-toolchain.json"
+        "$tool" --root "$root" --build-root "$build_root" --manifest "$manifest" \
+          pin --platform "${{ inputs.platform }}"
+        "$tool" --root "$root" --build-root "$build_root" --manifest "$manifest" \
+          --clang /usr/lib/llvm-23/bin/clang --llvm-bin /usr/lib/llvm-23/bin \
+          --api ${{ inputs.api }} --jobs 4 \
+          build runtimes toolchain-file framework-res apksigner
+        # toolchain-file builds headers/stubs/CRT and does not depend on the
+        # C++ runtimes or compiler-rt; require the complete sysroot before caching.
+        test -f "$root/sysroot/usr/lib/libc++.modules.json"
+        test -f "$root/sysroot/usr/share/libc++/v1/std.cppm"
+        test -f "$root/sysroot/usr/include/c++/v1/vector"
+        api="${{ inputs.api }}"
+        for library in libc++.a libc++abi.a libunwind.a; do
+          test -f "$root/sysroot/usr/lib/${{ steps.abi.outputs.sysroot-triple }}/$api/$library"
+        done
+        # One shift, in Android's own headers, said as a later release says
+        # it: 1UL << 32 is not a constant expression where unsigned long is
+        # 32 bits (armeabi-v7a).
+        header="$root/sysroot/usr/include/android/hardware_buffer.h"
+        if [ -f "$header" ]; then
+          sed -i 's/1UL << 32/1ULL << 32/g' "$header"
+        fi
+        # One fixed timestamp for all of it: a rebuilt toolchain does not
+        # invalidate every object of the build restored from cache.
+        find "$root" -exec touch -h -d "@1000000000" {} +
+        test -f "$root/cmake/target.cmake"
+        test -f "$root/tools/framework-res.apk"
+        test -f "$root/tools/apksigner.jar"
+
+    - name: Cache the completed toolchain
+      if: steps.toolchain.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/pradio-android-${{ inputs.abi }}
+        key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+    - name: The sysroot libc++, given what libc++ 23 added
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$HOME/.cache/pradio-android-${{ inputs.abi }}"
+        # Rebuild step touched the tree if restored from cache; make sure the
+        # cached tree has the enumerate view before CMake configures.
+        python3 "$GITHUB_WORKSPACE/tools/prepare_libcxx.py" \
+          --libcxx /usr/lib/llvm-23/include/c++/v1 \
+          --tree "$root/sysroot/usr/include/c++/v1"
+
+    - name: Say the toolchain
+      shell: bash
+      run: |
+        ls "$HOME/.cache/pradio-android-${{ inputs.abi }}/cmake"
+        ls "$HOME/.cache/pradio-android-${{ inputs.abi }}/tools"

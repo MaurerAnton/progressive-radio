@@ -1,0 +1,153 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!--
+  The page Progressive Radio is drawn into: an element of its own -- #skiff,
+  which skiff.platform.browser writes the program's tree into -- and the
+  bootstrap that isolates the page and loads the client (web/bootstrap.js).
+
+  Isolation is what the client is built to need: it is linked with threads,
+  and threads need shared memory, which a browser gives a page only where it
+  is cross-origin isolated. A static host sets no headers, so a service
+  worker -- web/worker.js -- answers with the ones isolation asks for.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#101418" />
+    <title>Progressive Radio</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <style>
+      :root {
+        color-scheme: dark;
+        --surface: #101418;
+        --on-surface: #e1e3e1;
+        --on-surface-variant: #bfc9c3;
+        --primary: #80cbc4;
+        --surface-container: #1c2024;
+      }
+      html,
+      body,
+      #skiff {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+      }
+      body {
+        background: var(--surface);
+        color: var(--on-surface);
+        font: 15px system-ui, -apple-system, "Segoe UI", sans-serif;
+      }
+      #waiting {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        align-content: center;
+        justify-items: center;
+        gap: 18px;
+        padding: 24px;
+        text-align: center;
+        background: var(--surface);
+      }
+      .brand {
+        display: grid;
+        justify-items: center;
+        gap: 12px;
+      }
+      .brand-icon {
+        width: 72px;
+        height: 72px;
+        border-radius: 20px;
+        background: var(--surface-container);
+        display: grid;
+        place-items: center;
+      }
+      .brand h1 {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+      }
+      .brand p {
+        margin: 0;
+        color: var(--on-surface-variant);
+        font-size: 13px;
+      }
+      .spinner {
+        width: 28px;
+        height: 28px;
+        border: 3px solid rgba(128, 203, 196, 0.25);
+        border-top-color: var(--primary);
+        border-radius: 50%;
+        animation: spin 0.9s linear infinite;
+      }
+      #waiting-message {
+        max-width: 44ch;
+        line-height: 1.45;
+        color: var(--on-surface-variant);
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .spinner {
+          animation: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="waiting" role="status" aria-live="polite">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="44" height="44" viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="256" cy="284" r="136" fill="none" stroke="#80cbc4" stroke-opacity="0.30" stroke-width="22"/>
+            <path d="M148 212 A136 136 0 0 1 364 212" fill="none" stroke="#80cbc4" stroke-width="24" stroke-linecap="round"/>
+            <path d="M188 242 A86 86 0 0 1 324 242" fill="none" stroke="#e0f2f1" stroke-width="24" stroke-linecap="round"/>
+            <circle cx="256" cy="296" r="46" fill="#e0f2f1"/>
+            <polygon points="244,274 282,296 244,318" fill="#0f2c4c"/>
+          </svg>
+        </div>
+        <h1>Progressive Radio</h1>
+        <p>Internet radio player</p>
+      </div>
+      <div class="spinner" aria-hidden="true"></div>
+      <div id="waiting-message">Starting Progressive Radio…</div>
+    </div>
+    <div id="skiff"></div>
+    <script>
+      // Two browser defaults the program inside the page answers "no" to;
+      // both are heard here in the capture phase, before the program.
+      addEventListener(
+        'keydown',
+        function (event) {
+          if ((!event.ctrlKey && !event.metaKey) || event.key !== 'c') return;
+          const chosen = String(getSelection() ?? '');
+          if (chosen === '') return;
+          event.stopPropagation();
+          event.preventDefault();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(chosen).catch(function () {
+              document.execCommand('copy');
+            });
+          } else {
+            document.execCommand('copy');
+          }
+        },
+        true,
+      );
+      addEventListener(
+        'contextmenu',
+        function (event) {
+          event.stopPropagation();
+        },
+        true,
+      );
+    </script>
+    <script src="./bootstrap.js"></script>
+  </body>
+</html>

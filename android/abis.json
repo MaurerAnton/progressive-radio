@@ -1,0 +1,31 @@
+{
+  "arm64-v8a": {
+    "machine": "AArch64",
+    "kernel-asm": "asm-arm64",
+    "target": {
+      "abi": "arm64-v8a",
+      "arch": "arm64",
+      "triple": "aarch64-linux-android"
+    }
+  },
+  "armeabi-v7a": {
+    "machine": "ARM",
+    "kernel-asm": "asm-arm",
+    "target": {
+      "abi": "armeabi-v7a",
+      "arch": "arm",
+      "triple": "armv7a-linux-androideabi",
+      "sysroot-triple": "arm-linux-androideabi",
+      "flags": ["-mthumb", "-mfpu=neon", "-mfloat-abi=softfp"]
+    }
+  },
+  "x86_64": {
+    "machine": "X86-64",
+    "kernel-asm": "asm-x86",
+    "target": {
+      "abi": "x86_64",
+      "arch": "x86_64",
+      "triple": "x86_64-linux-android"
+    }
+  }
+}

@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Setup -- Emscripten 6.0.13
+
+description: >-
+  The Emscripten SDK at a pinned revision, with clang 23 and CMake 4.4.4 on
+  the host, its clang-scan-deps, and its libc++ given views::enumerate.
+
+inputs:
+  swap:
+    description: Swap file size in GiB
+    required: false
+    default: '32'
+
+runs:
+  using: composite
+  steps:
+    - name: Host compiler and CMake
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y ninja-build python3 python3-pil pkg-config meson \
+          perl curl gnupg lsb-release software-properties-common zstd
+        if ! command -v clang-23 >/dev/null 2>&1; then
+          codename="$(. /etc/os-release && echo "${UBUNTU_CODENAME:-noble}")"
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm23.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 lld-23 llvm-23 libc++-23-dev libc++abi-23-dev
+        fi
+        if ! command -v cmake >/dev/null 2>&1 || ! cmake --version | grep -q '4\.4\.4'; then
+          case "$(uname -m)" in
+            x86_64) machine=x86_64 ;;
+            aarch64) machine=aarch64 ;;
+            *) echo "no CMake is kept for $(uname -m)"; exit 1 ;;
+          esac
+          kept="$HOME/.cache/pradio-toolchain"
+          mkdir -p "$kept"
+          if [ ! -x "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o /tmp/cmake.tar.gz \
+              "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-linux-${machine}.tar.gz"
+            tar xzf /tmp/cmake.tar.gz -C "$kept"
+          fi
+          sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/cmake" /usr/local/bin/cmake
+          sudo ln -sf "$kept/cmake-4.4.4-linux-${machine}/bin/ctest" /usr/local/bin/ctest
+        fi
+
+    - name: Memory for template-heavy compilation
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${PRADIO_MEMORY_DONE:-0}" != "1" ]; then
+          PRADIO_SWAP_GB="${{ inputs.swap }}" bash "$GITHUB_WORKSPACE/.github/scripts/memory.sh"
+          echo "PRADIO_MEMORY_DONE=1" >> "$GITHUB_ENV"
+        fi
+
+    - name: The SDK, cached whole
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/pradio-emsdk
+        key: pradio-emsdk-6.0.13-${{ runner.os }}-v1
+
+    - name: Install the pinned SDK
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$HOME/.cache/pradio-emsdk"
+        if [ ! -x "$sdk/emsdk" ]; then
+          git clone --depth 1 https://github.com/emscripten-core/emsdk.git "$sdk"
+        fi
+        "$sdk/emsdk" install 6.0.13
+        "$sdk/emsdk" activate 6.0.13
+        echo "$sdk/upstream/emscripten" >> "$GITHUB_PATH"
+        echo "$sdk/upstream/bin" >> "$GITHUB_PATH"
+        echo "EM_CONFIG=$sdk/.emscripten" >> "$GITHUB_ENV"
+
+    - name: The SDK's libc++, given what libc++ 23 added
+      shell: bash
+      run: |
+        set -euo pipefail
+        sdk="$HOME/.cache/pradio-emsdk/upstream/emscripten"
+        python3 "$GITHUB_WORKSPACE/tools/prepare_libcxx.py" \
+          --libcxx /usr/lib/llvm-23/include/c++/v1 \
+          --tree "$sdk/system/lib/libcxx/include" \
+          --tree "$sdk/cache/sysroot/include/c++/v1"
+
+    - name: Say the SDK
+      shell: bash
+      run: |
+        emcc --version | head -2
+        ls "$HOME/.cache/pradio-emsdk/upstream/bin/clang-scan-deps"

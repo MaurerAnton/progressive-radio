@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: web
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - uses: ./.github/actions/web-setup
+      - name: Where the standard library's modules are
+        run: |
+          set -euo pipefail
+          json="$(em++ -print-file-name=libc++.modules.json 2>/dev/null || true)"
+          if [ ! -f "$json" ]; then
+            json="$(find "$HOME/.cache/pradio-emsdk/upstream/emscripten/cache/sysroot" \
+              -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          fi
+          if [ ! -f "$json" ]; then
+            echo "::error::no libc++.modules.json came with this SDK"
+            exit 1
+          fi
+          echo "found $json"
+          echo "PRADIO_MODULES_JSON=$json" >> "$GITHUB_ENV"
+      - name: Configure
+        run: |
+          emcmake cmake -S . -B build-web -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG="-Os -g0" \
+            -DCMAKE_C_FLAGS_DEBUG="-Os -g0" \
+            -DCMAKE_C_FLAGS="-pthread -msimd128" \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++ -fexceptions -pthread -msimd128" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$PRADIO_MODULES_JSON" \
+            -DCMAKE_CXX_COMPILER_CLANG_SCAN_DEPS="$HOME/.cache/pradio-emsdk/upstream/bin/clang-scan-deps" \
+            -DPRADIO_TESTS=OFF \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+      - name: Build
+        run: cmake --build build-web --target progressive-radio -- -k 0
+      - name: Say how big it came out
+        run: |
+          ls -l build-web/*.wasm build-web/*.js 2>/dev/null || true
+          ls -l build-web/web
+          cat build-web/web/build.json
+      - name: Upload WASM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-web-wasm
+          path: |
+            build-web/web
+            build-web/progressive-radio.wasm
+            build-web/progressive-radio.js
+          if-no-files-found: error
+      - name: Upload the page (GitHub Pages)
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: build-web/web
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

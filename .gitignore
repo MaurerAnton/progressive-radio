@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+/build/
+/build-*/
+/.cache/
+*.o
+*.pcm
+*.bmi
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.apk
+*.wasm
+*.js.symbols
+*.user
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/

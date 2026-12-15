@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Progressive Radio
+GenericName=Internet Radio Player
+Comment=Multi-platform internet radio player
+Exec=/usr/local/bin/progressive-radio
+TryExec=/usr/local/bin/progressive-radio
+Icon=progressive-radio
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=radio;internet radio;stream;player;music;
+StartupNotify=true
+StartupWMClass=progressive-radio

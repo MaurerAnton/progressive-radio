@@ -1,0 +1,917 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Radio audio engine: HTTP/ICY/HLS streaming worker, unified decoding, and SDL3 playback with ducking.
+module;
+
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+#include <SDL3/SDL.h>
+#endif
+
+export module pradio.audio.engine;
+
+import std;
+import pradio.core;
+import pradio.net;
+import pradio.playlist;
+import pradio.stream;
+import pradio.audio.decoder;
+
+export namespace pradio::audio {
+
+using PcmTapFn = void (*)(std::span<const float> interleaved, std::int32_t sample_rate,
+                          std::int32_t channels, void* user);
+using MetaCallbackFn = void (*)(const TrackMeta& meta, void* user);
+using StateCallbackFn = void (*)(PlaybackState state, std::string_view detail, void* user);
+
+namespace {
+
+inline constexpr const char* kUserAgent =
+    "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";
+
+inline constexpr std::int32_t kTargetSampleRate = 48000;
+inline constexpr std::int32_t kTargetChannels = 2;
+
+struct StreamContext {
+  std::stop_token stop;
+  bool headers_received = false;
+  int status = 0;
+  std::string content_type;
+  std::string final_url;
+  std::size_t icy_metaint = 0;
+  std::string icy_name;
+  std::string icy_br;
+  bool stop_stream = false;
+  bool peek_mode = false;
+  std::vector<std::uint8_t> peek_prefix;
+
+  pradio::stream::IcyDemuxer demuxer;
+  StreamDecoder decoder;
+  AudioCodec sniffed_codec = AudioCodec::unknown;
+  std::vector<std::uint8_t> pre_sniff_buf;
+  bool decoder_ready = false;
+
+  // Callbacks to engine sink
+  void* engine_user = nullptr;
+  PcmTapFn tap_fn = nullptr;
+  MetaCallbackFn meta_fn = nullptr;
+  StateCallbackFn state_fn = nullptr;
+  std::atomic<std::uint64_t>* generation = nullptr;
+  std::uint64_t gen = 0;
+
+  const Station* station = nullptr;
+};
+
+void fill_track_meta(const Station& station, std::string_view raw_title, TrackMeta& meta) {
+  meta.raw_title = std::string(raw_title);
+  auto [artist, title] = pradio::stream::split_artist_title(raw_title);
+  meta.artist = std::move(artist);
+  meta.title = std::move(title);
+  meta.station_name = station.name;
+  meta.genre = station.tags.empty() ? std::string{} : station.tags.front();
+  meta.bitrate = station.bitrate;
+  meta.updated_epoch_ms = now_epoch_ms();
+}
+
+struct ResolvedSource {
+  enum class Kind { direct_audio, hls, error };
+  Kind kind = Kind::error;
+  std::string url;
+  std::string content_type;
+  std::string error;
+  bool resolved_from_playlist = false;
+};
+
+// Peek URL up to 1024 bytes to detect playlists or direct audio streams.
+ResolvedSource probe_source(const std::string& url, std::stop_token stop) {
+  ResolvedSource res;
+  res.url = url;
+
+  struct PeekState {
+    std::string content_type;
+    std::string final_url;
+    int status = 0;
+    std::vector<std::uint8_t> prefix;
+    std::string error;
+  } peek;
+
+  pradio::net::HttpRequest req;
+  req.method = "GET";
+  req.url = url;
+  req.connect_timeout_ms = 10000;
+  req.read_timeout_ms = 10000;
+  req.headers.emplace_back("User-Agent", kUserAgent);
+  req.headers.emplace_back("Icy-MetaData", "1");
+
+  auto on_headers = +[](const pradio::net::StreamHeaders& sh, void* user) {
+    auto* st = static_cast<PeekState*>(user);
+    st->status = sh.status;
+    st->final_url = sh.final_url;
+    if (auto it = sh.headers_lower.find("content-type"); it != sh.headers_lower.end()) {
+      st->content_type = it->second;
+    }
+  };
+
+  auto on_chunk = +[](std::span<const std::uint8_t> chunk, void* user) -> bool {
+    auto* st = static_cast<PeekState*>(user);
+    const std::size_t need = 1024 - st->prefix.size();
+    const std::size_t take = std::min(need, chunk.size());
+    st->prefix.insert(st->prefix.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(take));
+    // Stop as soon as we have enough prefix to identify the stream type.
+    return st->prefix.size() < 512;
+  };
+
+  auto stream_res = pradio::net::stream_get(req, on_headers, on_chunk, &peek, stop);
+  if (stop.stop_requested()) {
+    res.error = "cancelled";
+    return res;
+  }
+  if (!stream_res && peek.status == 0) {
+    res.error = stream_res.error();
+    return res;
+  }
+  if (peek.status >= 400) {
+    res.error = std::format("HTTP {}", peek.status);
+    return res;
+  }
+
+  res.url = peek.final_url.empty() ? url : peek.final_url;
+  res.content_type = peek.content_type;
+
+  if (pradio::stream::looks_like_playlist(peek.content_type, res.url, peek.prefix)) {
+    const std::string lower_ct = to_lower_ascii(peek.content_type);
+    const std::string lower_url = to_lower_ascii(res.url);
+    const bool is_hls = (lower_ct.find("mpegurl") != std::string::npos) ||
+                        (lower_url.find(".m3u8") != std::string::npos);
+    const AudioCodec sniffed = pradio::stream::sniff_codec(
+        peek.content_type, std::span<const std::uint8_t>(peek.prefix.data(), peek.prefix.size()));
+    if (is_hls || sniffed == AudioCodec::hls) {
+      res.kind = ResolvedSource::Kind::hls;
+      return res;
+    }
+    // Fetch full M3U / PLS body and extract first stream URL.
+    pradio::net::HttpRequest list_req;
+    list_req.method = "GET";
+    list_req.url = res.url;
+    list_req.headers.emplace_back("User-Agent", kUserAgent);
+    auto resp = pradio::net::request(list_req, stop);
+    if (!resp.error.empty() || resp.status < 200 || resp.status >= 300) {
+      res.error = resp.error.empty() ? std::format("playlist HTTP {}", resp.status) : resp.error;
+      return res;
+    }
+    std::vector<pradio::playlist::PlaylistEntry> entries;
+    if (resp.body.find("[playlist]") != std::string::npos ||
+        resp.body.find("[Playlist]") != std::string::npos ||
+        to_lower_ascii(resp.content_type).find("scpls") != std::string::npos) {
+      entries = pradio::playlist::parse_pls(resp.body);
+    } else {
+      entries = pradio::playlist::parse_m3u(resp.body);
+    }
+    if (entries.empty() || entries.front().url.empty()) {
+      res.error = "playlist contained no stream URLs";
+      return res;
+    }
+    res.kind = ResolvedSource::Kind::direct_audio;
+    res.url = pradio::playlist::resolve_url(res.url, entries.front().url);
+    res.content_type.clear();
+    res.resolved_from_playlist = true;
+    return res;
+  }
+
+  res.kind = ResolvedSource::Kind::direct_audio;
+  return res;
+}
+
+}  // namespace
+
+class RadioEngine {
+ public:
+  RadioEngine() = default;
+
+  ~RadioEngine() { shutdown(); }
+
+  RadioEngine(const RadioEngine&) = delete;
+  RadioEngine& operator=(const RadioEngine&) = delete;
+
+  bool init_output() {
+    if (output_initialized_) {
+      return true;
+    }
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_STREAM_ROLE, "Media");
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+      if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        return false;
+      }
+    }
+    SDL_AudioSpec device_spec{};
+    device_spec.format = SDL_AUDIO_F32;
+    device_spec.channels = static_cast<int>(kTargetChannels);
+    device_spec.freq = static_cast<int>(kTargetSampleRate);
+
+    device_id_ = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec);
+    if (device_id_ == 0) {
+      return false;
+    }
+    if (!SDL_GetAudioDeviceFormat(device_id_, &received_spec_, nullptr)) {
+      received_spec_ = device_spec;
+    }
+
+    SDL_AudioSpec src_spec{};
+    src_spec.format = SDL_AUDIO_F32;
+    src_spec.channels = static_cast<int>(kTargetChannels);
+    src_spec.freq = static_cast<int>(kTargetSampleRate);
+
+    radio_stream_ = SDL_CreateAudioStream(&src_spec, &received_spec_);
+    announcer_stream_ = SDL_CreateAudioStream(&src_spec, &received_spec_);
+    if (!radio_stream_ || !announcer_stream_) {
+      if (radio_stream_) {
+        SDL_DestroyAudioStream(radio_stream_);
+        radio_stream_ = nullptr;
+      }
+      if (announcer_stream_) {
+        SDL_DestroyAudioStream(announcer_stream_);
+        announcer_stream_ = nullptr;
+      }
+      SDL_CloseAudioDevice(device_id_);
+      device_id_ = 0;
+      return false;
+    }
+    if (!SDL_BindAudioStream(device_id_, radio_stream_)) {
+      SDL_DestroyAudioStream(radio_stream_);
+      radio_stream_ = nullptr;
+      SDL_DestroyAudioStream(announcer_stream_);
+      announcer_stream_ = nullptr;
+      SDL_CloseAudioDevice(device_id_);
+      device_id_ = 0;
+      return false;
+    }
+    // Bind the second stream as well; text-to-speech PCM is mixed in software
+    // with sample-accurate ducking into radio_stream_, while announcer_stream_
+    // remains attached to the device for direct SDL playback fallback.
+    SDL_BindAudioStream(device_id_, announcer_stream_);
+    SDL_ResumeAudioDevice(device_id_);
+    output_initialized_ = true;
+    return true;
+#else
+    output_initialized_ = true;
+    return true;
+#endif
+  }
+
+  void shutdown() {
+    stop_worker();
+    active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
+    state_.store(PlaybackState::stopped, std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+      announcer_queue_.clear();
+      announcer_play_head_ = 0;
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+      if (radio_stream_) {
+        SDL_DestroyAudioStream(radio_stream_);
+        radio_stream_ = nullptr;
+      }
+      if (announcer_stream_) {
+        SDL_DestroyAudioStream(announcer_stream_);
+        announcer_stream_ = nullptr;
+      }
+      if (converter_stream_) {
+        SDL_DestroyAudioStream(converter_stream_);
+        converter_stream_ = nullptr;
+      }
+      if (device_id_ != 0) {
+        SDL_CloseAudioDevice(device_id_);
+        device_id_ = 0;
+      }
+#endif
+    }
+    output_initialized_ = false;
+  }
+
+  void play(const Station& station) {
+    stop_worker();
+    {
+      std::lock_guard<std::mutex> lock(station_mu_);
+      current_station_ = station;
+    }
+    if (!output_initialized_) {
+      init_output();
+    }
+    const std::uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    set_state(PlaybackState::connecting, "Connecting to " + station.name);
+    worker_ = std::jthread([this, gen, station](std::stop_token stop) {
+      worker_main(stop, gen, station);
+    });
+  }
+
+  void stop() {
+    generation_.fetch_add(1, std::memory_order_acq_rel);
+    stop_worker();
+    clear_announcer_audio();
+    active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
+    set_state(PlaybackState::stopped, "Stopped");
+  }
+
+  void set_volume(float vol) {
+    const float clamped = std::clamp(vol, 0.0f, 1.5f);
+    std::lock_guard<std::mutex> lock(gain_mu_);
+    volume_ = clamped;
+  }
+
+  void set_muted(bool muted) {
+    std::lock_guard<std::mutex> lock(gain_mu_);
+    muted_ = muted;
+  }
+
+  void set_ducking(bool active, float duck_ratio) {
+    std::lock_guard<std::mutex> lock(gain_mu_);
+    duck_active_ = active;
+    duck_ratio_ = std::clamp(duck_ratio, 0.0f, 1.0f);
+  }
+
+  void push_announcer_pcm(std::span<const float> samples, std::int32_t sample_rate, std::int32_t channels) {
+    if (samples.empty() || sample_rate <= 0 || channels <= 0) {
+      return;
+    }
+    std::vector<float> converted;
+    convert_to_target(samples, sample_rate, channels, converted);
+    if (converted.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    announcer_queue_.insert(announcer_queue_.end(), converted.begin(), converted.end());
+    if (announcer_queue_.size() > 48000 * 2 * 30) {
+      announcer_queue_.erase(announcer_queue_.begin(),
+                             announcer_queue_.end() - static_cast<std::ptrdiff_t>(48000 * 2 * 30));
+    }
+    // Pump announcer audio even if radio isn't pushing right now.
+    pump_mixed_locked(0);
+  }
+
+  void clear_announcer_audio() {
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    announcer_queue_.clear();
+    announcer_play_head_ = announcer_queue_.size();
+  }
+
+  void set_callbacks(PcmTapFn tap, MetaCallbackFn meta, StateCallbackFn state, void* user) {
+    std::lock_guard<std::mutex> lock(cb_mu_);
+    tap_fn_ = tap;
+    meta_fn_ = meta;
+    state_fn_ = state;
+    cb_user_ = user;
+  }
+
+  PlaybackState state() const noexcept { return state_.load(std::memory_order_acquire); }
+
+  std::string status_detail() const {
+    std::lock_guard<std::mutex> lock(status_mu_);
+    return status_detail_;
+  }
+
+  AudioCodec active_codec() const noexcept { return active_codec_.load(std::memory_order_acquire); }
+
+ private:
+  void stop_worker() {
+    if (worker_.joinable()) {
+      worker_.request_stop();
+      worker_.join();
+    }
+  }
+
+  void set_state(PlaybackState s, std::string_view detail) {
+    state_.store(s, std::memory_order_release);
+    std::string detail_copy(detail);
+    {
+      std::lock_guard<std::mutex> lock(status_mu_);
+      status_detail_ = detail_copy;
+    }
+    StateCallbackFn fn = nullptr;
+    void* user = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(cb_mu_);
+      fn = state_fn_;
+      user = cb_user_;
+    }
+    if (fn) {
+      fn(s, detail_copy, user);
+    }
+  }
+
+  void emit_meta(const TrackMeta& meta) {
+    MetaCallbackFn fn = nullptr;
+    void* user = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(cb_mu_);
+      fn = meta_fn_;
+      user = cb_user_;
+    }
+    if (fn) {
+      fn(meta, user);
+    }
+  }
+
+  void emit_tap(std::span<const float> interleaved, std::int32_t rate, std::int32_t channels) {
+    PcmTapFn fn = nullptr;
+    void* user = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(cb_mu_);
+      fn = tap_fn_;
+      user = cb_user_;
+    }
+    if (fn) {
+      fn(interleaved, rate, channels, user);
+    }
+  }
+
+  void convert_to_target(std::span<const float> samples, std::int32_t src_rate,
+                         std::int32_t src_channels, std::vector<float>& out) {
+    if (src_rate == kTargetSampleRate && src_channels == kTargetChannels) {
+      out.assign(samples.begin(), samples.end());
+      return;
+    }
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    if (!converter_stream_) {
+      const SDL_AudioSpec dst_spec{SDL_AUDIO_F32, static_cast<int>(kTargetChannels),
+                                   static_cast<int>(kTargetSampleRate)};
+      converter_stream_ = SDL_CreateAudioStream(nullptr, &dst_spec);
+    }
+    if (converter_stream_) {
+      const SDL_AudioSpec src_spec{SDL_AUDIO_F32, static_cast<int>(src_channels),
+                                   static_cast<int>(src_rate)};
+      SDL_SetAudioStreamFormat(converter_stream_, &src_spec, nullptr);
+      SDL_PutAudioStreamData(converter_stream_, samples.data(),
+                             static_cast<int>(samples.size() * sizeof(float)));
+      const int avail = SDL_GetAudioStreamAvailable(converter_stream_);
+      if (avail > 0) {
+        out.resize(static_cast<std::size_t>(avail) / sizeof(float));
+        SDL_GetAudioStreamData(converter_stream_, out.data(), avail);
+      }
+    }
+#endif
+    if (out.empty()) {
+      out.assign(samples.begin(), samples.end());
+    }
+  }
+
+  void push_radio_pcm(std::span<const float> samples, std::int32_t rate, std::int32_t channels) {
+    emit_tap(samples, rate, channels);
+    std::vector<float> stereo;
+    convert_to_target(samples, rate, channels, stereo);
+    if (stereo.empty()) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    pump_mixed_locked(&stereo);
+  }
+
+  void pump_mixed_locked(const std::vector<float>* radio_stereo) {
+    // Compute target gains.
+    float radio_target = 0.0f;
+    float ann_target = 0.0f;
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      const float base = muted_ ? 0.0f : volume_;
+      radio_target = base * (duck_active_ ? duck_ratio_ : 1.0f);
+      ann_target = base;
+    }
+
+    const std::size_t radio_frames = radio_stereo ? (radio_stereo->size() / 2) : 0;
+    const std::size_t ann_frames = (announcer_queue_.size() - announcer_play_head_) / 2;
+    const std::size_t mix_frames = std::max(radio_frames, ann_frames);
+    if (mix_frames == 0) {
+      return;
+    }
+
+    std::vector<float> mix(mix_frames * 2, 0.0f);
+    constexpr float kRampPerFrame = 0.005f;  // ~5ms smooth ramp at 48 kHz (step per frame)
+    for (std::size_t i = 0; i < mix_frames; ++i) {
+      cur_radio_gain_ += std::clamp(radio_target - cur_radio_gain_, -kRampPerFrame, kRampPerFrame);
+      cur_ann_gain_ += std::clamp(ann_target - cur_ann_gain_, -kRampPerFrame, kRampPerFrame);
+
+      float l = 0.0f;
+      float r = 0.0f;
+      if (radio_stereo && i < radio_frames) {
+        l += (*radio_stereo)[i * 2] * cur_radio_gain_;
+        r += (*radio_stereo)[i * 2 + 1] * cur_radio_gain_;
+      }
+      if (ann_frames > 0 && i < ann_frames) {
+        const std::size_t idx = announcer_play_head_ + i * 2;
+        l += announcer_queue_[idx] * cur_ann_gain_;
+        r += announcer_queue_[idx + 1] * cur_ann_gain_;
+      }
+      mix[i * 2] = std::clamp(l, -1.0f, 1.0f);
+      mix[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+    }
+
+    const std::size_t consumed_ann = std::min(ann_frames, mix_frames);
+    announcer_play_head_ += consumed_ann * 2;
+    if (announcer_play_head_ >= announcer_queue_.size()) {
+      announcer_queue_.clear();
+      announcer_play_head_ = 0;
+    } else if (announcer_play_head_ > 48000 * 2 * 4) {
+      announcer_queue_.erase(announcer_queue_.begin(),
+                             announcer_queue_.begin() + static_cast<std::ptrdiff_t>(announcer_play_head_));
+      announcer_play_head_ = 0;
+    }
+
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    if (radio_stream_) {
+      // Keep latency bounded if SDL device buffer runs far behind (~2 seconds max).
+      const int max_queued_bytes = kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) * 2;
+      if (SDL_GetAudioStreamQueued(radio_stream_) > max_queued_bytes) {
+        SDL_ClearAudioStream(radio_stream_);
+      }
+      SDL_PutAudioStreamData(radio_stream_, mix.data(),
+                             static_cast<int>(mix.size() * sizeof(float)));
+    }
+#endif
+  }
+
+  void process_audio_bytes(const Station& station, StreamContext& ctx,
+                           std::span<const std::uint8_t> audio_bytes) {
+    if (audio_bytes.empty()) {
+      return;
+    }
+    if (!ctx.decoder_ready) {
+      ctx.pre_sniff_buf.insert(ctx.pre_sniff_buf.end(), audio_bytes.begin(), audio_bytes.end());
+      if (ctx.pre_sniff_buf.size() >= 64) {
+        ctx.sniffed_codec = pradio::stream::sniff_codec(
+            ctx.content_type,
+            std::span<const std::uint8_t>(ctx.pre_sniff_buf.data(), ctx.pre_sniff_buf.size()));
+        if (ctx.sniffed_codec != AudioCodec::unknown &&
+            ctx.sniffed_codec != AudioCodec::hls) {
+          ctx.decoder.reset(ctx.sniffed_codec);
+          ctx.decoder_ready = true;
+          active_codec_.store(ctx.sniffed_codec, std::memory_order_release);
+          ctx.decoder.feed(ctx.pre_sniff_buf);
+          ctx.pre_sniff_buf.clear();
+        } else if (ctx.pre_sniff_buf.size() >= 4096) {
+          // Fallback default to MP3 if signature never matched.
+          ctx.sniffed_codec = AudioCodec::mp3;
+          ctx.decoder.reset(AudioCodec::mp3);
+          ctx.decoder_ready = true;
+          active_codec_.store(AudioCodec::mp3, std::memory_order_release);
+          ctx.decoder.feed(ctx.pre_sniff_buf);
+          ctx.pre_sniff_buf.clear();
+        }
+      }
+      return;
+    }
+
+    ctx.decoder.feed(audio_bytes);
+    auto chunks = ctx.decoder.decode_available();
+    for (const auto& chunk : chunks) {
+      if (chunk.samples.empty() || chunk.channels <= 0 || chunk.sample_rate <= 0) {
+        continue;
+      }
+      set_state(PlaybackState::playing, "Streaming " + station.name);
+      push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+    }
+  }
+
+  void handle_icy_metadata(const Station& station, StreamContext& ctx,
+                           const pradio::stream::IcyMetadata& icy) {
+    if (icy.stream_title.empty()) {
+      return;
+    }
+    TrackMeta meta;
+    fill_track_meta(station, icy.stream_title, meta);
+    emit_meta(meta);
+  }
+
+  void run_direct_stream(const Station& station, const std::string& url,
+                         const std::string& known_ct, std::stop_token stop,
+                         std::uint64_t gen) {
+    std::int32_t backoff_ms = 1000;
+
+    while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+      StreamContext ctx;
+      ctx.stop = stop;
+      ctx.content_type = known_ct;
+      ctx.station = &station;
+      ctx.engine_user = this;
+      ctx.generation = &generation_;
+      ctx.gen = gen;
+
+      if (backoff_ms > 1000) {
+        set_state(PlaybackState::buffering, std::format("Reconnecting to {} ({} ms)", station.name, backoff_ms));
+      }
+
+      pradio::net::HttpRequest req;
+      req.method = "GET";
+      req.url = url;
+      req.connect_timeout_ms = 10000;
+      req.read_timeout_ms = 15000;
+      req.headers.emplace_back("User-Agent", kUserAgent);
+      req.headers.emplace_back("Icy-MetaData", "1");
+
+      auto on_headers = +[](const pradio::net::StreamHeaders& sh, void* user) {
+        auto* c = static_cast<StreamContext*>(user);
+        c->headers_received = true;
+        c->status = sh.status;
+        c->final_url = sh.final_url;
+        if (auto it = sh.headers_lower.find("content-type"); it != sh.headers_lower.end()) {
+          c->content_type = it->second;
+        } else if (c->content_type.empty()) {
+          auto l1 = sh.headers_lower.find("icy-description");
+          if (l1 != sh.headers_lower.end()) {
+            c->content_type = l1->second;
+          }
+        }
+        if (auto it = sh.headers_lower.find("icy-metaint"); it != sh.headers_lower.end()) {
+          std::size_t v = 0;
+          const auto [ptr, ec] = std::from_chars(it->second.data(),
+                                                 it->second.data() + it->second.size(), v);
+          if (ec == std::errc{} && ptr == it->second.data() + it->second.size() && v > 0) {
+            c->icy_metaint = v;
+          }
+        }
+        if (auto it = sh.headers_lower.find("icy-name"); it != sh.headers_lower.end()) {
+          c->icy_name = it->second;
+        }
+        if (auto it = sh.headers_lower.find("icy-br"); it != sh.headers_lower.end()) {
+          c->icy_br = it->second;
+        }
+        c->demuxer.reset(c->icy_metaint);
+      };
+
+      auto on_chunk = +[](std::span<const std::uint8_t> bytes, void* user) -> bool {
+        auto* c = static_cast<StreamContext*>(user);
+        if (c->stop.stop_requested() || c->stop_stream) {
+          return false;
+        }
+        auto fed = c->demuxer.feed(bytes);
+        for (const auto& meta_ev : fed.metadata_events) {
+          if (auto* engine = static_cast<RadioEngine*>(c->engine_user)) {
+            engine->handle_icy_metadata(*c->station, *c, meta_ev);
+          }
+        }
+        if (!fed.audio_bytes.empty()) {
+          if (auto* engine = static_cast<RadioEngine*>(c->engine_user)) {
+            engine->process_audio_bytes(*c->station,
+                                        *c,
+                                        std::span<const std::uint8_t>(fed.audio_bytes.data(),
+                                                                      fed.audio_bytes.size()));
+          }
+        }
+        return !(c->stop.stop_requested() ||
+                 (c->generation && c->generation->load(std::memory_order_acquire) != c->gen));
+      };
+
+      auto result = pradio::net::stream_get(req, on_headers, on_chunk, &ctx, stop);
+      if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+        break;
+      }
+
+      if (!result) {
+        set_state(PlaybackState::buffering,
+                  std::format("Stream error: {}", result.error()));
+      } else {
+        set_state(PlaybackState::buffering, "Stream ended; reconnecting");
+      }
+
+      // Exponential backoff capped at 15s, sleeping interruptively via stop_token.
+      const auto sleep_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(backoff_ms);
+      while (std::chrono::steady_clock::now() < sleep_until) {
+        if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      backoff_ms = std::min<std::int32_t>(backoff_ms * 2, 15000);
+    }
+  }
+
+  void run_hls_stream(const Station& station, std::string playlist_url,
+                      std::stop_token stop, std::uint64_t gen) {
+    std::uint64_t last_seq = 0;
+    std::uint64_t first_seq = 0;
+    bool have_seq = false;
+    bool codec_detected = false;
+    AudioCodec elem_codec = AudioCodec::unknown;
+    StreamDecoder decoder;
+    pradio::playlist::MpegTsAudioDemuxer ts_demuxer;
+    std::int32_t backoff_ms = 1000;
+
+    auto fetch_text = [&](const std::string& u) -> std::string {
+      pradio::net::HttpRequest req;
+      req.method = "GET";
+      req.url = u;
+      req.connect_timeout_ms = 10000;
+      req.read_timeout_ms = 12000;
+      req.headers.emplace_back("User-Agent", kUserAgent);
+      auto resp = pradio::net::request(req, stop);
+      if (!resp.error.empty() || resp.status < 200 || resp.status >= 300) {
+        return {};
+      }
+      return resp.body;
+    };
+
+    while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+      std::string text = fetch_text(playlist_url);
+      if (text.empty()) {
+        set_state(PlaybackState::buffering, "Retrying HLS playlist");
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(backoff_ms);
+        while (std::chrono::steady_clock::now() < until) {
+          if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+            return;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        backoff_ms = std::min<std::int32_t>(backoff_ms * 2, 15000);
+        continue;
+      }
+      backoff_ms = 1000;
+
+      auto hls = pradio::playlist::parse_hls(text, playlist_url);
+
+      if (hls.is_master && !hls.variants.empty()) {
+        // Choose highest bandwidth variant.
+        const auto best = std::ranges::max_element(
+            hls.variants, [](const auto& a, const auto& b) { return a.bandwidth < b.bandwidth; });
+        if (best != hls.variants.end() && !best->uri.empty()) {
+          playlist_url = pradio::playlist::resolve_url(playlist_url, best->uri);
+          continue;
+        }
+      }
+
+      // Determine media sequences.
+      if (!hls.segments.empty()) {
+        if (!hls.segments.front().sequence && hls.media_sequence > 0) {
+          for (std::size_t i = 0; i < hls.segments.size(); ++i) {
+            hls.segments[i].sequence = hls.media_sequence + i;
+          }
+        } else if (first_seq == 0 && hls.segments.front().sequence == 0) {
+          for (std::size_t i = 0; i < hls.segments.size(); ++i) {
+            hls.segments[i].sequence = i + 1;
+          }
+        }
+
+        for (const auto& seg : hls.segments) {
+          if (have_seq && seg.sequence <= last_seq) {
+            continue;
+          }
+          if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+            return;
+          }
+          const std::string seg_url = pradio::playlist::resolve_url(playlist_url, seg.uri);
+
+          std::vector<std::uint8_t> seg_bytes;
+          pradio::net::HttpRequest sreq;
+          sreq.method = "GET";
+          sreq.url = seg_url;
+          sreq.headers.emplace_back("User-Agent", kUserAgent);
+          auto resp = pradio::net::request(sreq, stop);
+          if (resp.error.empty() && resp.status >= 200 && resp.status < 300) {
+            seg_bytes.assign(resp.body.begin(), resp.body.end());
+          }
+          if (seg_bytes.empty()) {
+            continue;
+          }
+
+          last_seq = seg.sequence;
+          have_seq = true;
+
+          // Check if MPEG-TS (0x47 sync byte) or direct audio segment.
+          const bool is_ts = seg_bytes.size() >= 188 && seg_bytes[0] == 0x47 &&
+                             (seg_bytes.size() < 376 || seg_bytes[188] == 0x47);
+          std::span<const std::uint8_t> elem_span;
+          std::vector<std::uint8_t> extracted;
+          if (is_ts) {
+            extracted = ts_demuxer.push(std::span<const std::uint8_t>(seg_bytes.data(), seg_bytes.size()));
+            elem_span = std::span<const std::uint8_t>(extracted.data(), extracted.size());
+            if (elem_codec == AudioCodec::unknown && ts_demuxer.detected_codec() != AudioCodec::unknown) {
+              elem_codec = ts_demuxer.detected_codec();
+            }
+          } else {
+            elem_span = std::span<const std::uint8_t>(seg_bytes.data(), seg_bytes.size());
+          }
+          if (elem_span.empty()) {
+            continue;
+          }
+
+          if (!codec_detected) {
+            if (elem_codec == AudioCodec::unknown) {
+              elem_codec = pradio::stream::sniff_codec("", elem_span.subspan(0, std::min<std::size_t>(elem_span.size(), 512)));
+            }
+            if (elem_codec == AudioCodec::unknown) {
+              elem_codec = AudioCodec::aac;
+            }
+            decoder.reset(elem_codec);
+            codec_detected = true;
+            active_codec_.store(elem_codec, std::memory_order_release);
+          }
+
+          decoder.feed(elem_span);
+          auto pcm_chunks = decoder.decode_available();
+          for (const auto& chunk : pcm_chunks) {
+            if (!chunk.samples.empty()) {
+              set_state(PlaybackState::playing, "Streaming " + station.name);
+              push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+            }
+          }
+        }
+      }
+
+      // Wait roughly target duration before polling playlist again.
+      const std::int32_t wait_ms = hls.end_list
+                                       ? 500
+                                       : std::clamp<std::int32_t>(
+                                             static_cast<std::int32_t>(hls.target_duration * 1000.0), 1000, 10000);
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+      while (std::chrono::steady_clock::now() < until) {
+        if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+      if (hls.end_list && have_seq) {
+        break;
+      }
+    }
+  }
+
+  void worker_main(std::stop_token stop, std::uint64_t gen, Station station) {
+    // Resolve playlist nesting up to depth 3.
+    std::string current_url = station.stream_url;
+    std::string content_type;
+    bool target_is_hls = false;
+
+    for (int depth = 0; depth < 3; ++depth) {
+      if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+        return;
+      }
+      set_state(PlaybackState::connecting,
+                depth == 0 ? "Connecting to " + station.name
+                           : std::format("Resolving stream ({})", depth));
+      ResolvedSource res = probe_source(current_url, stop);
+      if (res.kind == ResolvedSource::Kind::error) {
+        if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+          return;
+        }
+        set_state(PlaybackState::error, res.error);
+        return;
+      }
+      current_url = res.url;
+      content_type = res.content_type;
+      if (res.kind == ResolvedSource::Kind::hls) {
+        target_is_hls = true;
+        break;
+      }
+      if (!res.resolved_from_playlist) {
+        break;
+      }
+    }
+
+    if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+      return;
+    }
+
+    if (target_is_hls) {
+      run_hls_stream(station, current_url, stop, gen);
+    } else {
+      run_direct_stream(station, current_url, content_type, stop, gen);
+    }
+  }
+
+  std::atomic<PlaybackState> state_{PlaybackState::stopped};
+  std::atomic<AudioCodec> active_codec_{AudioCodec::unknown};
+  std::atomic<std::uint64_t> generation_{0};
+  std::atomic<bool> output_initialized_{false};
+
+  std::mutex status_mu_;
+  std::string status_detail_ = "Idle";
+
+  std::mutex station_mu_;
+  Station current_station_;
+
+  std::mutex gain_mu_;
+  float volume_ = 0.85f;
+  bool muted_ = false;
+  bool duck_active_ = false;
+  float duck_ratio_ = 0.22f;
+  float cur_radio_gain_ = 0.85f;
+  float cur_ann_gain_ = 0.85f;
+
+  std::mutex cb_mu_;
+  PcmTapFn tap_fn_ = nullptr;
+  MetaCallbackFn meta_fn_ = nullptr;
+  StateCallbackFn state_fn_ = nullptr;
+  void* cb_user_ = nullptr;
+
+  std::mutex audio_mu_;
+  std::vector<float> announcer_queue_;
+  std::size_t announcer_play_head_ = 0;
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+  SDL_AudioDeviceID device_id_ = 0;
+  SDL_AudioSpec received_spec_{};
+  SDL_AudioStream* radio_stream_ = nullptr;
+  SDL_AudioStream* announcer_stream_ = nullptr;
+  SDL_AudioStream* converter_stream_ = nullptr;
+#endif
+
+  std::jthread worker_;
+};
+
+}  // namespace pradio::audio

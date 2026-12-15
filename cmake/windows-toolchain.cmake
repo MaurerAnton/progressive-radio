@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Windows cross-compilation toolchain for Linux -> x86_64 Windows.
+# Uses clang-23 + mingw-w64 + lld. Run on Linux, produces .exe for Windows.
+#
+# Used by local cross builds and verification; the Windows CI workflow
+# builds natively on Windows with llvm-mingw.
+
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_VERSION 10.0)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+
+# Compiler: clang targeting Windows via mingw-w64
+set(CMAKE_C_COMPILER clang-23)
+set(CMAKE_CXX_COMPILER clang++-23)
+set(CMAKE_RC_COMPILER llvm-rc-23)
+
+# Target triple for Windows GNU (mingw). clang 23's cpuid.h declares
+# __cpuidex static; mingw's intrin.h declares it not static. Defining the
+# guard keeps clang's copy out; mingw's own declarations stand.
+set(CMAKE_C_FLAGS_INIT "--target=x86_64-pc-windows-gnu -D__CPUID_H")
+set(CMAKE_CXX_FLAGS_INIT "--target=x86_64-pc-windows-gnu -D__CPUID_H")
+set(CMAKE_RC_FLAGS_INIT "--target=x86_64-pc-windows-gnu")
+
+# Linker: lld (COFF)
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=lld")
+set(CMAKE_MODULE_LINKER_FLAGS_INIT "-fuse-ld=lld")
+
+# mingw-w64 sysroot
+set(CMAKE_FIND_ROOT_PATH /usr/x86_64-w64-mingw32)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+# pkg-config is not used: Windows libraries do not use it.
+set(PKG_CONFIG_EXECUTABLE "/usr/bin/false")
+
+# Windows-specific suffixes.
+set(CMAKE_EXECUTABLE_SUFFIX ".exe")
+set(CMAKE_SHARED_LIBRARY_SUFFIX ".dll")
+set(CMAKE_STATIC_LIBRARY_SUFFIX ".lib")
+
+# Resource compiler works.
+set(CMAKE_RC_COMPILER_WORKS 1)
