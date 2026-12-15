@@ -157,10 +157,14 @@ ResolvedSource probe_source(const std::string& url, std::stop_token stop) {
       res.error = resp.error.empty() ? std::format("playlist HTTP {}", resp.status) : resp.error;
       return res;
     }
+    std::string playlist_ct;
+    if (auto it = resp.headers_lower.find("content-type"); it != resp.headers_lower.end()) {
+      playlist_ct = it->second;
+    }
     std::vector<pradio::playlist::PlaylistEntry> entries;
     if (resp.body.find("[playlist]") != std::string::npos ||
         resp.body.find("[Playlist]") != std::string::npos ||
-        to_lower_ascii(resp.content_type).find("scpls") != std::string::npos) {
+        to_lower_ascii(playlist_ct).find("scpls") != std::string::npos) {
       entries = pradio::playlist::parse_pls(resp.body);
     } else {
       entries = pradio::playlist::parse_m3u(resp.body);
@@ -881,7 +885,7 @@ class RadioEngine {
   std::atomic<std::uint64_t> generation_{0};
   std::atomic<bool> output_initialized_{false};
 
-  std::mutex status_mu_;
+  mutable std::mutex status_mu_;
   std::string status_detail_ = "Idle";
 
   std::mutex station_mu_;

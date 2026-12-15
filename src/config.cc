@@ -36,7 +36,7 @@ namespace {
   return std::string(value);
 }
 
-[[nodiscard]] std::string make_starter_station(
+[[nodiscard]] Station make_starter_station(
     std::string_view name,
     std::string_view stream_url,
     std::string_view homepage,

@@ -11,6 +11,8 @@ import pradio.net;
 
 export namespace pradio::directory {
 
+std::vector<std::string> fallback_mirrors();
+
 namespace detail {
 
 inline constexpr const char* kUserAgent =
@@ -188,7 +190,7 @@ void report_click(std::string_view station_uuid, std::string_view preferred_mirr
       req.connect_timeout_ms = 3000;
       req.read_timeout_ms = 3000;
       req.headers.emplace_back("User-Agent", kUserAgent);
-      const net::HttpResponse resp = net::request(req);
+      const net::HttpResponse resp = net::request(req, std::stop_token{});
       if (resp.error.empty() && resp.status >= 200 && resp.status < 300) {
         return;
       }

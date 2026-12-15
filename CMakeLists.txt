@@ -217,9 +217,10 @@ if(PRADIO_FAAD2 AND NOT PRADIO_BROWSER)
   pradio_find_package(faad2 REQUIRED)
 endif()
 
-# OpenSSL is used on native targets (Android uses the platform trust store
-# but still links OpenSSL for TLS). The browser build uses Emscripten fetch.
-if(NOT PRADIO_BROWSER)
+# OpenSSL is used on non-Windows native targets (Android uses the platform
+# trust store but still links OpenSSL for TLS). Windows uses native WinHTTP
+# and Winsock2 (net_windows.cc). The browser build uses Emscripten fetch.
+if(NOT PRADIO_BROWSER AND NOT WIN32)
   pradio_find_package(OpenSSL REQUIRED)
 endif()
 
@@ -297,7 +298,7 @@ target_link_libraries(pradio_core PUBLIC knot splice)
 # pradio_net: HTTP, TLS, streaming, directory and AI helpers.
 # ---------------------------------------------------------------------------
 set(pradio_net_trust)
-if(NOT PRADIO_BROWSER)
+if(NOT PRADIO_BROWSER AND NOT WIN32)
   pradio_overlay_source(src/platform/trust.cc pradio_net_trust)
 endif()
 pradio_overlay_source(src/net.cc pradio_net_source)
@@ -309,8 +310,11 @@ target_sources(pradio_net PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
 target_compile_features(pradio_net PUBLIC cxx_std_26)
 target_compile_options(pradio_net PUBLIC ${pradio_std_flags})
 target_link_libraries(pradio_net PUBLIC pradio_core)
-if(NOT PRADIO_BROWSER)
+if(NOT PRADIO_BROWSER AND NOT WIN32)
   target_link_libraries(pradio_net PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+endif()
+if(WIN32)
+  target_link_libraries(pradio_net PUBLIC winhttp ws2_32)
 endif()
 # ---------------------------------------------------------------------------
 # pradio_audio: decoding, playback engine, probing, autoswitch and TTS.

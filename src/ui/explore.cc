@@ -6,6 +6,7 @@ import skia;
 import skiff.scene;
 import skiff.nodes.flow;
 import pradio.core;
+import pradio.theme;
 import pradio.app.requests;
 import :metrics;
 import :icons;

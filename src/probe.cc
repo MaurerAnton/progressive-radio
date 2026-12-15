@@ -53,7 +53,7 @@ struct ProbeSessionState {
   void drain_decoder();
 };
 
-bool on_probe_headers(const pradio::net::StreamHeaders& hdrs, void* user) {
+void on_probe_headers(const pradio::net::StreamHeaders& hdrs, void* user) {
   auto* st = static_cast<ProbeSessionState*>(user);
   st->status = hdrs.status;
   st->final_url = hdrs.final_url;
@@ -75,7 +75,6 @@ bool on_probe_headers(const pradio::net::StreamHeaders& hdrs, void* user) {
     }
   }
   st->demuxer.reset(st->icy_metaint);
-  return true;
 }
 
 bool on_probe_chunk(std::span<const std::uint8_t> bytes, void* user) {

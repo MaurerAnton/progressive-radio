@@ -10,6 +10,7 @@ import skiff.nodes.scroll;
 import skiff.widgets.textbox;
 import skiff.widgets.theme;
 import pradio.core;
+import pradio.theme;
 import pradio.app.requests;
 import :metrics;
 import :icons;
@@ -341,7 +342,7 @@ using WindowScene = skiff::scene::Scene<RootView>;
 class AppWindow {
 public:
   explicit AppWindow(app::RequestQueue* queue)
-      : scene_(RootView(queue)) {}
+      : scene_(std::in_place, queue) {}
 
   [[nodiscard]] WindowScene& scene() noexcept { return scene_; }
   void sync(const ViewState& state) { scene_.root().update_view(state); }

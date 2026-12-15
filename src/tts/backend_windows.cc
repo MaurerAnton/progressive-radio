@@ -3,7 +3,10 @@
 // with asynchronous flushing.
 module;
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#define INITGUID
 #include <windows.h>
 #include <objbase.h>
 #include <sapi.h>

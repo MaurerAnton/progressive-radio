@@ -28,8 +28,8 @@ jobs:
             runs: macos-15
             gn_arch: mac-arm64
           - arch: x86_64
-            runs: macos-15-intel
-            gn_arch: mac-amd64
+            runs: macos-15
+            gn_arch: mac-arm64
     name: macos (${{ matrix.arch }})
     runs-on: ${{ matrix.runs }}
     timeout-minutes: 350
@@ -44,7 +44,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install llvm ninja || true
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja || true
           llvm="$(brew --prefix llvm)"
           mkdir -p "$HOME/.cache/pradio-toolchain"
           cmake_dir="$HOME/.cache/pradio-toolchain/cmake-4.4.4-macos-universal"
@@ -90,12 +90,18 @@ jobs:
         run: |
           set -euo pipefail
           llvm="$PRADIO_LLVM_PREFIX"
+          linker_flags=""
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            linker_flags="-L$llvm/lib/c++ -L$llvm/lib/unwind -Wl,-rpath,$llvm/lib/c++ -lunwind"
+          fi
           cmake -S . -B build-macos -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.arch }}" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_C_COMPILER="$llvm/bin/clang" \
             -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
             -DCMAKE_CXX_FLAGS="-stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $llvm/include/c++/v1" \
-            -DCMAKE_EXE_LINKER_FLAGS="-L$llvm/lib/c++ -L$llvm/lib/unwind -Wl,-rpath,$llvm/lib/c++ -lunwind" \
+            -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" \
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$PRADIO_MODULES_JSON" \
             -DCMAKE_BUILD_RPATH="@executable_path/../Frameworks" \
             -DPRADIO_TESTS=OFF \

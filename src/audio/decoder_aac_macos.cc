@@ -39,12 +39,12 @@ struct MacAacState {
   }
 };
 
-OSStatus parse_packets_proc(void* in_client_data, UInt32 in_number_packets,
-                            AudioStreamPacketDescription* in_packet_descriptions,
-                            const void* in_input_data, UInt32 in_input_data_byte_size) {
+void parse_packets_proc(void* in_client_data, UInt32 in_number_bytes,
+                        UInt32 in_number_packets, const void* in_input_data,
+                        AudioStreamPacketDescription* in_packet_descriptions) {
   auto* state = static_cast<MacAacState*>(in_client_data);
   if (!state || !in_input_data || in_number_packets == 0) {
-    return noErr;
+    return;
   }
 
   // Parse each ADTS packet as a single compressed packet via a simple
@@ -62,11 +62,11 @@ OSStatus parse_packets_proc(void* in_client_data, UInt32 in_number_packets,
   // Walk packets using descriptor sizes if present, otherwise treat whole buffer.
   UInt32 pos = 0;
   for (UInt32 p = 0; p < in_number_packets; ++p) {
-    UInt32 pkt_size = in_input_data_byte_size;
+    UInt32 pkt_size = in_number_bytes;
     if (in_packet_descriptions) {
       pkt_size = in_packet_descriptions[p].mDataByteSize;
     }
-    if (pos + pkt_size > in_input_data_byte_size) {
+    if (pos + pkt_size > in_number_bytes) {
       break;
     }
     ctx.supply.data = static_cast<const std::uint8_t*>(in_input_data) + pos;
@@ -122,7 +122,6 @@ OSStatus parse_packets_proc(void* in_client_data, UInt32 in_number_packets,
     }
     pos += pkt_size;
   }
-  return noErr;
 }
 
 void property_listener_proc(void* in_client_data, AudioFileStreamID in_stream,

@@ -124,7 +124,7 @@ public:
     spec.hoverBackground = hover_bg;
     spec.cornerRadius = radius;
     this->apply(spec);
-    fState.setCursor(skiff::scene::cursor::pointer{});
+    fState.setCursor(skiff::scene::cursor::hand{});
 
     if (icon_shape) {
       icon_.emplace(std::move(*icon_shape), fg);
@@ -283,7 +283,7 @@ public:
     spec.hoverBackground = p.button_hover;
     spec.cornerRadius = 14.0f;
     this->apply(spec);
-    fState.setCursor(skiff::scene::cursor::pointer{});
+    fState.setCursor(skiff::scene::cursor::hand{});
 
     skiff::scene::Spec ispec;
     ispec.width = 20.0f;
