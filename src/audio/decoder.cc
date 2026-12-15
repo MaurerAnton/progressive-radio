@@ -27,7 +27,7 @@ struct PcmChunk {
   std::int32_t channels = 2;
 };
 
-namespace {
+namespace detail {
 
 // ---------------------------------------------------------------------------
 // Ogg page parser shared by Opus and Vorbis streaming decoders.
@@ -225,7 +225,8 @@ struct FlacState {
   ~FlacState() { reset(); }
 };
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 class StreamDecoder {
  public:

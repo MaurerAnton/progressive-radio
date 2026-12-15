@@ -49,10 +49,10 @@ jobs:
             -DPRADIO_TESTS=ON \
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
       - name: Build the C++26 module libraries
-        run: cmake --build build --target pradio_core pradio_net pradio_audio --parallel 4
+        run: cmake --build build --target pradio_core pradio_net pradio_audio --parallel 4 -- -k 0
       - name: Build and run CTest unit tests
         run: |
-          cmake --build build --parallel 4
+          cmake --build build --parallel 4 -- -k 0
           ctest --test-dir build --output-on-failure
       - name: Android packaging checks on host
         run: python3 test/android_apk_test.py

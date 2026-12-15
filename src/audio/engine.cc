@@ -22,7 +22,7 @@ using PcmTapFn = void (*)(std::span<const float> interleaved, std::int32_t sampl
 using MetaCallbackFn = void (*)(const TrackMeta& meta, void* user);
 using StateCallbackFn = void (*)(PlaybackState state, std::string_view detail, void* user);
 
-namespace {
+namespace detail {
 
 inline constexpr const char* kUserAgent =
     "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";
@@ -180,7 +180,8 @@ ResolvedSource probe_source(const std::string& url, std::stop_token stop) {
   return res;
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 class RadioEngine {
  public:

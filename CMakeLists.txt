@@ -93,7 +93,7 @@ if(ANDROID)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
   include(cmake/android.cmake)
 elseif(WIN32)
-  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  if(MSVC)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
   endif()
 endif()
@@ -148,7 +148,7 @@ cme_declare_port(NAME splice PROVIDES splice
   VERSION 0.4.3
   LICENSE GPL-3.0-only
   TARGETS splice)
-cme_options(splice "SPLICE_TESTS OFF")
+cme_options(splice "SPLICE_TESTS OFF" "SPLICE_CONSTEXPR_STEPS ${PRADIO_CONSTEXPR_STEPS}")
 pradio_find_package(splice 0.4.3 REQUIRED)
 
 # alef, which skiff lays text out with.
@@ -158,7 +158,7 @@ cme_declare_port(NAME alef PROVIDES alef
   VERSION 0.1.1
   LICENSE AGPL-3.0-only
   TARGETS alef)
-cme_options(alef "ALEF_TESTS OFF")
+cme_options(alef "ALEF_TESTS OFF" "ALEF_CONSTEXPR_STEPS ${PRADIO_CONSTEXPR_STEPS}")
 
 # knot, with concrete writer frames and streaming raw JSON: what is not
 # typed is kept as JSON text, no tree.

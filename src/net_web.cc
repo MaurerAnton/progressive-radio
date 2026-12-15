@@ -158,7 +158,7 @@ ParsedUrl parse_url(std::string_view url) {
   return res;
 }
 
-namespace {
+namespace detail {
 
 std::map<std::string, std::string> parse_emscripten_headers(const std::string& raw) {
   std::map<std::string, std::string> out;
@@ -314,7 +314,8 @@ struct FetchTransfer {
   }
 };
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 HttpResponse request(const HttpRequest& req, std::stop_token stop) {
   HttpResponse res;

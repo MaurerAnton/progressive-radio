@@ -192,7 +192,7 @@ ParsedUrl parse_url(std::string_view url) {
   return res;
 }
 
-namespace {
+namespace detail {
 
 #if defined(_WIN32)
 using SocketRaw = SOCKET;
@@ -1069,7 +1069,8 @@ std::optional<std::string> read_chunked_body(ReaderBuffer& reader, std::string& 
   }
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 HttpResponse request(const HttpRequest& req, std::stop_token stop) {
   HttpResponse res;

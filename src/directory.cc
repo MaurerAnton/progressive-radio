@@ -11,7 +11,7 @@ import pradio.net;
 
 export namespace pradio::directory {
 
-namespace {
+namespace detail {
 
 inline constexpr const char* kUserAgent =
     "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";
@@ -87,7 +87,8 @@ std::expected<std::vector<Station>, std::string> fetch_json_with_failover(
   return std::unexpected(std::move(last_error));
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 struct SearchFilter {
   std::string query;

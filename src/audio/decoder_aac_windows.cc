@@ -37,7 +37,7 @@ struct AacPcm {
   std::int32_t channels = 2;
 };
 
-namespace {
+namespace detail {
 
 std::optional<std::size_t> adts_frame_size(std::span<const std::uint8_t> data) {
   if (data.size() < 7) {
@@ -77,7 +77,8 @@ std::int32_t adts_channels(std::span<const std::uint8_t> data) {
 }
 #endif
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 class AacDecoder {
  public:

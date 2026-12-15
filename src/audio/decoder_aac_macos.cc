@@ -17,7 +17,7 @@ struct AacPcm {
   std::int32_t channels = 2;
 };
 
-namespace {
+namespace detail {
 
 struct MacAacState {
   AudioFileStreamID stream = nullptr;
@@ -171,7 +171,8 @@ bool setup_converter(MacAacState* state) {
   return true;
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 class AacDecoder {
  public:

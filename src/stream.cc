@@ -14,7 +14,7 @@ struct IcyMetadata {
   std::string stream_url;
 };
 
-namespace {
+namespace detail {
 
 std::string_view trim_sv(std::string_view sv) noexcept {
   while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
@@ -122,7 +122,8 @@ std::string lower_ascii(std::string_view sv) {
   return out;
 }
 
-}  // namespace
+}  // namespace detail
+using namespace detail;
 
 IcyMetadata parse_icy_block(std::string_view raw) {
   IcyMetadata meta;
@@ -321,7 +322,7 @@ class IcyDemuxer {
   std::vector<std::uint8_t> meta_buf_;
 };
 
-namespace {
+namespace detail_2 {
 
 bool looks_like_id3(std::span<const std::uint8_t> prefix) {
   return prefix.size() >= 3 && prefix[0] == 'I' && prefix[1] == 'D' && prefix[2] == '3';
@@ -364,7 +365,8 @@ bool looks_like_mpeg_frame(std::span<const std::uint8_t> data) {
   return true;
 }
 
-}  // namespace
+}  // namespace detail_2
+using namespace detail_2;
 
 AudioCodec sniff_codec(std::string_view content_type, std::span<const std::uint8_t> prefix) {
   // 1. Binary container and frame signatures.

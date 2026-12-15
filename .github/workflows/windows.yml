@@ -114,7 +114,7 @@ jobs:
         run: |
           $root = "$env:USERPROFILE\pradio-toolchain"
           $mingw = "$root\llvm-mingw\bin"
-          & "$mingw\cmake.exe" -S . -B build-windows -G Ninja `
+          & "$root\cmake\bin\cmake.exe" -S . -B build-windows -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER="$mingw\${{ matrix.target }}-clang.exe" `
             -DCMAKE_CXX_COMPILER="$mingw\${{ matrix.target }}-clang++.exe" `
@@ -127,7 +127,7 @@ jobs:
         shell: pwsh
         run: |
           $root = "$env:USERPROFILE\pradio-toolchain"
-          & "$root\llvm-mingw\bin\cmake.exe" --build build-windows --target progressive-radio --parallel 4 -- -k 0
+          & "$root\cmake\bin\cmake.exe" --build build-windows --target progressive-radio --parallel 4 -- -k 0
       - name: Package
         shell: pwsh
         run: |
