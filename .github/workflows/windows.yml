@@ -130,7 +130,6 @@ jobs:
             -DCMAKE_CXX_COMPILER="$mingw/${{ matrix.target }}-clang++.exe" `
             -DCMAKE_MAKE_PROGRAM="$ninja" `
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$env:PRADIO_MODULES_JSON" `
-            -DCMAKE_CXX_SCAN_FOR_MODULES=ON `
             -DPRADIO_GL=OFF `
             -DPRADIO_TESTS=OFF `
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
@@ -138,7 +137,7 @@ jobs:
         shell: pwsh
         run: |
           $root = "$env:USERPROFILE\pradio-toolchain"
-          & "$root\cmake\bin\cmake.exe" --build build-windows --target progressive-radio --parallel 4 -- -k 0
+          & "$root\cmake\bin\cmake.exe" --build build-windows --target progressive-radio --parallel 4 -- -k 5
       - name: Package
         shell: pwsh
         run: |
@@ -147,10 +146,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
           Copy-Item build-windows\progressive-radio.exe $staging\
           $root = "$env:USERPROFILE\pradio-toolchain"
-          # Carry llvm-mingw runtime DLLs when the build links shared libc++.
-          $targetRoot = Get-ChildItem "$root\llvm-mingw" -Directory -Filter "${{ matrix.target }}" | Select-Object -First 1
-          if ($targetRoot) {
-            Get-ChildItem $targetRoot.FullName -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ }
+          # Carry llvm-mingw runtime DLLs when the build links shared libc++/libunwind.
+          $targetBin = "$root\llvm-mingw\${{ matrix.target }}\bin"
+          if (Test-Path $targetBin) {
+            Get-ChildItem $targetBin -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ }
+          } else {
+            $targetRoot = Get-ChildItem "$root\llvm-mingw" -Directory -Filter "${{ matrix.target }}" | Select-Object -First 1
+            if ($targetRoot) {
+              Get-ChildItem $targetRoot.FullName -Recurse -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ }
+            }
           }
           Get-ChildItem build-windows -Recurse -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ -ErrorAction SilentlyContinue }
           Copy-Item LICENSE "$staging\LICENSE"
