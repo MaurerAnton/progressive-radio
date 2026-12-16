@@ -331,7 +331,8 @@ function(pradio_sanitize_windows_skia)
 
     if(NOT kind STREQUAL "INTERFACE_LIBRARY")
       set_target_properties("${target}" PROPERTIES
-        CXX_SCAN_FOR_MODULES OFF)
+        CXX_SCAN_FOR_MODULES OFF
+        CXX_MODULE_STD OFF)
 
       get_target_property(compile_opts "${target}" COMPILE_OPTIONS)
       if(compile_opts)

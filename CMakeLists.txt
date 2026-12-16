@@ -139,6 +139,12 @@ set(pradio_std_flags
   $<$<COMPILE_LANG_AND_ID:CXX,Clang,AppleClang>:-fconstexpr-steps=${PRADIO_CONSTEXPR_STEPS}>
   $<$<AND:$<COMPILE_LANG_AND_ID:CXX,Clang>,$<VERSION_GREATER_EQUAL:$<CXX_COMPILER_VERSION>,23>>:-fno-experimental-new-constant-interpreter>)
 
+# macOS OpenSSL and cross-arch overrides must be declared before the first
+# find_package(), which loads cmake-everywhere's built-in port registry.
+if(APPLE AND NOT PRADIO_BROWSER)
+  include(cmake/openssl-macos.cmake)
+endif()
+
 # splice, said before alef, knot and skiff: they ask for splice too, and the
 # first request for it is the one that is built -- said after them, this pin
 # would be passed over for theirs. splice is what the family shares.
@@ -220,9 +226,6 @@ endif()
 # OpenSSL is used on non-Windows native targets (Android uses the platform
 # trust store but still links OpenSSL for TLS). Windows uses native WinHTTP
 # and Winsock2 (net_windows.cc). The browser build uses Emscripten fetch.
-if(APPLE AND NOT PRADIO_BROWSER)
-  include(cmake/openssl-macos.cmake)
-endif()
 if(NOT PRADIO_BROWSER AND NOT WIN32)
   pradio_find_package(OpenSSL REQUIRED)
 endif()
@@ -540,6 +543,10 @@ foreach(target IN LISTS pradio_all_targets)
       (target MATCHES "^(pradio|progressive-radio)" AND kind MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")))
     set_target_properties(${target} PROPERTIES
       CXX_STANDARD 26 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  elseif(NOT imported AND NOT module_sets AND
+      kind MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
+    set_target_properties(${target} PROPERTIES
+      CXX_SCAN_FOR_MODULES OFF CXX_MODULE_STD OFF)
   endif()
   if(module_sets AND NOT imported AND NOT target MATCHES "^(pradio|progressive-radio)")
     target_compile_options(${target} PUBLIC ${pradio_std_flags})
