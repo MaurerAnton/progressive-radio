@@ -22,14 +22,13 @@ jobs:
   macos:
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         include:
           - arch: arm64
-            runs: macos-15
+            runs: macos-26
             gn_arch: mac-arm64
           - arch: x86_64
-            runs: macos-15
+            runs: macos-26
             gn_arch: mac-arm64
     name: macos (${{ matrix.arch }})
     runs-on: ${{ matrix.runs }}
