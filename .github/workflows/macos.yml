@@ -15,23 +15,15 @@ concurrency:
 permissions:
   contents: read
 
-# macOS builds use Homebrew's LLVM 23 (which ships libc++ headers and the
-# std module sources/libc++.modules.json), CMake 4.4.4 from Kitware, Ninja,
-# and gn from Chromium's package store.
+# macOS builds use Homebrew's LLVM 23 (which ships libc++ headers, static
+# libc++.a/libc++abi.a, and libc++.modules.json for arm64), CMake 4.4.4 from
+# Kitware, Ninja, and gn from Chromium's package store. Both arm64 and x86_64
+# are built sequentially on a single macos-15 runner to avoid contending for
+# multiple hosted macOS runner slots.
 jobs:
   macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            runs: macos-26
-            gn_arch: mac-arm64
-          - arch: x86_64
-            runs: macos-26
-            gn_arch: mac-arm64
-    name: macos (${{ matrix.arch }})
-    runs-on: ${{ matrix.runs }}
+    name: macos (arm64 + x86_64)
+    runs-on: macos-15
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v5
@@ -39,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pradio-toolchain
-          key: toolchain-macos-${{ matrix.arch }}-cmake-4.4.4-gn-libcxx-v1
+          key: toolchain-macos-dual-cmake-4.4.4-gn-libcxx-v1
       - name: Install LLVM 23, CMake 4.4.4, Ninja and gn
         shell: bash
         run: |
@@ -58,125 +50,65 @@ jobs:
           cmake_bin="$cmake_dir/CMake.app/Contents/bin"
           echo "$llvm/bin" >> "$GITHUB_PATH"
           echo "$cmake_bin" >> "$GITHUB_PATH"
-          gn="$HOME/.cache/pradio-toolchain/gn-${{ matrix.gn_arch }}"
+          gn="$HOME/.cache/pradio-toolchain/gn-mac-arm64"
           if [ ! -x "$gn" ]; then
             curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
               -o "$HOME/.cache/pradio-toolchain/gn.zip" \
-              "https://chrome-infra-packages.appspot.com/dl/gn/gn/${{ matrix.gn_arch }}/+/latest"
+              "https://chrome-infra-packages.appspot.com/dl/gn/gn/mac-arm64/+/latest"
             python3 -c "import zipfile; zipfile.ZipFile('$HOME/.cache/pradio-toolchain/gn.zip').extract('gn', '$HOME/.cache/pradio-toolchain/gn-unpacked')"
             install -m 755 "$HOME/.cache/pradio-toolchain/gn-unpacked/gn" "$gn"
           fi
           sudo mkdir -p /usr/local/bin
           sudo ln -sf "$gn" /usr/local/bin/gn
+          llvm_ver="$("$llvm/bin/clang++" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n 1)"
+          echo "PRADIO_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
+          echo "PRADIO_LLVM_VER=$llvm_ver" >> "$GITHUB_ENV"
           "$llvm/bin/clang++" --version
           "$cmake_bin/cmake" --version
           ninja --version
           gn --version
-      - name: Prepare LLVM 23 libc++ and libc++.modules.json
-        shell: bash
-        run: |
-          set -euo pipefail
-          llvm="$(brew --prefix llvm)"
-          llvm_ver="$("$llvm/bin/clang++" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n 1)"
-          echo "Homebrew LLVM version: $llvm_ver"
-          if [ "${{ matrix.arch }}" = "x86_64" ]; then
-            # Homebrew on Apple Silicon only ships arm64 libc++; build matching
-            # static x86_64 libc++/libc++abi + module files from the same LLVM
-            # release and cache them under ~/.cache/pradio-toolchain.
-            libcxx_prefix="$HOME/.cache/pradio-toolchain/libcxx-x86_64-${llvm_ver}"
-            if [ ! -f "$libcxx_prefix/lib/libc++.a" ] || [ ! -f "$libcxx_prefix/lib/libc++abi.a" ]; then
-              rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build "$libcxx_prefix"
-              git clone --depth 1 --branch "llvmorg-${llvm_ver}" \
-                --filter=blob:none --sparse \
-                https://github.com/llvm/llvm-project.git /tmp/llvm-src
-              git -C /tmp/llvm-src sparse-checkout set \
-                runtimes cmake llvm/cmake libcxx libcxxabi libunwind third-party
-              cmake -S /tmp/llvm-src/runtimes -B /tmp/llvm-libcxx-build -G Ninja \
-                -DCMAKE_BUILD_TYPE=Release \
-                -DCMAKE_C_COMPILER="$llvm/bin/clang" \
-                -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
-                -DCMAKE_OSX_ARCHITECTURES=x86_64 \
-                -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-                -DCMAKE_INSTALL_PREFIX="$libcxx_prefix" \
-                -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
-                -DLIBCXX_ENABLE_SHARED=OFF \
-                -DLIBCXX_ENABLE_STATIC=ON \
-                -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
-                -DLIBCXX_ENABLE_VENDOR_AVAILABILITY_ANNOTATIONS=OFF \
-                -DLIBCXX_INSTALL_MODULES=ON \
-                -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
-                -DLIBCXX_INCLUDE_TESTS=OFF \
-                -DLIBCXXABI_ENABLE_SHARED=OFF \
-                -DLIBCXXABI_ENABLE_STATIC=ON \
-                -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
-                -DLIBCXXABI_INCLUDE_TESTS=OFF
-              cmake --build /tmp/llvm-libcxx-build --target install --parallel 4
-              rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build
-            fi
-            libcxx_inc="$libcxx_prefix/include/c++/v1"
-            libcxx_lib_dir="$libcxx_prefix/lib"
-            json="$(find -L "$libcxx_prefix" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
-          else
-            libcxx_inc="$llvm/include/c++/v1"
-            libcxx_lib_dir="$llvm/lib/c++"
-            json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
-          fi
-          if [ -z "$json" ]; then
-            echo "::error::no libc++.modules.json found for ${{ matrix.arch }}"
-            exit 1
-          fi
-          echo "found $json"
-          echo "libcxx_inc=$libcxx_inc"
-          echo "libcxx_lib_dir=$libcxx_lib_dir"
-          ls -la "$libcxx_lib_dir"
-          echo "PRADIO_MODULES_JSON=$json" >> "$GITHUB_ENV"
-          echo "PRADIO_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
-          echo "PRADIO_LIBCXX_INC=$libcxx_inc" >> "$GITHUB_ENV"
-          echo "PRADIO_LIBCXX_LIB_DIR=$libcxx_lib_dir" >> "$GITHUB_ENV"
-      - name: Configure
+      - name: Build and package macOS arm64
         shell: bash
         run: |
           set -euo pipefail
           llvm="$PRADIO_LLVM_PREFIX"
-          linker_flags="-arch ${{ matrix.arch }} -nostdlib++"
-          if [ -f "$PRADIO_LIBCXX_LIB_DIR/libc++.a" ] && [ -f "$PRADIO_LIBCXX_LIB_DIR/libc++abi.a" ]; then
-            linker_flags="$linker_flags $PRADIO_LIBCXX_LIB_DIR/libc++.a $PRADIO_LIBCXX_LIB_DIR/libc++abi.a"
-          else
-            linker_flags="$linker_flags -L$PRADIO_LIBCXX_LIB_DIR -L$llvm/lib/unwind -lc++ -lc++abi"
+          json="$(find -L "$llvm" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          if [ -z "$json" ]; then
+            echo "::error::no libc++.modules.json in Homebrew llvm"
+            exit 1
           fi
-          cmake -S . -B build-macos -G Ninja \
+          linker_flags="-arch arm64 -nostdlib++"
+          if [ -f "$llvm/lib/c++/libc++.a" ] && [ -f "$llvm/lib/c++/libc++abi.a" ]; then
+            linker_flags="$linker_flags $llvm/lib/c++/libc++.a $llvm/lib/c++/libc++abi.a"
+          else
+            linker_flags="$linker_flags -L$llvm/lib/c++ -L$llvm/lib/unwind -lc++ -lc++abi"
+          fi
+          cmake -S . -B build-macos-arm64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES="${{ matrix.arch }}" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
-            -DCMAKE_SYSTEM_PROCESSOR="${{ matrix.arch }}" \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_C_COMPILER="$llvm/bin/clang" \
             -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
-            -DCMAKE_C_FLAGS="-arch ${{ matrix.arch }}" \
-            -DCMAKE_CXX_FLAGS="-arch ${{ matrix.arch }} -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $PRADIO_LIBCXX_INC" \
+            -DCMAKE_C_FLAGS="-arch arm64" \
+            -DCMAKE_CXX_FLAGS="-arch arm64 -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $llvm/include/c++/v1" \
             -DCMAKE_EXE_LINKER_FLAGS="$linker_flags" \
-            -DCMAKE_CXX_STDLIB_MODULES_JSON="$PRADIO_MODULES_JSON" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
             -DCMAKE_BUILD_RPATH="@executable_path/../Frameworks" \
             -DCME_SYSTEM=NEVER \
             -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
             -DPRADIO_GL=OFF \
             -DPRADIO_TESTS=OFF \
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
-      - name: Build
-        shell: bash
-        run: cmake --build build-macos --target progressive-radio --parallel 4
-      - name: Package .app bundle and tarball
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos/CMakeCache.txt)"
+          cmake --build build-macos-arm64 --target progressive-radio --parallel 4
+
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos-arm64/CMakeCache.txt)"
           commit="$(git rev-parse --short=12 HEAD)"
-          name="progressive-radio-${version}-${commit}-macos-${{ matrix.arch }}"
-          app="build-macos/${name}/progressive-radio.app"
-          rm -rf "build-macos/${name}"
+          name="progressive-radio-${version}-${commit}-macos-arm64"
+          app="build-macos-arm64/${name}/progressive-radio.app"
+          rm -rf "build-macos-arm64/${name}"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/fonts"
-          install -m 755 build-macos/progressive-radio "$app/Contents/MacOS/progressive-radio"
-          # If linked dynamically against Homebrew libc++/libc++abi/libunwind,
-          # copy them into Contents/Frameworks and rewrite install names to @rpath.
+          install -m 755 build-macos-arm64/progressive-radio "$app/Contents/MacOS/progressive-radio"
           for dep in $(otool -L "$app/Contents/MacOS/progressive-radio" | awk '/\/opt\/homebrew\// {print $1}'); do
             base="$(basename "$dep")"
             cp -L "$dep" "$app/Contents/Frameworks/$base"
@@ -184,22 +116,10 @@ jobs:
             install_name_tool -id "@rpath/$base" "$app/Contents/Frameworks/$base"
             install_name_tool -change "$dep" "@rpath/$base" "$app/Contents/MacOS/progressive-radio"
           done
-          for fw in "$app/Contents/Frameworks/"*.dylib; do
-            [ -f "$fw" ] || continue
-            for sub in $(otool -L "$fw" | awk '/\/opt\/homebrew\// {print $1}'); do
-              subbase="$(basename "$sub")"
-              if [ ! -f "$app/Contents/Frameworks/$subbase" ]; then
-                cp -L "$sub" "$app/Contents/Frameworks/$subbase"
-                chmod 755 "$app/Contents/Frameworks/$subbase"
-                install_name_tool -id "@rpath/$subbase" "$app/Contents/Frameworks/$subbase"
-              fi
-              install_name_tool -change "$sub" "@rpath/$subbase" "$fw"
-            done
-          done
           lipo -info "$app/Contents/MacOS/progressive-radio"
           otool -L "$app/Contents/MacOS/progressive-radio"
           if otool -L "$app/Contents/MacOS/progressive-radio" | grep -q "/opt/homebrew"; then
-            echo "::error::progressive-radio links Homebrew libraries from /opt/homebrew" >&2
+            echo "::error::progressive-radio (arm64) links Homebrew libraries from /opt/homebrew" >&2
             exit 1
           fi
           cat > "$app/Contents/Info.plist" <<PLIST
@@ -222,10 +142,124 @@ jobs:
           cp fonts/OFL "$app/Contents/Resources/fonts/OFL" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
             "$app/Contents/Resources/fonts/" 2>/dev/null || true
-          tar -czf "build-macos/${name}.tar.gz" -C "build-macos/${name}" progressive-radio.app
-      - name: Upload
+          tar -czf "build-macos-arm64/${name}.tar.gz" -C "build-macos-arm64/${name}" progressive-radio.app
+      - name: Build static LLVM 23 libc++ for x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PRADIO_LLVM_PREFIX"
+          llvm_ver="$PRADIO_LLVM_VER"
+          libcxx_prefix="$HOME/.cache/pradio-toolchain/libcxx-x86_64-${llvm_ver}"
+          if [ ! -f "$libcxx_prefix/lib/libc++.a" ] || [ ! -f "$libcxx_prefix/lib/libc++abi.a" ]; then
+            rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build "$libcxx_prefix"
+            git clone --depth 1 --branch "llvmorg-${llvm_ver}" \
+              --filter=blob:none --sparse \
+              https://github.com/llvm/llvm-project.git /tmp/llvm-src
+            git -C /tmp/llvm-src sparse-checkout set \
+              runtimes cmake llvm/cmake libcxx libcxxabi libunwind third-party
+            cmake -S /tmp/llvm-src/runtimes -B /tmp/llvm-libcxx-build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+              -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+              -DCMAKE_C_FLAGS="-arch x86_64" \
+              -DCMAKE_CXX_FLAGS="-arch x86_64" \
+              -DCMAKE_ASM_FLAGS="-arch x86_64" \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+              -DCMAKE_INSTALL_PREFIX="$libcxx_prefix" \
+              -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+              -DLIBCXX_CXX_ABI=libcxxabi \
+              -DLIBCXX_ENABLE_SHARED=OFF \
+              -DLIBCXX_ENABLE_STATIC=ON \
+              -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
+              -DLIBCXX_ENABLE_VENDOR_AVAILABILITY_ANNOTATIONS=OFF \
+              -DLIBCXX_INSTALL_MODULES=ON \
+              -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
+              -DLIBCXX_INCLUDE_TESTS=OFF \
+              -DLIBCXXABI_ENABLE_SHARED=OFF \
+              -DLIBCXXABI_ENABLE_STATIC=ON \
+              -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+              -DLIBCXXABI_INCLUDE_TESTS=OFF
+            cmake --build /tmp/llvm-libcxx-build --target install --parallel 4
+            rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build
+          fi
+          lipo -info "$libcxx_prefix/lib/libc++.a"
+          lipo -info "$libcxx_prefix/lib/libc++abi.a"
+          echo "PRADIO_LIBCXX_X64=$libcxx_prefix" >> "$GITHUB_ENV"
+      - name: Build and package macOS x86_64
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PRADIO_LLVM_PREFIX"
+          libcxx_prefix="$PRADIO_LIBCXX_X64"
+          json="$(find -L "$libcxx_prefix" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          if [ -z "$json" ]; then
+            echo "::error::no libc++.modules.json in x86_64 libcxx prefix"
+            exit 1
+          fi
+          echo "found $json"
+          cmake -S . -B build-macos-x86_64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_C_FLAGS="-arch x86_64" \
+            -DCMAKE_CXX_FLAGS="-arch x86_64 -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $libcxx_prefix/include/c++/v1" \
+            -DCMAKE_EXE_LINKER_FLAGS="-arch x86_64 -nostdlib++ $libcxx_prefix/lib/libc++.a $libcxx_prefix/lib/libc++abi.a" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
+            -DCMAKE_BUILD_RPATH="@executable_path/../Frameworks" \
+            -DCME_SYSTEM=NEVER \
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
+            -DPRADIO_GL=OFF \
+            -DPRADIO_TESTS=OFF \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+          cmake --build build-macos-x86_64 --target progressive-radio --parallel 4
+
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-macos-x86_64/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          name="progressive-radio-${version}-${commit}-macos-x86_64"
+          app="build-macos-x86_64/${name}/progressive-radio.app"
+          rm -rf "build-macos-x86_64/${name}"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources/fonts"
+          install -m 755 build-macos-x86_64/progressive-radio "$app/Contents/MacOS/progressive-radio"
+          lipo -info "$app/Contents/MacOS/progressive-radio"
+          otool -L "$app/Contents/MacOS/progressive-radio"
+          if otool -L "$app/Contents/MacOS/progressive-radio" | grep -q "/opt/homebrew"; then
+            echo "::error::progressive-radio (x86_64) links Homebrew libraries from /opt/homebrew" >&2
+            exit 1
+          fi
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Progressive Radio</string>
+            <key>CFBundleDisplayName</key><string>Progressive Radio</string>
+            <key>CFBundleIdentifier</key><string>org.progressiveradio.app</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleExecutable</key><string>progressive-radio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+          cp fonts/OFL "$app/Contents/Resources/fonts/OFL" 2>/dev/null || true
+          cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            "$app/Contents/Resources/fonts/" 2>/dev/null || true
+          tar -czf "build-macos-x86_64/${name}.tar.gz" -C "build-macos-x86_64/${name}" progressive-radio.app
+      - name: Upload arm64
         uses: actions/upload-artifact@v4
         with:
-          name: progressive-radio-macos-${{ matrix.arch }}
-          path: build-macos/progressive-radio-*-macos-${{ matrix.arch }}.tar.gz
+          name: progressive-radio-macos-arm64
+          path: build-macos-arm64/progressive-radio-*-macos-arm64.tar.gz
+          if-no-files-found: error
+      - name: Upload x86_64
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-macos-x86_64
+          path: build-macos-x86_64/progressive-radio-*-macos-x86_64.tar.gz
           if-no-files-found: error
