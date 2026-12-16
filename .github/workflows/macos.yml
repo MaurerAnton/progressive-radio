@@ -156,7 +156,7 @@ jobs:
               --filter=blob:none --sparse \
               https://github.com/llvm/llvm-project.git /tmp/llvm-src
             git -C /tmp/llvm-src sparse-checkout set \
-              runtimes cmake llvm/cmake llvm/utils/llvm-lit libcxx libcxxabi libunwind third-party
+              runtimes cmake llvm/cmake llvm/utils/llvm-lit libc libcxx libcxxabi libunwind third-party
             cmake -S /tmp/llvm-src/runtimes -B /tmp/llvm-libcxx-build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_COMPILER="$llvm/bin/clang" \
