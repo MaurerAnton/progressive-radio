@@ -156,7 +156,7 @@ jobs:
               --filter=blob:none --sparse \
               https://github.com/llvm/llvm-project.git /tmp/llvm-src
             git -C /tmp/llvm-src sparse-checkout set \
-              runtimes cmake llvm/cmake libcxx libcxxabi libunwind third-party
+              runtimes cmake llvm/cmake llvm/utils/llvm-lit libcxx libcxxabi libunwind third-party
             cmake -S /tmp/llvm-src/runtimes -B /tmp/llvm-libcxx-build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
               -DCMAKE_C_COMPILER="$llvm/bin/clang" \
@@ -168,6 +168,7 @@ jobs:
               -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
               -DCMAKE_INSTALL_PREFIX="$libcxx_prefix" \
               -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+              -DLLVM_INCLUDE_TESTS=OFF \
               -DLIBCXX_CXX_ABI=libcxxabi \
               -DLIBCXX_ENABLE_SHARED=OFF \
               -DLIBCXX_ENABLE_STATIC=ON \
