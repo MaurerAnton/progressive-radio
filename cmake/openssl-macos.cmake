@@ -23,10 +23,24 @@ if(APPLE)
     set(CMAKE_SYSTEM_PROCESSOR "x86_64")
     set(pradio_openssl_target "darwin64-x86_64-cc")
     set(pradio_openssl_extra no-asm)
-    cme_options(libjpeg-turbo "WITH_SIMD OFF")
+    set(pradio_libjpeg_options
+      "WITH_SIMD OFF"
+      "CMAKE_OSX_ARCHITECTURES x86_64"
+      "CMAKE_SYSTEM_PROCESSOR x86_64")
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+      list(APPEND pradio_libjpeg_options
+        "CMAKE_OSX_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+    cme_options(libjpeg-turbo ${pradio_libjpeg_options})
   else()
     set(pradio_openssl_target "darwin64-arm64-cc")
     set(pradio_openssl_extra "")
+    set(pradio_libjpeg_options "CMAKE_OSX_ARCHITECTURES arm64")
+    if(CMAKE_OSX_DEPLOYMENT_TARGET)
+      list(APPEND pradio_libjpeg_options
+        "CMAKE_OSX_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+    cme_options(libjpeg-turbo ${pradio_libjpeg_options})
   endif()
 
   cme_declare_port(
@@ -117,6 +131,9 @@ if(APPLE)
           set(skip_arch_value TRUE)
           continue()
         endif()
+        if(tok MATCHES "^(arm64|aarch64|x86_64)$")
+          continue()
+        endif()
         list(APPEND kept "${tok}")
       endforeach()
       foreach(k IN LISTS kept)
@@ -132,32 +149,53 @@ if(APPLE)
     set(${out} "${result}" PARENT_SCOPE)
   endfunction()
 
-  # Standalone sanitizer called right after find_package(OpenSSL) so it is
-  # never shadowed when cmake-everywhere loads its built-in openssl port file.
-  function(pradio_sanitize_macos_openssl)
-    # cmake-everywhere's make_import drops the bare architecture word after
-    # OpenSSL's "-arch <arch>" flag, leaving a dangling "-arch" before "-O3".
-    # Strip any stray -arch option on imported OpenSSL targets because CMake
-    # already supplies -arch via CMAKE_OSX_ARCHITECTURES.
-    _pradio_macos_collect_targets("${CMAKE_SOURCE_DIR}" pradio_ossl_targets)
+  # Sanitize imported cmake-everywhere targets (such as openssl_* and
+  # libjpeg-turbo_*) that may inherit dangling -arch flags or orphaned arch
+  # tokens when probed under cross-architecture macOS builds.
+  function(pradio_sanitize_macos_targets pattern label)
+    _pradio_macos_collect_targets("${CMAKE_SOURCE_DIR}" pradio_mac_targets)
     set(count 0)
-    foreach(ossl_target IN LISTS pradio_ossl_targets)
-      if(NOT ossl_target MATCHES "^openssl_")
+    foreach(mac_target IN LISTS pradio_mac_targets)
+      if(NOT mac_target MATCHES "${pattern}")
         continue()
       endif()
-      get_target_property(ossl_imported "${ossl_target}" IMPORTED)
-      get_target_property(ossl_kind "${ossl_target}" TYPE)
-      if(ossl_imported OR NOT ossl_kind OR ossl_kind STREQUAL "UTILITY" OR ossl_kind STREQUAL "INTERFACE_LIBRARY")
+      get_target_property(mac_imported "${mac_target}" IMPORTED)
+      get_target_property(mac_kind "${mac_target}" TYPE)
+      if(mac_imported OR NOT mac_kind OR mac_kind STREQUAL "UTILITY")
         continue()
       endif()
-      get_target_property(ossl_opts "${ossl_target}" COMPILE_OPTIONS)
-      if(ossl_opts)
-        _pradio_macos_strip_stray_arch(ossl_clean ${ossl_opts})
-        set_target_properties("${ossl_target}" PROPERTIES COMPILE_OPTIONS "${ossl_clean}")
+      set(changed FALSE)
+      if(NOT mac_kind STREQUAL "INTERFACE_LIBRARY")
+        get_target_property(mac_opts "${mac_target}" COMPILE_OPTIONS)
+        if(mac_opts)
+          _pradio_macos_strip_stray_arch(mac_clean ${mac_opts})
+          set_target_properties("${mac_target}" PROPERTIES COMPILE_OPTIONS "${mac_clean}")
+          set(changed TRUE)
+        endif()
+      endif()
+      get_target_property(mac_iface_opts "${mac_target}" INTERFACE_COMPILE_OPTIONS)
+      if(mac_iface_opts)
+        _pradio_macos_strip_stray_arch(mac_iface_clean ${mac_iface_opts})
+        set_target_properties("${mac_target}" PROPERTIES INTERFACE_COMPILE_OPTIONS "${mac_iface_clean}")
+        set(changed TRUE)
+      endif()
+      if(changed)
         math(EXPR count "${count} + 1")
       endif()
     endforeach()
-    message(STATUS "progressive-radio: sanitized ${count} OpenSSL target(s) for macOS")
+    message(STATUS "progressive-radio: sanitized ${count} ${label} target(s) for macOS")
+  endfunction()
+
+  # Standalone sanitizer called right after find_package(OpenSSL) so it is
+  # never shadowed when cmake-everywhere loads its built-in openssl port file.
+  function(pradio_sanitize_macos_openssl)
+    pradio_sanitize_macos_targets("^openssl_" "OpenSSL")
+  endfunction()
+
+  # Called after find_package(skiff) to sanitize cmake_import targets such as
+  # libjpeg-turbo_*.
+  function(pradio_sanitize_macos_skiff_deps)
+    pradio_sanitize_macos_targets("^libjpeg-turbo_" "libjpeg-turbo")
   endfunction()
 
   function(cme_adapt_openssl source binary)
