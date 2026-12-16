@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Progressive Radio on Android: NativeActivity is bridged by SDL3, stderr is
-// forwarded to logcat under the "progressive-radio" tag, fatal signals are
-// logged before being re-raised, and runtime paths are configured before the
-// program starts.
+// forwarded to logcat under the "progressive-radio" tag, runtime directories
+// are initialized before starting the UI, and C++ exceptions are caught and
+// logged cleanly.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_nativeactivity.h>
 #include <android/log.h>
@@ -13,43 +13,20 @@
 #include <unistd.h>
 
 #include <atomic>
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <initializer_list>
+#include <exception>
 #include <string>
 #include <thread>
 #include <utility>
 
 int pradio_main();
-extern "C" void pradio_android_initialize();
+extern "C" bool pradio_android_initialize();
 
 namespace {
 
 constexpr const char* kLogTag = "progressive-radio";
-
-// Log fatal signals under our tag before re-raising so Android's tombstone
-// follows with the native backtrace.
-extern "C" void crash_says_where(int signo, siginfo_t* why, void*) {
-  __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                      "crash: signal %d, code %d, at %p", signo,
-                      why ? why->si_code : 0, why ? why->si_addr : nullptr);
-  std::signal(signo, SIG_DFL);
-  std::raise(signo);
-}
-
-struct crash_watcher {
-  crash_watcher() {
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) {
-      struct sigaction action {};
-      action.sa_sigaction = &crash_says_where;
-      sigemptyset(&action.sa_mask);
-      action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-      sigaction(sig, &action, nullptr);
-    }
-  }
-} crash_watcher_installed;
 
 std::atomic<unsigned> logged_events{0};
 
@@ -129,13 +106,29 @@ void redirect_stderr_to_logcat() {
 
 int run(int, char**) {
   redirect_stderr_to_logcat();
-  __android_log_print(ANDROID_LOG_INFO, kLogTag, "starting");
+  __android_log_print(ANDROID_LOG_INFO, kLogTag, "starting (sdk=%d)",
+                      SDL_GetAndroidSDKVersion());
   log_stack_height();
-  pradio_android_initialize();
-  SDL_AddEventWatch(&log_sdl_events, nullptr);
-  const int result = pradio_main();
-  __android_log_print(ANDROID_LOG_INFO, kLogTag, "exited with %d", result);
-  return result;
+  try {
+    if (!pradio_android_initialize()) {
+      __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                          "Android storage initialization failed");
+      return 1;
+    }
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "android_init ok");
+    SDL_AddEventWatch(&log_sdl_events, nullptr);
+    const int result = pradio_main();
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "exited with %d", result);
+    return result;
+  } catch (const std::exception& error) {
+    __android_log_print(ANDROID_LOG_ERROR, kLogTag, "uncaught exception: %s",
+                        error.what());
+    return 1;
+  } catch (...) {
+    __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                        "uncaught unknown exception");
+    return 1;
+  }
 }
 
 }  // namespace

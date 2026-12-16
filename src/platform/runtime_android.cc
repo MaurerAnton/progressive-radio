@@ -86,29 +86,63 @@ void request_notification_permission(JNIEnv* env) {
 
 }  // namespace
 
-extern "C" void pradio_android_initialize() {
-  const char* files = SDL_GetAndroidInternalStoragePath();
-  const char* cache = SDL_GetAndroidCachePath();
-  if (files != nullptr && cache != nullptr) {
-    const std::filesystem::path root(files);
-    const auto config = root / "config";
-    const auto state = root / "state";
-    std::error_code error;
-    std::filesystem::create_directories(config, error);
-    std::filesystem::create_directories(state, error);
-    std::filesystem::create_directories(cache, error);
-    const std::string files_str = root.string();
-    const std::string config_str = config.string();
-    const std::string state_str = state.string();
-    const std::string cache_str = cache;
-    ::setenv("HOME", files_str.c_str(), 1);
-    ::setenv("XDG_CONFIG_HOME", config_str.c_str(), 1);
-    ::setenv("XDG_STATE_HOME", state_str.c_str(), 1);
-    ::setenv("XDG_CACHE_HOME", cache_str.c_str(), 1);
+extern "C" bool pradio_android_initialize() {
+  jni_scope jni;
+  if (jni.env == nullptr || !jni.active) {
+    return false;
   }
 
-  jni_scope jni;
-  if (jni.env != nullptr) {
-    request_notification_permission(jni.env);
+  const char* files = SDL_GetAndroidInternalStoragePath();
+  const char* cache = SDL_GetAndroidCachePath();
+  if (files == nullptr || cache == nullptr) {
+    return false;
   }
+
+  const std::filesystem::path root(files);
+  const auto config = root / "config";
+  const auto state = root / "state";
+  const std::filesystem::path cache_root(cache);
+  // Keep an empty directory for Skia's SkFontMgr_New_Custom_Directory so
+  // startup does not synchronously scan hundreds of /system/fonts files
+  // (including multi-megabyte CJK and variable fonts) on the app thread before
+  // the first frame; Progressive Radio ships embedded Open Sans faces.
+  const auto fonts_dir = cache_root / "pradio-fonts";
+  std::error_code error;
+  std::filesystem::create_directories(config, error);
+  if (error) {
+    return false;
+  }
+  std::filesystem::create_directories(state, error);
+  if (error) {
+    return false;
+  }
+  std::filesystem::create_directories(cache_root, error);
+  if (error) {
+    return false;
+  }
+  std::filesystem::create_directories(fonts_dir, error);
+  if (error) {
+    return false;
+  }
+
+  const std::string files_str = root.string();
+  const std::string config_str = config.string();
+  const std::string state_str = state.string();
+  const std::string cache_str = cache_root.string();
+  const std::string fonts_str = fonts_dir.string();
+  if (::setenv("HOME", files_str.c_str(), 1) != 0 ||
+      ::setenv("XDG_CONFIG_HOME", config_str.c_str(), 1) != 0 ||
+      ::setenv("XDG_STATE_HOME", state_str.c_str(), 1) != 0 ||
+      ::setenv("XDG_CACHE_HOME", cache_str.c_str(), 1) != 0 ||
+      ::setenv("PRADIO_FONTS_DIR", fonts_str.c_str(), 1) != 0) {
+    return false;
+  }
+  // Cap Skia's Ganesh GPU resource cache on mobile GPUs (default is 256 MiB).
+  (void)::setenv("SKIFF_GPU_CACHE_MB", "48", 0);
+
+  request_notification_permission(jni.env);
+  if (jni.env->ExceptionCheck()) {
+    jni.env->ExceptionClear();
+  }
+  return true;
 }

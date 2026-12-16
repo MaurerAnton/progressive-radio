@@ -64,7 +64,6 @@ public:
                           &Controller::on_meta_update,
                           &Controller::on_state_update,
                           this);
-    (void)engine_.init_output();
     engine_.set_volume(static_cast<float>(state_.settings.audio.volume));
     engine_.set_muted(state_.settings.audio.muted);
 
@@ -75,8 +74,6 @@ public:
     } else if (!state_.library.saved_stations.empty()) {
       state_.current_station = state_.library.saved_stations.front();
     }
-
-    window_.sync(state_);
   }
 
   ~Controller() { shutdown(); }
@@ -168,11 +165,14 @@ public:
     const bool active_viz = state_.settings.appearance.show_visualizer &&
                             state_.playback_state == PlaybackState::playing &&
                             state_.active_tab == NavTab::now_playing;
-    if (dirty_ || (active_viz && (now_ms - last_ui_sync_ms_) >= 90)) {
+    if (dirty_) {
       state_.probe_results = prober_.latest_results();
       window_.sync(state_);
       last_ui_sync_ms_ = now_ms;
       dirty_ = false;
+    } else if (active_viz && (now_ms - last_ui_sync_ms_) >= 90) {
+      window_.update_visualizer(state_.acoustic.spectrum_bars, state_.paints, true);
+      last_ui_sync_ms_ = now_ms;
     }
   }
 

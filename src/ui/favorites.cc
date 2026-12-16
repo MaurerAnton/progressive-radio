@@ -21,15 +21,13 @@ public:
               const std::string& folder_id,
               bool is_playing,
               const theme::Paints& p)
-      : name_(st.name, metrics::kFontBody, is_playing ? p.accent : p.text_primary, true, true),
-        meta_(std::format("{} {} kbps{}",
+      : info_(st.name,
+              std::format("{} {} kbps{}",
                           st.codec.empty() ? "Stream" : st.codec,
                           st.bitrate,
                           st.country.empty() ? std::string{} : " - " + st.country),
-              metrics::kFontCaption,
-              p.text_secondary,
-              false,
-              true),
+              is_playing,
+              p),
         play_btn_(queue,
                   app::req::PlayStation{.station_id = st.id, .manual = true},
                   is_playing ? "Playing" : "Play",
@@ -59,11 +57,6 @@ public:
         .background = is_playing ? p.card_elevated : p.card_bg,
         .border = skiff::scene::Border{is_playing ? p.accent : p.divider, 1.0f},
     });
-
-    info_.setGap(3.0f);
-    info_.apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
-    info_.n = &name_;
-    info_.m = &meta_;
   }
 
   void forEachChild(auto&& f) {
@@ -74,15 +67,19 @@ public:
 
 private:
   struct InfoCol : public skiff::nodes::Stack {
-    TextLabel* n = nullptr;
-    TextLabel* m = nullptr;
+    InfoCol(std::string name, std::string meta, bool is_playing, const theme::Paints& p)
+        : n(std::move(name), metrics::kFontBody, is_playing ? p.accent : p.text_primary, true, true),
+          m(std::move(meta), metrics::kFontCaption, p.text_secondary, false, true) {
+      this->setGap(3.0f);
+      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+    }
+    TextLabel n;
+    TextLabel m;
     void forEachChild(auto&& f) {
-      f(*n);
-      f(*m);
+      f(n);
+      f(m);
     }
   };
-  TextLabel name_;
-  TextLabel meta_;
   InfoCol info_;
   ActionPill play_btn_;
   ActionPill remove_btn_;
@@ -180,6 +177,7 @@ public:
       }
     }
     if (selected != nullptr) {
+      cards_.reserve(selected->station_ids.size());
       for (const auto& sid : selected->station_ids) {
         for (const auto& st : v.library.saved_stations) {
           if (st.id == sid) {

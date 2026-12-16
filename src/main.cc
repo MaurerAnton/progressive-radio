@@ -16,12 +16,27 @@ int pradio_run(pradio::app::program& app, const skiff::platform::window::options
 int pradio_main() {
   const skiff::platform::events::kinds kinds;
   static std::optional<pradio::app::program> held;
+  struct reset_program {
+    std::optional<pradio::app::program>& storage;
+    ~reset_program() { storage.reset(); }
+  } program_lifetime{held};
   pradio::app::program& app = held.emplace();
-  const skiff::platform::window::options how{
+  skiff::platform::window::options how{
       .title = "Progressive Radio",
       .width = 430,
       .height = 860,
       .software = !pradio::platform::gpu_available(),
       .programs = pradio::platform::gpu_program_cache_dir()};
+#if defined(__ANDROID__)
+  // Avoid scanning Android's /system/fonts synchronously on startup; the
+  // embedded Open Sans faces in pradio::app::faces are loaded directly from
+  // memory.
+  if (const char* fonts_dir = std::getenv("PRADIO_FONTS_DIR");
+      fonts_dir != nullptr && fonts_dir[0] != '\0') {
+    how.fonts = fonts_dir;
+  } else {
+    how.fonts.clear();
+  }
+#endif
   return pradio_run(app, how, kinds);
 }

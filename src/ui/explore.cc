@@ -20,16 +20,13 @@ public:
                const Station& st,
                const std::string& target_folder_id,
                const theme::Paints& p)
-      : title_(st.name, metrics::kFontBody, p.text_primary, true, true),
-        detail_(std::format("{} | {} kbps | {} | {} votes",
-                            st.codec.empty() ? "Stream" : st.codec,
-                            st.bitrate,
-                            st.country.empty() ? "Global" : st.country,
-                            st.votes),
-                metrics::kFontCaption,
-                p.text_secondary,
-                false,
-                true),
+      : col_(st.name,
+             std::format("{} | {} kbps | {} | {} votes",
+                         st.codec.empty() ? "Stream" : st.codec,
+                         st.bitrate,
+                         st.country.empty() ? "Global" : st.country,
+                         st.votes),
+             p),
         play_btn_(queue,
                   app::req::PlayDirectStation{.station = st, .add_to_active_folder = false},
                   "Play",
@@ -59,10 +56,6 @@ public:
         .background = p.card_bg,
         .border = skiff::scene::Border{p.divider, 1.0f},
     });
-    col_.setGap(3.0f);
-    col_.apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
-    col_.t = &title_;
-    col_.d = &detail_;
   }
 
   void forEachChild(auto&& f) {
@@ -73,15 +66,19 @@ public:
 
 private:
   struct Col : public skiff::nodes::Stack {
-    TextLabel* t = nullptr;
-    TextLabel* d = nullptr;
+    Col(std::string title, std::string detail, const theme::Paints& p)
+        : t(std::move(title), metrics::kFontBody, p.text_primary, true, true),
+          d(std::move(detail), metrics::kFontCaption, p.text_secondary, false, true) {
+      this->setGap(3.0f);
+      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+    }
+    TextLabel t;
+    TextLabel d;
     void forEachChild(auto&& f) {
-      f(*t);
-      f(*d);
+      f(t);
+      f(d);
     }
   };
-  TextLabel title_;
-  TextLabel detail_;
   Col col_;
   ActionPill play_btn_;
   ActionPill add_btn_;

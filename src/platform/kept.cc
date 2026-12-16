@@ -12,6 +12,12 @@ import std;
 export namespace pradio::platform {
 
 std::string gpu_program_cache_dir() {
+#if defined(__ANDROID__)
+  if (const char* cache = SDL_GetAndroidCachePath();
+      cache != nullptr && cache[0] != '\0') {
+    return (std::filesystem::path(cache) / "gpu-programs").string();
+  }
+#endif
   char* path = SDL_GetPrefPath("progressive-radio", "gpu-programs");
   if (path == nullptr) {
     return {};

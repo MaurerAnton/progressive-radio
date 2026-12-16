@@ -17,34 +17,11 @@ export namespace pradio::ui {
 class ProbeCandidateCard : public skiff::nodes::Stack {
 public:
   ProbeCandidateCard(app::RequestQueue* queue, const ProbeResult& pr, const theme::Paints& p)
-      : name_(pr.station_name.empty() ? pr.station_id : pr.station_name,
-              metrics::kFontBody,
-              p.text_primary,
-              true,
-              true),
-        subtitle_(pr.reachable
-                      ? std::format("Novelty {}% | {} | {}",
-                                    static_cast<int>(std::lround(pr.novelty_score * 100.0)),
-                                    to_string(pr.heuristic_type),
-                                    pr.icy_title.empty() ? "No ICY title" : pr.icy_title)
-                      : ("Unreachable: " + (pr.error.empty() ? "probe pending" : pr.error)),
-                  metrics::kFontCaption,
-                  pr.reachable ? p.text_secondary : p.text_muted,
-                  false,
-                  true),
+      : top_row_(queue, pr, p),
         bar_(pr.reachable ? pr.novelty_score : 0.0,
              p.card_elevated,
              pr.novelty_score >= 0.68 ? p.unique_badge : p.repeat_badge,
-             7.0f),
-        tune_btn_(queue,
-                  app::req::PlayStation{.station_id = pr.station_id, .manual = true},
-                  "Tune",
-                  p.button_bg,
-                  p.button_hover,
-                  p.text_primary,
-                  icons::play(),
-                  34.0f,
-                  14.0f) {
+             7.0f) {
     this->setGap(6.0f);
     this->apply({
         .fillX = true,
@@ -54,16 +31,6 @@ public:
         .background = p.card_bg,
         .border = skiff::scene::Border{p.divider, 1.0f},
     });
-    top_row_.setHorizontal();
-    top_row_.setGap(10.0f);
-    top_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
-    top_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
-    info_.setGap(2.0f);
-    info_.apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
-    info_.n = &name_;
-    info_.s = &subtitle_;
-    top_row_.info = &info_;
-    top_row_.btn = &tune_btn_;
   }
 
   void forEachChild(auto&& f) {
@@ -73,25 +40,56 @@ public:
 
 private:
   struct Info : public skiff::nodes::Stack {
-    TextLabel* n = nullptr;
-    TextLabel* s = nullptr;
+    Info(const ProbeResult& pr, const theme::Paints& p)
+        : n(pr.station_name.empty() ? pr.station_id : pr.station_name,
+            metrics::kFontBody,
+            p.text_primary,
+            true,
+            true),
+          s(pr.reachable
+                ? std::format("Novelty {}% | {} | {}",
+                              static_cast<int>(std::lround(pr.novelty_score * 100.0)),
+                              to_string(pr.heuristic_type),
+                              pr.icy_title.empty() ? "No ICY title" : pr.icy_title)
+                : ("Unreachable: " + (pr.error.empty() ? "probe pending" : pr.error)),
+            metrics::kFontCaption,
+            pr.reachable ? p.text_secondary : p.text_muted,
+            false,
+            true) {
+      this->setGap(2.0f);
+      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+    }
+    TextLabel n;
+    TextLabel s;
     void forEachChild(auto&& f) {
-      f(*n);
-      f(*s);
+      f(n);
+      f(s);
     }
   };
   struct TopRow : public skiff::nodes::Stack {
-    Info* info = nullptr;
-    ActionPill* btn = nullptr;
+    TopRow(app::RequestQueue* queue, const ProbeResult& pr, const theme::Paints& p)
+        : info(pr, p),
+          btn(queue,
+              app::req::PlayStation{.station_id = pr.station_id, .manual = true},
+              "Tune",
+              p.button_bg,
+              p.button_hover,
+              p.text_primary,
+              icons::play(),
+              34.0f,
+              14.0f) {
+      this->setHorizontal();
+      this->setGap(10.0f);
+      fStack.crossAlign = skiff::scene::align::kMiddle;
+      this->apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    }
+    Info info;
+    ActionPill btn;
     void forEachChild(auto&& f) {
-      f(*info);
-      f(*btn);
+      f(info);
+      f(btn);
     }
   };
-  TextLabel name_;
-  TextLabel subtitle_;
-  Info info_;
-  ActionPill tune_btn_;
   TopRow top_row_;
   MeterBar bar_;
 };

@@ -184,26 +184,28 @@ private:
   TextLabel text_;
 };
 
-class MeterBar : public skiff::nodes::Box<> {
+class MeterBar : public skiff::nodes::Stack {
 public:
   MeterBar(double fraction,
            skia::SkColor track_colour,
            skia::SkColor fill_colour,
            float height = 10.0f)
-      : skiff::nodes::Box<>(track_colour),
-        fill_(fill_colour) {
+      : fill_(fill_colour) {
+    this->setHorizontal();
+    this->setGap(0.0f);
     skiff::scene::Spec outer;
     outer.fillX = true;
     outer.height = height;
     outer.cornerRadius = height * 0.5f;
+    outer.background = track_colour;
     outer.masking = true;
     this->apply(outer);
 
     const float clamped = static_cast<float>(std::clamp(fraction, 0.0, 1.0));
     skiff::scene::Spec inner;
-    inner.relativeSize = skiff::scene::axes::kBoth;
+    inner.relativeSize = skiff::scene::axes::kX;
     inner.width = std::max(0.02f, clamped);
-    inner.height = 1.0f;
+    inner.fillY = true;
     inner.cornerRadius = height * 0.5f;
     fill_.apply(inner);
   }
@@ -242,6 +244,31 @@ public:
       bspec.height = std::max(5.0f, level * 58.0f);
       bspec.cornerRadius = 3.0f;
       bars_.back().apply(bspec);
+    }
+  }
+
+  void set_bars(const std::array<float, 24>& bars,
+                const theme::Paints& p,
+                bool active) {
+    if (bars_.size() != bars.size()) return;
+    bool layout_changed = false;
+    for (std::size_t i = 0; i < bars.size(); ++i) {
+      const float level = active ? std::clamp(bars[i], 0.06f, 1.0f) : 0.08f;
+      const skia::SkColor col = (level > 0.72f) ? p.visualizer_peak : p.visualizer_bar;
+      const float new_h = std::max(5.0f, level * 58.0f);
+      bars_[i].setColour(col);
+      if (std::fabs(bars_[i].fState.fHeight - new_h) > 0.5f) {
+        skiff::scene::Spec bspec;
+        bspec.grow = skiff::scene::axes::kX;
+        bspec.minWidth = 4.0f;
+        bspec.height = new_h;
+        bspec.cornerRadius = 3.0f;
+        bars_[i].apply(bspec);
+        layout_changed = true;
+      }
+    }
+    if (layout_changed) {
+      this->invalidateLayout();
     }
   }
 
@@ -373,17 +400,9 @@ private:
 class MiniPlayerBar : public skiff::nodes::Stack {
 public:
   MiniPlayerBar(app::RequestQueue* queue, const ViewState& v)
-      : title_col_(),
-        station_text_(v.current_station ? v.current_station->name : "No station selected",
-                      metrics::kFontBody,
-                      v.paints.text_primary,
-                      true,
-                      true),
-        track_text_(!v.current_track.raw_title.empty() ? v.current_track.raw_title : v.playback_detail,
-                    metrics::kFontCaption,
-                    v.paints.text_secondary,
-                    false,
-                    true),
+      : title_col_(v.current_station ? v.current_station->name : "No station selected",
+                   !v.current_track.raw_title.empty() ? v.current_track.raw_title : v.playback_detail,
+                   v.paints),
         open_btn_(queue,
                   app::req::SelectTab{.tab = NavTab::now_playing},
                   "Open",
@@ -427,14 +446,6 @@ public:
     spec.background = v.paints.mini_player_bg;
     spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
     this->apply(spec);
-
-    title_col_.setGap(2.0f);
-    skiff::scene::Spec tc;
-    tc.grow = skiff::scene::axes::kX;
-    tc.autoSize = skiff::scene::axes::kY;
-    title_col_.apply(tc);
-    title_col_.s = &station_text_;
-    title_col_.t = &track_text_;
   }
 
   void forEachChild(auto&& f) {
@@ -446,17 +457,23 @@ public:
 
 private:
   struct TitleCol : public skiff::nodes::Stack {
-    TitleCol() = default;
-    TextLabel* s = nullptr;
-    TextLabel* t = nullptr;
+    TitleCol(std::string station, std::string track, const theme::Paints& p)
+        : station_text(std::move(station), metrics::kFontBody, p.text_primary, true, true),
+          track_text(std::move(track), metrics::kFontCaption, p.text_secondary, false, true) {
+      this->setGap(2.0f);
+      skiff::scene::Spec tc;
+      tc.grow = skiff::scene::axes::kX;
+      tc.autoSize = skiff::scene::axes::kY;
+      this->apply(tc);
+    }
+    TextLabel station_text;
+    TextLabel track_text;
     void forEachChild(auto&& f) {
-      if (s) f(*s);
-      if (t) f(*t);
+      f(station_text);
+      f(track_text);
     }
   };
   TitleCol title_col_;
-  TextLabel station_text_;
-  TextLabel track_text_;
   ActionPill open_btn_;
   ActionPill toggle_btn_;
   ActionPill next_btn_;

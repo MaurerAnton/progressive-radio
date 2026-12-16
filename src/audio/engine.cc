@@ -337,6 +337,9 @@ class RadioEngine {
     if (samples.empty() || sample_rate <= 0 || channels <= 0) {
       return;
     }
+    if (!output_initialized_) {
+      (void)init_output();
+    }
     std::vector<float> converted;
     convert_to_target(samples, sample_rate, channels, converted);
     if (converted.empty()) {

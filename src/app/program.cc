@@ -28,6 +28,7 @@ struct program {
   skiff::model::Model<no_root, no_reactions> bound_;
   skiff::scene::detail::PlainPaint paint;
   unsigned frames_ = 0u;
+  bool face_fallback_checked_ = false;
   std::chrono::steady_clock::time_point opened_ = std::chrono::steady_clock::now();
 
   using faces = pradio::app::faces;
@@ -39,8 +40,11 @@ struct program {
   [[nodiscard]] int interface_scale() const noexcept { return controller.interface_scale(); }
 
   void keep_a_face() {
+    if (face_fallback_checked_) return;
     skia::SkFont* font = skiff::paint::defaultFont();
-    if (font == nullptr || font->getTypeface() != nullptr) return;
+    if (font == nullptr) return;
+    face_fallback_checked_ = true;
+    if (font->getTypeface() != nullptr) return;
     const auto mgr = skia::SkFontMgr_New_Custom_Directory("");
     if (mgr == nullptr) return;
     if (skia::Sp<skia::SkTypeface> face = mgr->matchFamilyStyle(nullptr, skia::SkFontStyle())) {

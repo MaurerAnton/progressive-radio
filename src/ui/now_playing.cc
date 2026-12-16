@@ -266,6 +266,12 @@ public:
     util_card_.row = &util_row_;
   }
 
+  void update_visualizer(const std::array<float, 24>& bars,
+                         const theme::Paints& p,
+                         bool active) {
+    visualizer_.set_bars(bars, p, active);
+  }
+
   void forEachChild(auto&& f) {
     f(header_title_);
     f(status_chip_);

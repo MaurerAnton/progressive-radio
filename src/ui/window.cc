@@ -47,16 +47,19 @@ public:
   }
 
   void sync_from(const ViewState& v) {
-    const auto wt = make_widget_theme(v.paints);
-    explore_box_.setTheme(wt);
-    folder_box_.setTheme(wt);
-    custom_name_box_.setTheme(wt);
-    custom_url_box_.setTheme(wt);
-    llm_url_box_.setTheme(wt);
-    llm_key_box_.setTheme(wt);
-    llm_model_box_.setTheme(wt);
-    tts_station_box_.setTheme(wt);
-    tts_track_box_.setTheme(wt);
+    if (!theme_applied_ || paints_ != v.paints) {
+      const auto wt = make_widget_theme(v.paints);
+      explore_box_.setTheme(wt);
+      folder_box_.setTheme(wt);
+      custom_name_box_.setTheme(wt);
+      custom_url_box_.setTheme(wt);
+      llm_url_box_.setTheme(wt);
+      llm_key_box_.setTheme(wt);
+      llm_model_box_.setTheme(wt);
+      tts_station_box_.setTheme(wt);
+      tts_track_box_.setTheme(wt);
+      theme_applied_ = true;
+    }
 
     if (!initialized_fields_) {
       initialized_fields_ = true;
@@ -178,6 +181,7 @@ public:
 private:
   app::RequestQueue* queue_ = nullptr;
   bool initialized_fields_ = false;
+  bool theme_applied_ = false;
   NavTab active_tab_ = NavTab::now_playing;
   std::int32_t settings_section_ = 0;
   std::string selected_folder_ = "default";
@@ -232,6 +236,14 @@ public:
     this->invalidateLayout();
   }
 
+  void update_visualizer(const std::array<float, 24>& bars,
+                         const theme::Paints& p,
+                         bool active) {
+    if (now_playing_) {
+      now_playing_->update_visualizer(bars, p, active);
+    }
+  }
+
   void forEachChild(auto&& f) {
     if (now_playing_) f(*now_playing_);
     if (favorites_) f(*favorites_);
@@ -258,7 +270,7 @@ public:
     this->apply({.fill = true});
 
     main_column_.setGap(0.0f);
-    main_column_.apply({.fill = true, .grow = skiff::scene::axes::kBoth});
+    main_column_.apply({.fillX = true, .grow = skiff::scene::axes::kY});
 
     scroll_.apply({.fillX = true, .grow = skiff::scene::axes::kY});
     main_column_.inputs = &inputs_;
@@ -267,10 +279,17 @@ public:
 
   void update_view(const ViewState& v) {
     const bool wide = (v.viewport_width >= metrics::kPhoneMaxWidth);
+    const bool layout_changed = (!nav_bar_ || wide_layout_ != wide);
     if (wide) {
       fStack.direction = skiff::nodes::direction::horizontal{};
+      main_column_.apply({.fillY = true,
+                          .relativeSize = skiff::scene::axes::kNone,
+                          .grow = skiff::scene::axes::kX});
     } else {
       fStack.direction = skiff::nodes::direction::vertical{};
+      main_column_.apply({.fillX = true,
+                          .relativeSize = skiff::scene::axes::kNone,
+                          .grow = skiff::scene::axes::kY});
     }
     this->apply({.fill = true, .background = v.paints.window_bg});
 
@@ -296,11 +315,21 @@ public:
       mini_player_ = std::make_unique<MiniPlayerBar>(queue_, v);
     }
 
-    nav_bar_ = std::make_unique<NavigationBar>(queue_, v.active_tab, v.paints, wide);
+    if (layout_changed || nav_tab_ != v.active_tab || nav_paints_ != v.paints) {
+      nav_bar_ = std::make_unique<NavigationBar>(queue_, v.active_tab, v.paints, wide);
+      nav_tab_ = v.active_tab;
+      nav_paints_ = v.paints;
+    }
     wide_layout_ = wide;
     main_column_.toast = toast_.get();
     main_column_.mini = mini_player_.get();
     this->invalidateLayout();
+  }
+
+  void update_visualizer(const std::array<float, 24>& bars,
+                         const theme::Paints& p,
+                         bool active) {
+    std::get<0>(scroll_.fChildren).update_visualizer(bars, p, active);
   }
 
   void forEachChild(auto&& f) {
@@ -329,6 +358,8 @@ private:
 
   app::RequestQueue* queue_ = nullptr;
   bool wide_layout_ = false;
+  NavTab nav_tab_ = NavTab::now_playing;
+  theme::Paints nav_paints_;
   std::unique_ptr<ActionPill> toast_;
   InputBar inputs_;
   skiff::nodes::ScrollContainer<PageHost> scroll_;
@@ -346,6 +377,11 @@ public:
 
   [[nodiscard]] WindowScene& scene() noexcept { return scene_; }
   void sync(const ViewState& state) { scene_.root().update_view(state); }
+  void update_visualizer(const std::array<float, 24>& bars,
+                         const theme::Paints& p,
+                         bool active) {
+    scene_.root().update_visualizer(bars, p, active);
+  }
 
 private:
   WindowScene scene_;
