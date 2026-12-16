@@ -128,15 +128,15 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER="$mingw/${{ matrix.target }}-clang.exe" `
             -DCMAKE_CXX_COMPILER="$mingw/${{ matrix.target }}-clang++.exe" `
-            -DCMAKE_C_FLAGS="-DSK_ALWAYS_INLINE=inline" `
-            -DCMAKE_CXX_FLAGS="-DSK_ALWAYS_INLINE=inline" `
+            -DCMAKE_C_FLAGS="-pthread -DSK_ALWAYS_INLINE=inline" `
+            -DCMAKE_CXX_FLAGS="-pthread -DSK_ALWAYS_INLINE=inline" `
+            -DCMAKE_EXE_LINKER_FLAGS="-pthread" `
             -DCMAKE_MAKE_PROGRAM="$ninja" `
             -DCMAKE_CXX_STDLIB_MODULES_JSON="$env:PRADIO_MODULES_JSON" `
             -DPRADIO_GL=OFF `
             -DPRADIO_TESTS=OFF `
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Select-String -Path build-windows\build.ninja -Pattern "build CMakeFiles/@cmake_cxx_std@synth_[01]\.dir|build CMakeFiles/pradio_(core|ui)\.dir" -Context 0,3 | Select-Object -First 8 | Out-Host
       - name: Build
         shell: pwsh
         run: |

@@ -333,6 +333,10 @@ function(pradio_sanitize_windows_skia)
       set_target_properties("${target}" PROPERTIES
         CXX_SCAN_FOR_MODULES OFF
         CXX_MODULE_STD OFF)
+      # Static FreeType has no dlfcn.h on Windows; tell Skia to use the
+      # compile-time FreeType version instead of probing symbols with dlopen.
+      target_compile_definitions("${target}" PRIVATE
+        SK_FREETYPE_MINIMUM_RUNTIME_VERSION_IS_BUILD_VERSION)
 
       get_target_property(compile_opts "${target}" COMPILE_OPTIONS)
       if(compile_opts)

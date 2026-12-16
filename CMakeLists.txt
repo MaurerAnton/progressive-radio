@@ -228,6 +228,9 @@ endif()
 # and Winsock2 (net_windows.cc). The browser build uses Emscripten fetch.
 if(NOT PRADIO_BROWSER AND NOT WIN32)
   pradio_find_package(OpenSSL REQUIRED)
+  if(APPLE)
+    pradio_sanitize_macos_openssl()
+  endif()
 endif()
 
 # Audio codecs: minimp3, Opus, Vorbis, FLAC. On a page, no x86 intrinsics:
