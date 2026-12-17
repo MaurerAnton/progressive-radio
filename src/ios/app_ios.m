@@ -20,17 +20,11 @@ static UIColor *PRAccentColor(void) {
 }
 
 static UIColor *PRCardBackgroundColor(void) {
-  if (@available(iOS 13.0, *)) {
-    return [UIColor secondarySystemGroupedBackgroundColor];
-  }
-  return [UIColor whiteColor];
+  return [UIColor secondarySystemGroupedBackgroundColor];
 }
 
 static UIColor *PRGroupedBackgroundColor(void) {
-  if (@available(iOS 13.0, *)) {
-    return [UIColor systemGroupedBackgroundColor];
-  }
-  return [UIColor groupTableViewBackgroundColor];
+  return [UIColor systemGroupedBackgroundColor];
 }
 
 static UIColor *PRUniqueColor(void) {
@@ -977,7 +971,7 @@ static UIView *PRMakeCardView(void) {
                         ![self.activeSwitchFolderId isEqualToString:activeSwitch] ||
                         self.foldersStack.arrangedSubviews.count == 0 ||
                         self.folders.count != folders.count ||
-                        !self.lastFoldersSnapshotEqual(folders);
+                        ![self lastFoldersSnapshotEqual:folders];
 
   self.folders = folders;
   self.savedStations = saved;
@@ -987,6 +981,7 @@ static UIView *PRMakeCardView(void) {
   NSDictionary *curStation = [state[@"current_station"] isKindOfClass:[NSDictionary class]]
                                  ? state[@"current_station"]
                                  : nil;
+  NSString *prevStationId = self.currentStationId ?: @"";
   NSString *curStationId = [curStation[@"id"] isKindOfClass:[NSString class]] ? curStation[@"id"] : @"";
   NSString *prevState = self.playbackState ?: @"";
   NSString *curState = [state[@"playback_state"] isKindOfClass:[NSString class]]
@@ -1038,8 +1033,8 @@ static UIView *PRMakeCardView(void) {
       }
     }
   }
-  BOOL highlightChanged = ![self.currentStationId isEqualToString:curStationId] ||
-                          ![self.playbackState isEqualToString:prevState];
+  BOOL highlightChanged = ![prevStationId isEqualToString:curStationId] ||
+                          ![prevState isEqualToString:curState];
   self.displayStations = shown;
   self.emptyLabel.hidden = (shown.count > 0);
   if (stationsChanged || highlightChanged) {
