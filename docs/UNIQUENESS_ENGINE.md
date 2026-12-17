@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-# Audio Uniqueness Engine & Smart Auto-Switch
+# Audio Uniqueness Engine, Audio ID & Smart Auto-Switch
 
-Progressive Radio detects whether a live stream is playing genuinely **unique** audio (unheard music or shows) versus repeated tracks, station jingles, loops, silence, or commercial breaks — either purely **algorithmically**, via an **LLM agent**, or in **Hybrid** mode.
+Progressive Radio detects whether a live stream is playing genuinely **unique** audio (unheard music or shows) versus repeated tracks, station jingles, loops, silence, or commercial breaks — either purely **algorithmically**, via an **LLM agent** (cloud, local server, or embedded `llama.cpp` GGUF), or in **Hybrid** mode — and can identify unknown tracks on demand via an external **Audio Identification API**.
 
 ## 1. Algorithmic DSP & Acoustic Fingerprinting (`pradio.dsp`, `pradio.fingerprint`)
 
@@ -13,16 +13,29 @@ Progressive Radio detects whether a live stream is playing genuinely **unique** 
 6. **ICY Metadata Normalization & Fuzzy Matching**: `StreamTitle` values are normalized (stripping parentheticals like `(Radio Edit)` or `[Live]`), compared against a rolling 128-track history via a Levenshtein + trigram Jaccard blend, and checked against customizable ad/promo keyword rules.
 7. **Persistent Vault**: Heard fingerprint blocks are stored in a compact versioned binary file (`fingerprints.bin`, `PRFP` magic v1, atomic write) with configurable LRU capacity.
 
-## 2. Optional OpenAI / Anthropic LLM Agent (`pradio.agent`)
+## 2. Live Audio Identification API (`pradio.audio_id`)
+
+When an unknown, advertiser-free, or unnamed track needs identification:
+
+- **PCM Capture & Encoding**: The audio engine maintains a lightweight 16 kHz mono capture ring buffer; `encode_wav_pcm16` wraps the latest `sample_seconds` (3–15 s) in a standard 44-byte RIFF/WAVE PCM16 mono header and `base64_encode` encodes it for HTTP transport.
+- **Supported Providers**:
+  - `audd` — AudD API (`https://api.audd.io/`), parses `status: "success"` `result` objects (`artist`, `title`, `album`).
+  - `acoustid` — AcoustID lookup (`https://api.acoustid.org/v2/lookup`), extracts the top matching recording title, joined artists, and release group album.
+  - `shazam_compatible` — Custom Shazam-compatible HTTP endpoints accepting JSON payloads (`audio_wav_base64`, `sample_rate`, `channels`, `station_name`, `icy_title`), with flexible parsing for nested `track` objects, flat `{artist,title,album}` payloads, or `result` envelopes.
+- **Auto-Identify**: When `auto_identify_on_unknown` is enabled, the controller can trigger identification automatically once the algorithmic engine flags an unknown track.
+
+## 3. Optional LLM Agent (`pradio.agent`, `pradio.local_llm`)
 
 When `UniquenessMode::llm` or `UniquenessMode::hybrid` is selected:
 
-- **Providers**: Supports any **OpenAI-compatible** endpoint (`POST <base>/chat/completions`, `Authorization: Bearer <key>`) and **Anthropic-compatible** endpoint (`POST <base>/messages`, `x-api-key`, `anthropic-version: 2023-06-01`), plus custom HTTP headers and custom system prompts.
+- **Cloud & Local Server Providers**: Supports any **OpenAI-compatible** endpoint (`POST <base>/chat/completions`, `Authorization: Bearer <key>`) and **Anthropic-compatible** endpoint (`POST <base>/messages`, `x-api-key`, `anthropic-version: 2023-06-01`), plus custom HTTP headers and custom system prompts. Works with Ollama/llama.cpp local servers (`LocalAiProfile::local_server`).
+- **Embedded `llama.cpp` GGUF (`LocalAiProfile::embedded_llama`)**: The optional `arm64-v8a-llama` Android APK embeds `llama.cpp` to run quantized GGUF models directly on-device via CPU without any external server.
+- **Low-RAM Compatibility (`LocalAiProfile::low_ram_compat`)**: Returns a deterministic local acoustic verdict directly from `AcousticFeatures` and candidate probes without making network calls or allocating large buffers, making LLM/Hybrid mode usable on low-memory devices.
 - **Context Sent**: Current station metadata, recent ICY track history, acoustic telemetry (`novelty_score`, `hamming_similarity_max`, `landmark_hit_ratio`, spectral descriptors, `loop_periodicity`, heuristic type), and probed candidate stations from the active Favorites Folder.
 - **Structured Verdict**: Parses strict JSON (`is_unique`, `confidence`, `content_type`, `reason`, `recommended_station_id`), tolerating markdown code fences and rejecting any hallucinated station ID not present in the active folder candidates.
-- **Budget & Fallback**: Enforces `min_interval_sec`, `max_requests_per_hour`, and `max_requests_per_day`, tracks prompt/completion token usage, and seamlessly falls back to the algorithmic engine whenever offline, unconfigured, or over budget.
+- **Budget & Fallback**: Enforces `min_interval_sec`, `max_requests_per_hour`, and `max_requests_per_day`, tracks prompt/completion token usage, and seamlessly falls back to the algorithmic engine whenever offline, unconfigured, over budget, or when embedded inference is unavailable.
 
-## 3. Favorites-Folder Prober & Auto-Switch Policy (`pradio.probe`, `pradio.autoswitch`)
+## 4. Favorites-Folder Prober & Auto-Switch Policy (`pradio.probe`, `pradio.autoswitch`)
 
 - **Background Probing**: Periodically peeks other stations inside the user's selected Favorites Folder without interrupting live playback. Supports fast ICY-only peeks (Data Saver mode) or short N-second acoustic peeks (capped at 12 s / 384 KB).
 - **Stability Guardrails**:

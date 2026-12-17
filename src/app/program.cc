@@ -38,6 +38,7 @@ struct program {
   [[nodiscard]] ui::WindowScene& window() noexcept { return controller.window(); }
   [[nodiscard]] skiff::scene::detail::PlainPaint& painting() noexcept { return paint; }
   [[nodiscard]] int interface_scale() const noexcept { return controller.interface_scale(); }
+  [[nodiscard]] double wake_in() const noexcept { return controller.next_wake_ms(); }
 
   void keep_a_face() {
     if (face_fallback_checked_) return;
@@ -82,7 +83,14 @@ struct program {
     for (const skiff::scene::Path& way : std::exchange(skiff::scene::hostWork().pressed, {})) {
       skiff::bind::press(controller.window().root(), bound_, way);
     }
+    const bool kb_open =
+        skiff::scene::hostWork().typing || skiff::scene::hostWork().keyboardTaken > 1.0f;
+    controller.set_keyboard_open(kb_open);
     controller.tick();
+    if (controller.consume_clear_focus_request()) {
+      controller.window().clearFocus();
+      controller.set_keyboard_open(false);
+    }
   }
 };
 

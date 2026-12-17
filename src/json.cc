@@ -27,10 +27,13 @@ namespace pradio::json::detail {
 struct audio_doc {
   double volume = 0.85;
   bool muted = false;
-  std::int32_t buffer_ms = 600;
+  std::string volume_mode = "system";
+  std::int32_t buffer_ms = 450;
   std::int32_t sleep_timer_minutes = 0;
   bool sleep_fade_out = true;
   bool auto_reconnect = true;
+  bool keep_screen_on = false;
+  bool background_playback = true;
 };
 consteval auto json_schema(knot::type<audio_doc>) { return knot::schema<audio_doc>(); }
 
@@ -68,8 +71,21 @@ struct llm_doc {
   std::int32_t min_interval_sec = 45;
   std::int32_t max_requests_per_hour = 30;
   std::int32_t max_requests_per_day = 200;
+  std::string local_ai_profile = "off";
+  std::string local_model_path;
+  std::int32_t local_threads = 4;
+  std::int32_t local_context_tokens = 1024;
 };
 consteval auto json_schema(knot::type<llm_doc>) { return knot::schema<llm_doc>(); }
+
+struct audio_id_doc {
+  std::string provider = "off";
+  std::string endpoint_url = "https://api.audd.io/";
+  std::string api_key;
+  bool auto_identify_on_unknown = false;
+  std::int32_t sample_seconds = 6;
+};
+consteval auto json_schema(knot::type<audio_id_doc>) { return knot::schema<audio_id_doc>(); }
 
 struct tts_doc {
   bool enabled = false;
@@ -107,6 +123,7 @@ struct settings_doc {
   audio_doc audio;
   uniqueness_doc uniqueness;
   llm_doc llm;
+  audio_id_doc audio_id;
   tts_doc tts;
   appearance_doc appearance;
   std::string last_station_id;
@@ -117,10 +134,13 @@ consteval auto json_schema(knot::type<settings_doc>) { return knot::schema<setti
 struct audio_read_doc {
   std::optional<double> volume;
   std::optional<bool> muted;
+  std::optional<std::string> volume_mode;
   std::optional<std::int32_t> buffer_ms;
   std::optional<std::int32_t> sleep_timer_minutes;
   std::optional<bool> sleep_fade_out;
   std::optional<bool> auto_reconnect;
+  std::optional<bool> keep_screen_on;
+  std::optional<bool> background_playback;
 };
 consteval auto json_schema(knot::type<audio_read_doc>) { return knot::schema<audio_read_doc>(); }
 
@@ -158,8 +178,21 @@ struct llm_read_doc {
   std::optional<std::int32_t> min_interval_sec;
   std::optional<std::int32_t> max_requests_per_hour;
   std::optional<std::int32_t> max_requests_per_day;
+  std::optional<std::string> local_ai_profile;
+  std::optional<std::string> local_model_path;
+  std::optional<std::int32_t> local_threads;
+  std::optional<std::int32_t> local_context_tokens;
 };
 consteval auto json_schema(knot::type<llm_read_doc>) { return knot::schema<llm_read_doc>(); }
+
+struct audio_id_read_doc {
+  std::optional<std::string> provider;
+  std::optional<std::string> endpoint_url;
+  std::optional<std::string> api_key;
+  std::optional<bool> auto_identify_on_unknown;
+  std::optional<std::int32_t> sample_seconds;
+};
+consteval auto json_schema(knot::type<audio_id_read_doc>) { return knot::schema<audio_id_read_doc>(); }
 
 struct tts_read_doc {
   std::optional<bool> enabled;
@@ -197,6 +230,7 @@ struct settings_read_doc {
   std::optional<audio_read_doc> audio;
   std::optional<uniqueness_read_doc> uniqueness;
   std::optional<llm_read_doc> llm;
+  std::optional<audio_id_read_doc> audio_id;
   std::optional<tts_read_doc> tts;
   std::optional<appearance_read_doc> appearance;
   std::optional<std::string> last_station_id;
@@ -502,10 +536,13 @@ std::string serialize_settings(const AppSettings& settings) {
   doc.audio = audio_doc{
       .volume = settings.audio.volume,
       .muted = settings.audio.muted,
+      .volume_mode = std::string(to_string(settings.audio.volume_mode)),
       .buffer_ms = settings.audio.buffer_ms,
       .sleep_timer_minutes = settings.audio.sleep_timer_minutes,
       .sleep_fade_out = settings.audio.sleep_fade_out,
       .auto_reconnect = settings.audio.auto_reconnect,
+      .keep_screen_on = settings.audio.keep_screen_on,
+      .background_playback = settings.audio.background_playback,
   };
   doc.uniqueness = uniqueness_doc{
       .mode = std::string(to_string(settings.uniqueness.mode)),
@@ -539,6 +576,17 @@ std::string serialize_settings(const AppSettings& settings) {
       .min_interval_sec = settings.llm.min_interval_sec,
       .max_requests_per_hour = settings.llm.max_requests_per_hour,
       .max_requests_per_day = settings.llm.max_requests_per_day,
+      .local_ai_profile = std::string(to_string(settings.llm.local_ai_profile)),
+      .local_model_path = settings.llm.local_model_path,
+      .local_threads = settings.llm.local_threads,
+      .local_context_tokens = settings.llm.local_context_tokens,
+  };
+  doc.audio_id = audio_id_doc{
+      .provider = std::string(to_string(settings.audio_id.provider)),
+      .endpoint_url = settings.audio_id.endpoint_url,
+      .api_key = settings.audio_id.api_key,
+      .auto_identify_on_unknown = settings.audio_id.auto_identify_on_unknown,
+      .sample_seconds = settings.audio_id.sample_seconds,
   };
   doc.tts = tts_doc{
       .enabled = settings.tts.enabled,
@@ -586,10 +634,13 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     const auto& a = *doc.audio;
     if (a.volume) out.audio.volume = std::clamp(*a.volume, 0.0, 1.0);
     if (a.muted) out.audio.muted = *a.muted;
-    if (a.buffer_ms) out.audio.buffer_ms = std::max<std::int32_t>(100, *a.buffer_ms);
+    if (a.volume_mode) out.audio.volume_mode = volume_control_mode_from_string(*a.volume_mode);
+    if (a.buffer_ms) out.audio.buffer_ms = std::clamp<std::int32_t>(*a.buffer_ms, 150, 3000);
     if (a.sleep_timer_minutes) out.audio.sleep_timer_minutes = std::max<std::int32_t>(0, *a.sleep_timer_minutes);
     if (a.sleep_fade_out) out.audio.sleep_fade_out = *a.sleep_fade_out;
     if (a.auto_reconnect) out.audio.auto_reconnect = *a.auto_reconnect;
+    if (a.keep_screen_on) out.audio.keep_screen_on = *a.keep_screen_on;
+    if (a.background_playback) out.audio.background_playback = *a.background_playback;
   }
   if (doc.uniqueness) {
     const auto& u = *doc.uniqueness;
@@ -627,6 +678,18 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     if (l.min_interval_sec) out.llm.min_interval_sec = std::max<std::int32_t>(0, *l.min_interval_sec);
     if (l.max_requests_per_hour) out.llm.max_requests_per_hour = std::max<std::int32_t>(1, *l.max_requests_per_hour);
     if (l.max_requests_per_day) out.llm.max_requests_per_day = std::max<std::int32_t>(1, *l.max_requests_per_day);
+    if (l.local_ai_profile) out.llm.local_ai_profile = local_ai_profile_from_string(*l.local_ai_profile);
+    if (l.local_model_path) out.llm.local_model_path = *l.local_model_path;
+    if (l.local_threads) out.llm.local_threads = std::clamp<std::int32_t>(*l.local_threads, 1, 16);
+    if (l.local_context_tokens) out.llm.local_context_tokens = std::clamp<std::int32_t>(*l.local_context_tokens, 256, 8192);
+  }
+  if (doc.audio_id) {
+    const auto& aid = *doc.audio_id;
+    if (aid.provider) out.audio_id.provider = audio_id_provider_kind_from_string(*aid.provider);
+    if (aid.endpoint_url) out.audio_id.endpoint_url = *aid.endpoint_url;
+    if (aid.api_key) out.audio_id.api_key = *aid.api_key;
+    if (aid.auto_identify_on_unknown) out.audio_id.auto_identify_on_unknown = *aid.auto_identify_on_unknown;
+    if (aid.sample_seconds) out.audio_id.sample_seconds = std::clamp<std::int32_t>(*aid.sample_seconds, 3, 15);
   }
   if (doc.tts) {
     const auto& t = *doc.tts;

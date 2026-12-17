@@ -70,6 +70,7 @@ class JniFrame {
 }
 
 struct AndroidTtsState {
+  std::mutex mu;
   jobject tts_global = nullptr;
   bool language_ready = false;
   bool initialized = false;
@@ -80,60 +81,93 @@ AndroidTtsState& tts_state() {
   return state;
 }
 
-bool init_tts_locked(JNIEnv* env) {
-  auto& st = tts_state();
-  if (st.tts_global != nullptr) {
-    return st.language_ready;
+// Ensure TextToSpeech object exists and probe setLanguage(Locale.getDefault()).
+// Android TextToSpeech binds asynchronously, so a setLanguage() call right
+// after construction may return -1 until the service connects. Retrying lazily
+// on every call avoids permanently latching language_ready = false.
+bool ensure_tts_locked(JNIEnv* env, AndroidTtsState& st) {
+  if (st.tts_global == nullptr) {
+    jobject context = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!context) {
+      return false;
+    }
+    jclass tts_class = env->FindClass("android/speech/tts/TextToSpeech");
+    if (!tts_class || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+      }
+      return false;
+    }
+    jmethodID ctor_id =
+        env->GetMethodID(tts_class, "<init>",
+                         "(Landroid/content/Context;"
+                         "Landroid/speech/tts/TextToSpeech$OnInitListener;)V");
+    if (!ctor_id || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+      }
+      return false;
+    }
+    jobject tts_local =
+        env->NewObject(tts_class, ctor_id, context, static_cast<jobject>(nullptr));
+    if (!tts_local || env->ExceptionCheck()) {
+      if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+      }
+      return false;
+    }
+    st.tts_global = env->NewGlobalRef(tts_local);
+    st.initialized = (st.tts_global != nullptr);
   }
-  jobject context = static_cast<jobject>(SDL_GetAndroidActivity());
-  if (!context) {
-    return false;
-  }
-  jclass tts_class = env->FindClass("android/speech/tts/TextToSpeech");
-  if (!tts_class) {
-    return false;
-  }
-  jmethodID ctor_id =
-      env->GetMethodID(tts_class, "<init>",
-                       "(Landroid/content/Context;"
-                       "Landroid/speech/tts/TextToSpeech$OnInitListener;)V");
-  if (!ctor_id) {
-    return false;
-  }
-  jobject tts_local =
-      env->NewObject(tts_class, ctor_id, context, static_cast<jobject>(nullptr));
-  if (!tts_local) {
-    return false;
-  }
-  st.tts_global = env->NewGlobalRef(tts_local);
-  st.initialized = (st.tts_global != nullptr);
-  if (!st.initialized) {
+  if (st.tts_global == nullptr) {
     return false;
   }
 
-  // Readiness probe: setLanguage(Locale.getDefault()) returns >= 0 when
-  // supported (LANG_AVAILABLE=0, LANG_COUNTRY_AVAILABLE=1, etc.).
-  st.language_ready = false;
-  jclass locale_class = env->FindClass("java/util/Locale");
-  if (locale_class) {
-    jmethodID get_default = env->GetStaticMethodID(
-        locale_class, "getDefault", "()Ljava/util/Locale;");
-    jmethodID set_lang = env->GetMethodID(
-        tts_class, "setLanguage", "(Ljava/util/Locale;)I");
-    if (get_default && set_lang) {
-      jobject locale = env->CallStaticObjectMethod(locale_class, get_default);
-      if (locale) {
-        const jint res = env->CallIntMethod(st.tts_global, set_lang, locale);
-        st.language_ready = (res >= 0);
+  if (!st.language_ready) {
+    jclass tts_class = env->FindClass("android/speech/tts/TextToSpeech");
+    jclass locale_class = env->FindClass("java/util/Locale");
+    if (tts_class && locale_class && !env->ExceptionCheck()) {
+      jmethodID get_default = env->GetStaticMethodID(
+          locale_class, "getDefault", "()Ljava/util/Locale;");
+      jmethodID set_lang = env->GetMethodID(
+          tts_class, "setLanguage", "(Ljava/util/Locale;)I");
+      if (get_default && set_lang && !env->ExceptionCheck()) {
+        jobject locale = env->CallStaticObjectMethod(locale_class, get_default);
+        if (env->ExceptionCheck()) {
+          env->ExceptionClear();
+          locale = nullptr;
+        }
+        if (locale) {
+          const jint res = env->CallIntMethod(st.tts_global, set_lang, locale);
+          if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+          } else {
+            st.language_ready = (res >= 0);
+          }
+        }
       }
     }
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
   }
-  return st.language_ready;
+  return st.tts_global != nullptr;
 }
 
 }  // namespace
 
 export namespace pradio::tts::backend {
+
+void warmup_native() {
+  const JniFrame frame;
+  JNIEnv* env = frame.env();
+  if (!env) {
+    return;
+  }
+  auto& st = tts_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  (void)ensure_tts_locked(env, st);
+}
 
 bool speak_native(std::string_view text, double rate, double volume) {
   if (text.empty()) {
@@ -145,11 +179,15 @@ bool speak_native(std::string_view text, double rate, double volume) {
     return false;
   }
   auto& st = tts_state();
-  if (!init_tts_locked(env)) {
+  std::lock_guard<std::mutex> lock(st.mu);
+  if (!ensure_tts_locked(env, st)) {
     return false;
   }
   jclass tts_class = env->FindClass("android/speech/tts/TextToSpeech");
-  if (!tts_class) {
+  if (!tts_class || env->ExceptionCheck()) {
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
     return false;
   }
 
@@ -158,6 +196,9 @@ bool speak_native(std::string_view text, double rate, double volume) {
     const float clamped_rate =
         static_cast<float>(std::clamp(rate, 0.25, 3.0));
     (void)env->CallIntMethod(st.tts_global, set_rate, clamped_rate);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
   }
 
   const jint sdk = SDL_GetAndroidSDKVersion();
@@ -198,7 +239,11 @@ bool speak_native(std::string_view text, double rate, double volume) {
     const jint res =
         env->CallIntMethod(st.tts_global, speak_id, text_java, kQueueFlush,
                            bundle, utt_id);
-    return res >= 0;
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return false;
+    }
+    return res == 0;
   }
 
   // Fallback pre-API 21: speak(CharSequence, int, HashMap)
@@ -209,7 +254,11 @@ bool speak_native(std::string_view text, double rate, double volume) {
   }
   const jint res = env->CallIntMethod(st.tts_global, speak_id, text_java,
                                       kQueueFlush, static_cast<jobject>(nullptr));
-  return res >= 0;
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return false;
+  }
+  return res == 0;
 }
 
 void stop_native() {
@@ -219,15 +268,22 @@ void stop_native() {
     return;
   }
   auto& st = tts_state();
+  std::lock_guard<std::mutex> lock(st.mu);
   if (!st.tts_global) {
     return;
   }
   jclass tts_class = env->FindClass("android/speech/tts/TextToSpeech");
-  if (!tts_class) {
+  if (!tts_class || env->ExceptionCheck()) {
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
     return;
   }
   if (jmethodID stop_id = env->GetMethodID(tts_class, "stop", "()I")) {
     (void)env->CallIntMethod(st.tts_global, stop_id);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
   }
 }
 
@@ -237,7 +293,9 @@ bool is_native_available() {
   if (!env) {
     return false;
   }
-  return init_tts_locked(env);
+  auto& st = tts_state();
+  std::lock_guard<std::mutex> lock(st.mu);
+  return ensure_tts_locked(env, st);
 }
 
 }  // namespace pradio::tts::backend

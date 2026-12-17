@@ -17,6 +17,9 @@ overloaded(Ts...) -> overloaded<Ts...>;
 enum class PlaybackState { stopped, connecting, buffering, playing, error };
 enum class UniquenessMode { off, algorithmic, llm, hybrid };
 enum class LlmProviderKind { openai_compatible, anthropic };
+enum class LocalAiProfile { off, embedded_llama, local_server, low_ram_compat };
+enum class AudioIdProviderKind { off, audd, acoustid, shazam_compatible };
+enum class VolumeControlMode { system, app };
 enum class ContentType { unknown, music, talk, ad, jingle, repeat, silence };
 enum class AudioCodec { unknown, mp3, aac, opus, vorbis, flac, hls };
 enum class TtsBackendKind { system, remote_openai, off };
@@ -51,6 +54,34 @@ enum class NavTab { now_playing, favorites, explore, ai_monitor, settings };
     case LlmProviderKind::anthropic: return "anthropic";
   }
   return "openai_compatible";
+}
+
+[[nodiscard]] constexpr const char* to_string(LocalAiProfile value) noexcept {
+  switch (value) {
+    case LocalAiProfile::off: return "off";
+    case LocalAiProfile::embedded_llama: return "embedded_llama";
+    case LocalAiProfile::local_server: return "local_server";
+    case LocalAiProfile::low_ram_compat: return "low_ram_compat";
+  }
+  return "off";
+}
+
+[[nodiscard]] constexpr const char* to_string(AudioIdProviderKind value) noexcept {
+  switch (value) {
+    case AudioIdProviderKind::off: return "off";
+    case AudioIdProviderKind::audd: return "audd";
+    case AudioIdProviderKind::acoustid: return "acoustid";
+    case AudioIdProviderKind::shazam_compatible: return "shazam_compatible";
+  }
+  return "off";
+}
+
+[[nodiscard]] constexpr const char* to_string(VolumeControlMode value) noexcept {
+  switch (value) {
+    case VolumeControlMode::system: return "system";
+    case VolumeControlMode::app: return "app";
+  }
+  return "system";
 }
 
 [[nodiscard]] constexpr const char* to_string(ContentType value) noexcept {
@@ -157,6 +188,28 @@ namespace detail {
   const std::string v = detail::normalize_enum_token(s);
   if (v == "anthropic") return LlmProviderKind::anthropic;
   return LlmProviderKind::openai_compatible;
+}
+
+[[nodiscard]] inline LocalAiProfile local_ai_profile_from_string(std::string_view s) noexcept {
+  const std::string v = detail::normalize_enum_token(s);
+  if (v == "embedded_llama" || v == "llama" || v == "llama_cpp") return LocalAiProfile::embedded_llama;
+  if (v == "local_server" || v == "ollama") return LocalAiProfile::local_server;
+  if (v == "low_ram_compat" || v == "compat" || v == "low_ram") return LocalAiProfile::low_ram_compat;
+  return LocalAiProfile::off;
+}
+
+[[nodiscard]] inline AudioIdProviderKind audio_id_provider_kind_from_string(std::string_view s) noexcept {
+  const std::string v = detail::normalize_enum_token(s);
+  if (v == "audd") return AudioIdProviderKind::audd;
+  if (v == "acoustid") return AudioIdProviderKind::acoustid;
+  if (v == "shazam_compatible" || v == "shazam" || v == "custom") return AudioIdProviderKind::shazam_compatible;
+  return AudioIdProviderKind::off;
+}
+
+[[nodiscard]] inline VolumeControlMode volume_control_mode_from_string(std::string_view s) noexcept {
+  const std::string v = detail::normalize_enum_token(s);
+  if (v == "app" || v == "software") return VolumeControlMode::app;
+  return VolumeControlMode::system;
 }
 
 [[nodiscard]] inline ContentType content_type_from_string(std::string_view s) noexcept {
@@ -318,8 +371,34 @@ struct LlmConfig {
   std::int32_t min_interval_sec = 45;
   std::int32_t max_requests_per_hour = 30;
   std::int32_t max_requests_per_day = 200;
+  LocalAiProfile local_ai_profile = LocalAiProfile::off;
+  std::string local_model_path;
+  std::int32_t local_threads = 4;
+  std::int32_t local_context_tokens = 1024;
 
   friend bool operator==(const LlmConfig&, const LlmConfig&) = default;
+};
+
+struct AudioIdConfig {
+  AudioIdProviderKind provider = AudioIdProviderKind::off;
+  std::string endpoint_url = "https://api.audd.io/";
+  std::string api_key;
+  bool auto_identify_on_unknown = false;
+  std::int32_t sample_seconds = 6;
+
+  friend bool operator==(const AudioIdConfig&, const AudioIdConfig&) = default;
+};
+
+struct AudioIdResult {
+  bool matched = false;
+  std::string artist;
+  std::string title;
+  std::string album;
+  std::string provider_name;
+  std::string error;
+  std::int64_t identified_epoch_ms = 0;
+
+  friend bool operator==(const AudioIdResult&, const AudioIdResult&) = default;
 };
 
 struct UniquenessConfig {
@@ -372,10 +451,13 @@ struct TtsConfig {
 struct AudioConfig {
   double volume = 0.85;
   bool muted = false;
-  std::int32_t buffer_ms = 600;
+  VolumeControlMode volume_mode = VolumeControlMode::system;
+  std::int32_t buffer_ms = 450;
   std::int32_t sleep_timer_minutes = 0;
   bool sleep_fade_out = true;
   bool auto_reconnect = true;
+  bool keep_screen_on = false;
+  bool background_playback = true;
 
   friend bool operator==(const AudioConfig&, const AudioConfig&) = default;
 };
@@ -395,6 +477,7 @@ struct AppSettings {
   AudioConfig audio;
   UniquenessConfig uniqueness;
   LlmConfig llm;
+  AudioIdConfig audio_id;
   TtsConfig tts;
   AppearanceConfig appearance;
   std::string last_station_id;

@@ -31,19 +31,24 @@ public:
         folder_box_("New folder name..."),
         custom_name_box_("Custom station name..."),
         custom_url_box_("https://stream.example.org/radio.mp3"),
+        sleep_minutes_box_("Custom sleep timer in minutes (e.g. 45)"),
         llm_url_box_("LLM Base URL (e.g. https://api.openai.com/v1)"),
         llm_key_box_("API Key (stored locally, masked)"),
         llm_model_box_("Model ID (e.g. gpt-4o-mini / claude-3-5-haiku-latest)"),
+        llama_model_path_box_("Embedded llama.cpp .gguf model path"),
+        audio_id_url_box_("Audio ID endpoint URL (e.g. https://api.audd.io/)"),
+        audio_id_key_box_("Audio ID API Key (stored locally, masked)"),
         tts_station_box_("Station template (e.g. Now playing {station})"),
         tts_track_box_("Track template (e.g. {station}: {title})") {
     llm_key_box_.setMasked(true);
+    audio_id_key_box_.setMasked(true);
     explore_box_.setSearchIcon(true);
     this->setGap(8.0f);
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {8.0f, 16.0f, 8.0f, 16.0f},
-    });
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {8.0f, 16.0f, 8.0f, 16.0f};
+    this->apply(spec);
   }
 
   void sync_from(const ViewState& v) {
@@ -53,44 +58,89 @@ public:
       folder_box_.setTheme(wt);
       custom_name_box_.setTheme(wt);
       custom_url_box_.setTheme(wt);
+      sleep_minutes_box_.setTheme(wt);
       llm_url_box_.setTheme(wt);
       llm_key_box_.setTheme(wt);
       llm_model_box_.setTheme(wt);
+      llama_model_path_box_.setTheme(wt);
+      audio_id_url_box_.setTheme(wt);
+      audio_id_key_box_.setTheme(wt);
       tts_station_box_.setTheme(wt);
       tts_track_box_.setTheme(wt);
       theme_applied_ = true;
     }
 
-    if (!initialized_fields_) {
+    if (!initialized_fields_ || v.settings_reset_epoch != last_reset_epoch_) {
       initialized_fields_ = true;
+      last_reset_epoch_ = v.settings_reset_epoch;
       llm_url_box_.setText(v.settings.llm.base_url);
       llm_key_box_.setText(v.settings.llm.api_key);
       llm_model_box_.setText(v.settings.llm.model);
+      llama_model_path_box_.setText(v.settings.llm.local_model_path);
+      audio_id_url_box_.setText(v.settings.audio_id.endpoint_url);
+      audio_id_key_box_.setText(v.settings.audio_id.api_key);
       tts_station_box_.setText(v.settings.tts.station_template);
       tts_track_box_.setText(v.settings.tts.track_template);
+    } else {
+      if (v.settings.llm.base_url != current_llm_.base_url) {
+        llm_url_box_.setText(v.settings.llm.base_url);
+      }
+      if (v.settings.llm.model != current_llm_.model) {
+        llm_model_box_.setText(v.settings.llm.model);
+      }
+      if (v.settings.llm.api_key != current_llm_.api_key && v.settings.llm.api_key.empty()) {
+        llm_key_box_.setText(v.settings.llm.api_key);
+      }
+      if (v.settings.llm.local_model_path != current_llm_.local_model_path) {
+        llama_model_path_box_.setText(v.settings.llm.local_model_path);
+      }
+      if (v.settings.audio_id.endpoint_url != current_audio_id_.endpoint_url) {
+        audio_id_url_box_.setText(v.settings.audio_id.endpoint_url);
+      }
+      if (v.settings.audio_id.api_key != current_audio_id_.api_key && v.settings.audio_id.api_key.empty()) {
+        audio_id_key_box_.setText(v.settings.audio_id.api_key);
+      }
+      if (v.settings.tts.station_template != current_tts_.station_template) {
+        tts_station_box_.setText(v.settings.tts.station_template);
+      }
+      if (v.settings.tts.track_template != current_tts_.track_template) {
+        tts_track_box_.setText(v.settings.tts.track_template);
+      }
     }
 
     active_tab_ = v.active_tab;
     settings_section_ = v.settings_section;
     selected_folder_ = v.selected_folder_id;
     current_llm_ = v.settings.llm;
+    current_audio_id_ = v.settings.audio_id;
     current_tts_ = v.settings.tts;
     paints_ = v.paints;
 
     const bool show_explore = (active_tab_ == NavTab::explore);
-    const bool show_fav = (active_tab_ == NavTab::favorites);
+    const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
+    const bool show_add_station = (active_tab_ == NavTab::favorites && v.show_add_station_form);
+    const bool show_custom_sleep = (active_tab_ == NavTab::now_playing && v.show_custom_sleep_form);
     const bool show_llm = (active_tab_ == NavTab::settings && settings_section_ == 2);
-    const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 3);
-    const bool any_visible = show_explore || show_fav || show_llm || show_tts;
+    const bool show_llama_path =
+        (show_llm && current_llm_.local_ai_profile == LocalAiProfile::embedded_llama);
+    const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
+    const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 4);
+    const bool any_visible =
+        show_explore || show_new_folder || show_add_station || show_custom_sleep ||
+        show_llm || show_audio_id || show_tts;
     this->setVisible(any_visible);
 
     explore_box_.setVisible(show_explore);
-    folder_box_.setVisible(show_fav);
-    custom_name_box_.setVisible(show_fav);
-    custom_url_box_.setVisible(show_fav);
+    folder_box_.setVisible(show_new_folder);
+    custom_name_box_.setVisible(show_add_station);
+    custom_url_box_.setVisible(show_add_station);
+    sleep_minutes_box_.setVisible(show_custom_sleep);
     llm_url_box_.setVisible(show_llm);
     llm_key_box_.setVisible(show_llm);
     llm_model_box_.setVisible(show_llm);
+    llama_model_path_box_.setVisible(show_llama_path);
+    audio_id_url_box_.setVisible(show_audio_id);
+    audio_id_key_box_.setVisible(show_audio_id);
     tts_station_box_.setVisible(show_tts);
     tts_track_box_.setVisible(show_tts);
 
@@ -102,23 +152,24 @@ public:
           app::req::SearchDirectory{.query = explore_box_.text(), .tag = {}, .country = {}},
           "Search Directory",
           paints_.accent,
-          paints_.accent_soft,
-          paints_.window_bg,
+          paints_.accent_hover,
+          paints_.on_accent,
           icons::explore(),
           38.0f,
           16.0f);
-    } else if (show_fav) {
+    } else if (show_new_folder) {
       action_btn_ = std::make_unique<ActionPill>(
           queue_,
           app::req::CreateFolder{.name = folder_box_.text()},
           "Create Folder",
-          paints_.button_bg,
-          paints_.button_hover,
-          paints_.text_primary,
+          paints_.accent,
+          paints_.accent_hover,
+          paints_.on_accent,
           icons::plus(),
           38.0f,
           16.0f);
-      secondary_btn_ = std::make_unique<ActionPill>(
+    } else if (show_add_station) {
+      action_btn_ = std::make_unique<ActionPill>(
           queue_,
           app::req::AddCustomStation{
               .name = custom_name_box_.text(),
@@ -127,9 +178,20 @@ public:
           },
           "Add Custom Stream",
           paints_.accent,
-          paints_.accent_soft,
-          paints_.window_bg,
+          paints_.accent_hover,
+          paints_.on_accent,
           icons::radio(),
+          38.0f,
+          16.0f);
+    } else if (show_custom_sleep) {
+      action_btn_ = std::make_unique<ActionPill>(
+          queue_,
+          app::req::SetCustomSleepTimer{.minutes_text = sleep_minutes_box_.text()},
+          "Set Timer",
+          paints_.accent,
+          paints_.accent_hover,
+          paints_.on_accent,
+          icons::timer(),
           38.0f,
           16.0f);
     } else if (show_llm) {
@@ -137,13 +199,28 @@ public:
       updated.base_url = llm_url_box_.text();
       updated.api_key = llm_key_box_.text();
       updated.model = llm_model_box_.text();
+      updated.local_model_path = llama_model_path_box_.text();
       action_btn_ = std::make_unique<ActionPill>(
           queue_,
           app::req::UpdateLlmConfig{std::move(updated)},
           "Apply LLM Settings",
           paints_.accent,
-          paints_.accent_soft,
-          paints_.window_bg,
+          paints_.accent_hover,
+          paints_.on_accent,
+          icons::check(),
+          38.0f,
+          16.0f);
+    } else if (show_audio_id) {
+      AudioIdConfig updated = current_audio_id_;
+      updated.endpoint_url = audio_id_url_box_.text();
+      updated.api_key = audio_id_key_box_.text();
+      action_btn_ = std::make_unique<ActionPill>(
+          queue_,
+          app::req::UpdateAudioIdConfig{std::move(updated)},
+          "Apply Audio ID API",
+          paints_.accent,
+          paints_.accent_hover,
+          paints_.on_accent,
           icons::check(),
           38.0f,
           16.0f);
@@ -156,8 +233,8 @@ public:
           app::req::UpdateTtsConfig{std::move(updated)},
           "Apply TTS Templates",
           paints_.accent,
-          paints_.accent_soft,
-          paints_.window_bg,
+          paints_.accent_hover,
+          paints_.on_accent,
           icons::check(),
           38.0f,
           16.0f);
@@ -169,9 +246,13 @@ public:
     if (folder_box_.fState.fVisible) f(folder_box_);
     if (custom_name_box_.fState.fVisible) f(custom_name_box_);
     if (custom_url_box_.fState.fVisible) f(custom_url_box_);
+    if (sleep_minutes_box_.fState.fVisible) f(sleep_minutes_box_);
     if (llm_url_box_.fState.fVisible) f(llm_url_box_);
     if (llm_key_box_.fState.fVisible) f(llm_key_box_);
     if (llm_model_box_.fState.fVisible) f(llm_model_box_);
+    if (llama_model_path_box_.fState.fVisible) f(llama_model_path_box_);
+    if (audio_id_url_box_.fState.fVisible) f(audio_id_url_box_);
+    if (audio_id_key_box_.fState.fVisible) f(audio_id_key_box_);
     if (tts_station_box_.fState.fVisible) f(tts_station_box_);
     if (tts_track_box_.fState.fVisible) f(tts_track_box_);
     if (action_btn_) f(*action_btn_);
@@ -182,10 +263,12 @@ private:
   app::RequestQueue* queue_ = nullptr;
   bool initialized_fields_ = false;
   bool theme_applied_ = false;
+  std::int32_t last_reset_epoch_ = 0;
   NavTab active_tab_ = NavTab::now_playing;
   std::int32_t settings_section_ = 0;
   std::string selected_folder_ = "default";
   LlmConfig current_llm_;
+  AudioIdConfig current_audio_id_;
   TtsConfig current_tts_;
   theme::Paints paints_;
 
@@ -193,9 +276,13 @@ private:
   skiff::widgets::TextBox<> folder_box_;
   skiff::widgets::TextBox<> custom_name_box_;
   skiff::widgets::TextBox<> custom_url_box_;
+  skiff::widgets::TextBox<> sleep_minutes_box_;
   skiff::widgets::TextBox<> llm_url_box_;
   skiff::widgets::TextBox<> llm_key_box_;
   skiff::widgets::TextBox<> llm_model_box_;
+  skiff::widgets::TextBox<> llama_model_path_box_;
+  skiff::widgets::TextBox<> audio_id_url_box_;
+  skiff::widgets::TextBox<> audio_id_key_box_;
   skiff::widgets::TextBox<> tts_station_box_;
   skiff::widgets::TextBox<> tts_track_box_;
   std::unique_ptr<ActionPill> action_btn_;
@@ -206,7 +293,10 @@ class PageHost : public skiff::nodes::Stack {
 public:
   PageHost() {
     this->setGap(0.0f);
-    this->apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    this->apply(spec);
   }
 
   void rebuild(app::RequestQueue* queue, const ViewState& v) {
@@ -270,9 +360,15 @@ public:
     this->apply({.fill = true});
 
     main_column_.setGap(0.0f);
-    main_column_.apply({.fillX = true, .grow = skiff::scene::axes::kY});
+    skiff::scene::Spec col_spec;
+    col_spec.fillX = true;
+    col_spec.grow = skiff::scene::axes::kY;
+    main_column_.apply(col_spec);
 
-    scroll_.apply({.fillX = true, .grow = skiff::scene::axes::kY});
+    skiff::scene::Spec scroll_spec;
+    scroll_spec.fillX = true;
+    scroll_spec.grow = skiff::scene::axes::kY;
+    scroll_.apply(scroll_spec);
     main_column_.inputs = &inputs_;
     main_column_.scroll = &scroll_;
   }
@@ -282,36 +378,36 @@ public:
     const bool layout_changed = (!nav_bar_ || wide_layout_ != wide);
     if (wide) {
       fStack.direction = skiff::nodes::direction::horizontal{};
-      main_column_.apply({.fillY = true,
-                          .relativeSize = skiff::scene::axes::kNone,
-                          .grow = skiff::scene::axes::kX});
+      skiff::scene::Spec col_spec;
+      col_spec.fillY = true;
+      col_spec.relativeSize = skiff::scene::axes::kNone;
+      col_spec.grow = skiff::scene::axes::kX;
+      main_column_.apply(col_spec);
     } else {
       fStack.direction = skiff::nodes::direction::vertical{};
-      main_column_.apply({.fillX = true,
-                          .relativeSize = skiff::scene::axes::kNone,
-                          .grow = skiff::scene::axes::kY});
+      skiff::scene::Spec col_spec;
+      col_spec.fillX = true;
+      col_spec.relativeSize = skiff::scene::axes::kNone;
+      col_spec.grow = skiff::scene::axes::kY;
+      main_column_.apply(col_spec);
     }
-    this->apply({.fill = true, .background = v.paints.window_bg});
+    skiff::scene::Spec root_spec;
+    root_spec.fill = true;
+    root_spec.background = v.paints.window_bg;
+    this->apply(root_spec);
+
+    keyboard_open_ = v.keyboard_open;
 
     inputs_.sync_from(v);
     std::get<0>(scroll_.fChildren).rebuild(queue_, v);
 
     toast_.reset();
     if (!v.toast_message.empty()) {
-      toast_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::DismissToast{},
-          v.toast_message + "  (dismiss)",
-          v.paints.card_elevated,
-          v.paints.button_hover,
-          v.paints.text_primary,
-          std::nullopt,
-          36.0f,
-          12.0f);
+      toast_ = std::make_unique<SnackbarBanner>(queue_, v.toast_message, v.paints);
     }
 
     mini_player_.reset();
-    if (v.active_tab != NavTab::now_playing) {
+    if (v.active_tab != NavTab::now_playing && (wide || !v.keyboard_open)) {
       mini_player_ = std::make_unique<MiniPlayerBar>(queue_, v);
     }
 
@@ -338,29 +434,30 @@ public:
       f(main_column_);
     } else {
       f(main_column_);
-      if (nav_bar_) f(*nav_bar_);
+      if (nav_bar_ && !keyboard_open_) f(*nav_bar_);
     }
   }
 
 private:
   struct MainColumn : public skiff::nodes::Stack {
-    ActionPill* toast = nullptr;
     InputBar* inputs = nullptr;
     skiff::nodes::ScrollContainer<PageHost>* scroll = nullptr;
+    SnackbarBanner* toast = nullptr;
     MiniPlayerBar* mini = nullptr;
     void forEachChild(auto&& f) {
-      if (toast) f(*toast);
       if (inputs && inputs->fState.fVisible) f(*inputs);
       if (scroll) f(*scroll);
+      if (toast) f(*toast);
       if (mini) f(*mini);
     }
   };
 
   app::RequestQueue* queue_ = nullptr;
   bool wide_layout_ = false;
+  bool keyboard_open_ = false;
   NavTab nav_tab_ = NavTab::now_playing;
   theme::Paints nav_paints_;
-  std::unique_ptr<ActionPill> toast_;
+  std::unique_ptr<SnackbarBanner> toast_;
   InputBar inputs_;
   skiff::nodes::ScrollContainer<PageHost> scroll_;
   std::unique_ptr<MiniPlayerBar> mini_player_;

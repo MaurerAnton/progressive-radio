@@ -58,6 +58,7 @@ struct StreamContext {
   std::uint64_t gen = 0;
 
   const Station* station = nullptr;
+  bool decoded_any = false;
 };
 
 void fill_track_meta(const Station& station, std::string_view raw_title, TrackMeta& meta) {
@@ -240,7 +241,8 @@ class RadioEngine {
       device_id_ = 0;
       return false;
     }
-    if (!SDL_BindAudioStream(device_id_, radio_stream_)) {
+    if (!SDL_BindAudioStream(device_id_, radio_stream_) ||
+        !SDL_BindAudioStream(device_id_, announcer_stream_)) {
       SDL_DestroyAudioStream(radio_stream_);
       radio_stream_ = nullptr;
       SDL_DestroyAudioStream(announcer_stream_);
@@ -249,11 +251,11 @@ class RadioEngine {
       device_id_ = 0;
       return false;
     }
-    // Bind the second stream as well; text-to-speech PCM is mixed in software
-    // with sample-accurate ducking into radio_stream_, while announcer_stream_
-    // remains attached to the device for direct SDL playback fallback.
-    SDL_BindAudioStream(device_id_, announcer_stream_);
     SDL_ResumeAudioDevice(device_id_);
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+      apply_gains_locked();
+    }
     output_initialized_ = true;
     return true;
 #else
@@ -268,8 +270,6 @@ class RadioEngine {
     state_.store(PlaybackState::stopped, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lock(audio_mu_);
-      announcer_queue_.clear();
-      announcer_play_head_ = 0;
 #if defined(PRADIO_HAVE_SDL_AUDIO)
       if (radio_stream_) {
         SDL_DestroyAudioStream(radio_stream_);
@@ -295,6 +295,15 @@ class RadioEngine {
   void play(const Station& station) {
     stop_worker();
     {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+      if (radio_stream_) {
+        SDL_ClearAudioStream(radio_stream_);
+      }
+#endif
+    }
+    clear_capture_pcm();
+    {
       std::lock_guard<std::mutex> lock(station_mu_);
       current_station_ = station;
     }
@@ -312,25 +321,85 @@ class RadioEngine {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     stop_worker();
     clear_announcer_audio();
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+      if (radio_stream_) {
+        SDL_ClearAudioStream(radio_stream_);
+      }
+      if (announcer_stream_) {
+        SDL_ClearAudioStream(announcer_stream_);
+      }
+#endif
+    }
     active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
     set_state(PlaybackState::stopped, "Stopped");
   }
 
   void set_volume(float vol) {
     const float clamped = std::clamp(vol, 0.0f, 1.5f);
-    std::lock_guard<std::mutex> lock(gain_mu_);
-    volume_ = clamped;
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      volume_ = clamped;
+    }
+    apply_gains_locked();
   }
 
   void set_muted(bool muted) {
-    std::lock_guard<std::mutex> lock(gain_mu_);
-    muted_ = muted;
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      muted_ = muted;
+    }
+    apply_gains_locked();
   }
 
   void set_ducking(bool active, float duck_ratio) {
-    std::lock_guard<std::mutex> lock(gain_mu_);
-    duck_active_ = active;
-    duck_ratio_ = std::clamp(duck_ratio, 0.0f, 1.0f);
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      duck_active_ = active;
+      duck_ratio_ = std::clamp(duck_ratio, 0.0f, 1.0f);
+    }
+    apply_gains_locked();
+  }
+
+  void set_buffer_ms(std::int32_t ms) {
+    buffer_ms_.store(std::clamp(ms, 200, 2000), std::memory_order_relaxed);
+  }
+
+  void set_auto_reconnect(bool enabled) {
+    auto_reconnect_.store(enabled, std::memory_order_relaxed);
+  }
+
+  std::vector<float> capture_recent_mono_pcm(std::int32_t seconds,
+                                             std::int32_t& out_sample_rate) const {
+    out_sample_rate = kCaptureSampleRate;
+    const std::int32_t clamped_seconds = std::clamp(seconds, 1, 10);
+    std::lock_guard<std::mutex> lock(capture_mu_);
+    if (capture_count_ == 0) {
+      return {};
+    }
+    const std::size_t want = std::min<std::size_t>(
+        capture_count_, static_cast<std::size_t>(clamped_seconds) *
+                            static_cast<std::size_t>(kCaptureSampleRate));
+    if (want == 0) {
+      return {};
+    }
+    std::vector<float> out;
+    out.reserve(want);
+    const std::size_t start =
+        (capture_write_pos_ + kCaptureMaxSamples - want) % kCaptureMaxSamples;
+    const std::size_t first_part = std::min(want, kCaptureMaxSamples - start);
+    out.insert(out.end(),
+               capture_ring_.begin() + static_cast<std::ptrdiff_t>(start),
+               capture_ring_.begin() + static_cast<std::ptrdiff_t>(start + first_part));
+    if (first_part < want) {
+      out.insert(out.end(), capture_ring_.begin(),
+                 capture_ring_.begin() + static_cast<std::ptrdiff_t>(want - first_part));
+    }
+    return out;
   }
 
   void push_announcer_pcm(std::span<const float> samples, std::int32_t sample_rate, std::int32_t channels) {
@@ -346,19 +415,25 @@ class RadioEngine {
       return;
     }
     std::lock_guard<std::mutex> lock(audio_mu_);
-    announcer_queue_.insert(announcer_queue_.end(), converted.begin(), converted.end());
-    if (announcer_queue_.size() > 48000 * 2 * 30) {
-      announcer_queue_.erase(announcer_queue_.begin(),
-                             announcer_queue_.end() - static_cast<std::ptrdiff_t>(48000 * 2 * 30));
+    apply_gains_locked();
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    if (announcer_stream_) {
+      SDL_PutAudioStreamData(announcer_stream_, converted.data(),
+                             static_cast<int>(converted.size() * sizeof(float)));
+    } else if (radio_stream_) {
+      SDL_PutAudioStreamData(radio_stream_, converted.data(),
+                             static_cast<int>(converted.size() * sizeof(float)));
     }
-    // Pump announcer audio even if radio isn't pushing right now.
-    pump_mixed_locked(0);
+#endif
   }
 
   void clear_announcer_audio() {
     std::lock_guard<std::mutex> lock(audio_mu_);
-    announcer_queue_.clear();
-    announcer_play_head_ = announcer_queue_.size();
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    if (announcer_stream_) {
+      SDL_ClearAudioStream(announcer_stream_);
+    }
+#endif
   }
 
   void set_callbacks(PcmTapFn tap, MetaCallbackFn meta, StateCallbackFn state, void* user) {
@@ -387,12 +462,15 @@ class RadioEngine {
   }
 
   void set_state(PlaybackState s, std::string_view detail) {
-    state_.store(s, std::memory_order_release);
-    std::string detail_copy(detail);
     {
       std::lock_guard<std::mutex> lock(status_mu_);
-      status_detail_ = detail_copy;
+      if (state_.load(std::memory_order_acquire) == s && status_detail_ == detail) {
+        return;
+      }
+      status_detail_.assign(detail);
+      state_.store(s, std::memory_order_release);
     }
+    std::string detail_copy(detail);
     StateCallbackFn fn = nullptr;
     void* user = nullptr;
     {
@@ -462,8 +540,33 @@ class RadioEngine {
     }
   }
 
+  void apply_gains_locked() {
+    float radio_gain = 1.0f;
+    float ann_gain = 1.0f;
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      const float base = muted_ ? 0.0f : volume_;
+      radio_gain = base * (duck_active_ ? duck_ratio_ : 1.0f);
+      ann_gain = base;
+    }
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    if (radio_stream_) {
+      SDL_SetAudioStreamGain(radio_stream_, radio_gain);
+    }
+    if (announcer_stream_) {
+      SDL_SetAudioStreamGain(announcer_stream_, ann_gain);
+    }
+#else
+    (void)radio_gain;
+    (void)ann_gain;
+#endif
+  }
+
   void push_radio_pcm(std::span<const float> samples, std::int32_t rate, std::int32_t channels) {
     emit_tap(samples, rate, channels);
+    if (rate > 0 && channels > 0 && !samples.empty()) {
+      append_capture_pcm(samples, rate, channels);
+    }
     std::vector<float> stereo;
     convert_to_target(samples, rate, channels, stereo);
     if (stereo.empty()) {
@@ -474,66 +577,109 @@ class RadioEngine {
   }
 
   void pump_mixed_locked(const std::vector<float>* radio_stereo) {
-    // Compute target gains.
-    float radio_target = 0.0f;
-    float ann_target = 0.0f;
-    {
-      std::lock_guard<std::mutex> glock(gain_mu_);
-      const float base = muted_ ? 0.0f : volume_;
-      radio_target = base * (duck_active_ ? duck_ratio_ : 1.0f);
-      ann_target = base;
-    }
+    // SDL applies stream gain at mix time, so volume, mute, and ducking take
+    // effect in 0 ms even when PCM is already buffered in the stream queue.
+    apply_gains_locked();
 
-    const std::size_t radio_frames = radio_stereo ? (radio_stereo->size() / 2) : 0;
-    const std::size_t ann_frames = (announcer_queue_.size() - announcer_play_head_) / 2;
-    const std::size_t mix_frames = std::max(radio_frames, ann_frames);
-    if (mix_frames == 0) {
+    if (!radio_stereo || radio_stereo->empty()) {
       return;
-    }
-
-    std::vector<float> mix(mix_frames * 2, 0.0f);
-    constexpr float kRampPerFrame = 0.005f;  // ~5ms smooth ramp at 48 kHz (step per frame)
-    for (std::size_t i = 0; i < mix_frames; ++i) {
-      cur_radio_gain_ += std::clamp(radio_target - cur_radio_gain_, -kRampPerFrame, kRampPerFrame);
-      cur_ann_gain_ += std::clamp(ann_target - cur_ann_gain_, -kRampPerFrame, kRampPerFrame);
-
-      float l = 0.0f;
-      float r = 0.0f;
-      if (radio_stereo && i < radio_frames) {
-        l += (*radio_stereo)[i * 2] * cur_radio_gain_;
-        r += (*radio_stereo)[i * 2 + 1] * cur_radio_gain_;
-      }
-      if (ann_frames > 0 && i < ann_frames) {
-        const std::size_t idx = announcer_play_head_ + i * 2;
-        l += announcer_queue_[idx] * cur_ann_gain_;
-        r += announcer_queue_[idx + 1] * cur_ann_gain_;
-      }
-      mix[i * 2] = std::clamp(l, -1.0f, 1.0f);
-      mix[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
-    }
-
-    const std::size_t consumed_ann = std::min(ann_frames, mix_frames);
-    announcer_play_head_ += consumed_ann * 2;
-    if (announcer_play_head_ >= announcer_queue_.size()) {
-      announcer_queue_.clear();
-      announcer_play_head_ = 0;
-    } else if (announcer_play_head_ > 48000 * 2 * 4) {
-      announcer_queue_.erase(announcer_queue_.begin(),
-                             announcer_queue_.begin() + static_cast<std::ptrdiff_t>(announcer_play_head_));
-      announcer_play_head_ = 0;
     }
 
 #if defined(PRADIO_HAVE_SDL_AUDIO)
     if (radio_stream_) {
-      // Keep latency bounded if SDL device buffer runs far behind (~2 seconds max).
-      const int max_queued_bytes = kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) * 2;
+      const std::int32_t clamped_buf_ms =
+          std::clamp(buffer_ms_.load(std::memory_order_relaxed), 200, 2000);
+      constexpr int kBytesPerMs =
+          kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) / 1000;
+      const int max_queued_bytes =
+          std::min<int>(clamped_buf_ms * 5 / 2, 3000) * kBytesPerMs;
       if (SDL_GetAudioStreamQueued(radio_stream_) > max_queued_bytes) {
         SDL_ClearAudioStream(radio_stream_);
       }
-      SDL_PutAudioStreamData(radio_stream_, mix.data(),
-                             static_cast<int>(mix.size() * sizeof(float)));
+      SDL_PutAudioStreamData(radio_stream_, radio_stereo->data(),
+                             static_cast<int>(radio_stereo->size() * sizeof(float)));
     }
 #endif
+  }
+
+  void throttle_if_queue_high() {
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    bool over_target = false;
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+      if (radio_stream_) {
+        const std::int32_t clamped_buf_ms =
+            std::clamp(buffer_ms_.load(std::memory_order_relaxed), 200, 2000);
+        constexpr int kBytesPerMs =
+            kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) / 1000;
+        const int target_bytes = clamped_buf_ms * kBytesPerMs;
+        over_target = SDL_GetAudioStreamQueued(radio_stream_) > target_bytes;
+      }
+    }
+    if (over_target) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+#endif
+  }
+
+  void append_capture_pcm(std::span<const float> samples, std::int32_t rate, std::int32_t channels) {
+    const std::size_t frames = samples.size() / static_cast<std::size_t>(channels);
+    if (frames == 0) {
+      return;
+    }
+    auto mono_at = [&](std::size_t frame) -> float {
+      const float* p = samples.data() + frame * static_cast<std::size_t>(channels);
+      if (channels == 1) {
+        return p[0];
+      }
+      float sum = 0.0f;
+      for (std::int32_t c = 0; c < channels; ++c) {
+        sum += p[c];
+      }
+      return sum / static_cast<float>(channels);
+    };
+
+    std::vector<float> resampled;
+    resampled.reserve(
+        frames * static_cast<std::size_t>(kCaptureSampleRate) /
+            static_cast<std::size_t>(rate) + 2);
+
+    std::lock_guard<std::mutex> lock(capture_mu_);
+    if (rate == kCaptureSampleRate) {
+      capture_phase_ = 0.0;
+      for (std::size_t i = 0; i < frames; ++i) {
+        resampled.push_back(mono_at(i));
+      }
+    } else {
+      const double step =
+          static_cast<double>(rate) / static_cast<double>(kCaptureSampleRate);
+      double pos = capture_phase_;
+      while (pos < static_cast<double>(frames)) {
+        const auto idx = static_cast<std::size_t>(pos);
+        const double frac = pos - static_cast<double>(idx);
+        const float s0 = mono_at(idx);
+        const float s1 = (idx + 1 < frames) ? mono_at(idx + 1) : s0;
+        resampled.push_back(
+            static_cast<float>(s0 + (s1 - s0) * static_cast<float>(frac)));
+        pos += step;
+      }
+      capture_phase_ = pos - static_cast<double>(frames);
+      if (capture_phase_ < 0.0) {
+        capture_phase_ = 0.0;
+      }
+    }
+    for (const float sample : resampled) {
+      capture_ring_[capture_write_pos_] = sample;
+      capture_write_pos_ = (capture_write_pos_ + 1) % kCaptureMaxSamples;
+    }
+    capture_count_ = std::min(kCaptureMaxSamples, capture_count_ + resampled.size());
+  }
+
+  void clear_capture_pcm() {
+    std::lock_guard<std::mutex> lock(capture_mu_);
+    capture_write_pos_ = 0;
+    capture_count_ = 0;
+    capture_phase_ = 0.0;
   }
 
   void process_audio_bytes(const Station& station, StreamContext& ctx,
@@ -573,8 +719,12 @@ class RadioEngine {
       if (chunk.samples.empty() || chunk.channels <= 0 || chunk.sample_rate <= 0) {
         continue;
       }
-      set_state(PlaybackState::playing, "Streaming " + station.name);
+      ctx.decoded_any = true;
+      if (state_.load(std::memory_order_relaxed) != PlaybackState::playing) {
+        set_state(PlaybackState::playing, "Streaming " + station.name);
+      }
       push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+      throttle_if_queue_high();
     }
   }
 
@@ -592,6 +742,9 @@ class RadioEngine {
                          const std::string& known_ct, std::stop_token stop,
                          std::uint64_t gen) {
     std::int32_t backoff_ms = 1000;
+    bool ever_decoded = false;
+    int consecutive_failures = 0;
+    std::string last_error = "Stream unavailable";
 
     while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
       StreamContext ctx;
@@ -669,6 +822,41 @@ class RadioEngine {
 
       auto result = pradio::net::stream_get(req, on_headers, on_chunk, &ctx, stop);
       if (stop.stop_requested() || generation_.load(std::memory_order_acquire) != gen) {
+        break;
+      }
+
+      if (ctx.decoded_any) {
+        ever_decoded = true;
+        consecutive_failures = 0;
+      }
+
+      if (ctx.headers_received && ctx.status >= 400 && ctx.status != 429) {
+        last_error = std::format("HTTP {}", ctx.status);
+        set_state(PlaybackState::error, last_error);
+        break;
+      }
+
+      if (!result && !result.error().empty()) {
+        last_error = result.error();
+      } else if (ctx.status >= 400) {
+        last_error = std::format("HTTP {}", ctx.status);
+      } else if (!ctx.decoded_any) {
+        last_error = "Stream produced no audio";
+      } else if (!result) {
+        last_error = "Stream ended";
+      }
+
+      if (!ever_decoded) {
+        ++consecutive_failures;
+      }
+
+      if (!auto_reconnect_.load(std::memory_order_relaxed)) {
+        set_state(PlaybackState::error, last_error);
+        break;
+      }
+
+      if (!ever_decoded && consecutive_failures >= 3) {
+        set_state(PlaybackState::error, last_error);
         break;
       }
 
@@ -815,8 +1003,11 @@ class RadioEngine {
           auto pcm_chunks = decoder.decode_available();
           for (const auto& chunk : pcm_chunks) {
             if (!chunk.samples.empty()) {
-              set_state(PlaybackState::playing, "Streaming " + station.name);
+              if (state_.load(std::memory_order_relaxed) != PlaybackState::playing) {
+                set_state(PlaybackState::playing, "Streaming " + station.name);
+              }
               push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+              throttle_if_queue_high();
             }
           }
         }
@@ -899,8 +1090,17 @@ class RadioEngine {
   bool muted_ = false;
   bool duck_active_ = false;
   float duck_ratio_ = 0.22f;
-  float cur_radio_gain_ = 0.85f;
-  float cur_ann_gain_ = 0.85f;
+
+  std::atomic<std::int32_t> buffer_ms_{450};
+  std::atomic<bool> auto_reconnect_{true};
+
+  static constexpr std::int32_t kCaptureSampleRate = 16000;
+  static constexpr std::size_t kCaptureMaxSamples = 160000;  // 10 s at 16 kHz mono
+  mutable std::mutex capture_mu_;
+  std::vector<float> capture_ring_ = std::vector<float>(kCaptureMaxSamples, 0.0f);
+  std::size_t capture_write_pos_ = 0;
+  std::size_t capture_count_ = 0;
+  double capture_phase_ = 0.0;
 
   std::mutex cb_mu_;
   PcmTapFn tap_fn_ = nullptr;
@@ -909,8 +1109,6 @@ class RadioEngine {
   void* cb_user_ = nullptr;
 
   std::mutex audio_mu_;
-  std::vector<float> announcer_queue_;
-  std::size_t announcer_play_head_ = 0;
 #if defined(PRADIO_HAVE_SDL_AUDIO)
   SDL_AudioDeviceID device_id_ = 0;
   SDL_AudioSpec received_spec_{};

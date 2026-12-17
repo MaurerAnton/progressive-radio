@@ -23,14 +23,14 @@ public:
              pr.novelty_score >= 0.68 ? p.unique_badge : p.repeat_badge,
              7.0f) {
     this->setGap(6.0f);
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {10.0f, 14.0f, 10.0f, 14.0f},
-        .cornerRadius = 14.0f,
-        .background = p.card_bg,
-        .border = skiff::scene::Border{p.divider, 1.0f},
-    });
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {10.0f, 14.0f, 10.0f, 14.0f};
+    spec.cornerRadius = 14.0f;
+    spec.background = p.card_bg;
+    spec.border = skiff::scene::Border{p.divider, 1.0f};
+    this->apply(spec);
   }
 
   void forEachChild(auto&& f) {
@@ -57,7 +57,10 @@ private:
             false,
             true) {
       this->setGap(2.0f);
-      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+      skiff::scene::Spec spec;
+      spec.autoSize = skiff::scene::axes::kY;
+      spec.grow = skiff::scene::axes::kX;
+      this->apply(spec);
     }
     TextLabel n;
     TextLabel s;
@@ -81,7 +84,10 @@ private:
       this->setHorizontal();
       this->setGap(10.0f);
       fStack.crossAlign = skiff::scene::align::kMiddle;
-      this->apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+      skiff::scene::Spec spec;
+      spec.fillX = true;
+      spec.autoSize = skiff::scene::axes::kY;
+      this->apply(spec);
     }
     Info info;
     ActionPill btn;
@@ -98,7 +104,7 @@ class AiMonitorPage : public skiff::nodes::Stack {
 public:
   AiMonitorPage(app::RequestQueue* queue, const ViewState& v)
       : heading_("Uniqueness & AI Agent", metrics::kFontTitle, v.paints.text_primary, true, true),
-        subtitle_("Acoustic fingerprinting + optional OpenAI / Anthropic verification",
+        subtitle_("Acoustic fingerprinting, local AI models, LLM verification & song identification",
                   metrics::kFontCaption,
                   v.paints.text_secondary,
                   false,
@@ -107,8 +113,8 @@ public:
                          app::req::ToggleAutoSwitch{.enabled = !v.settings.uniqueness.auto_switch_enabled},
                          v.settings.uniqueness.auto_switch_enabled ? "Auto-Switch: ON" : "Auto-Switch: OFF",
                          v.settings.uniqueness.auto_switch_enabled ? v.paints.unique_badge : v.paints.button_bg,
-                         v.paints.button_hover,
-                         v.settings.uniqueness.auto_switch_enabled ? v.paints.window_bg : v.paints.text_primary,
+                         v.settings.uniqueness.auto_switch_enabled ? v.paints.unique_badge : v.paints.button_hover,
+                         v.settings.uniqueness.auto_switch_enabled ? v.paints.on_accent_soft : v.paints.text_primary,
                          icons::sparkles(),
                          40.0f,
                          18.0f),
@@ -116,8 +122,8 @@ public:
                        app::req::ForceUniquenessCheck{},
                        v.llm_check_in_flight ? "Checking..." : "Check Now",
                        v.paints.accent,
-                       v.paints.accent_soft,
-                       v.paints.window_bg,
+                       v.paints.accent_hover,
+                       v.paints.on_accent,
                        icons::sparkles(),
                        40.0f,
                        18.0f),
@@ -130,6 +136,91 @@ public:
                         icons::next_unique(),
                         40.0f,
                         18.0f),
+        local_ai_title_("Local AI Setup", metrics::kFontHeadline, v.paints.text_primary, true, true),
+        local_ai_status_(build_local_ai_status(v),
+                         metrics::kFontCaption,
+                         v.paints.text_secondary,
+                         false,
+                         false),
+        embedded_llama_btn_(queue,
+                            app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::embedded_llama},
+                            v.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama
+                                ? "Embedded llama.cpp (Active)"
+                                : "Modern: Embedded llama.cpp",
+                            v.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama
+                                ? v.paints.accent
+                                : v.paints.button_bg,
+                            v.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama
+                                ? v.paints.accent_hover
+                                : v.paints.button_hover,
+                            v.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama
+                                ? v.paints.on_accent
+                                : v.paints.text_primary,
+                            icons::sparkles(),
+                            36.0f,
+                            16.0f),
+        local_model_btn_(queue,
+                         app::req::PickLocalModelDialog{},
+                         "Load .gguf Model",
+                         v.paints.accent,
+                         v.paints.accent_hover,
+                         v.paints.on_accent,
+                         icons::folder(),
+                         36.0f,
+                         16.0f),
+        local_server_btn_(queue,
+                          app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::local_server},
+                          v.settings.llm.local_ai_profile == LocalAiProfile::local_server
+                              ? "Local Server (Active)"
+                              : "Local Server (Ollama)",
+                          v.settings.llm.local_ai_profile == LocalAiProfile::local_server
+                              ? v.paints.accent
+                              : v.paints.button_bg,
+                          v.settings.llm.local_ai_profile == LocalAiProfile::local_server
+                              ? v.paints.accent_hover
+                              : v.paints.button_hover,
+                          v.settings.llm.local_ai_profile == LocalAiProfile::local_server
+                              ? v.paints.on_accent
+                              : v.paints.text_primary,
+                          icons::settings(),
+                          36.0f,
+                          16.0f),
+        low_ram_btn_(queue,
+                     app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::low_ram_compat},
+                     v.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat
+                         ? "Low-RAM DSP (Active)"
+                         : "Older Device (Low-RAM DSP)",
+                     v.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat
+                         ? v.paints.accent
+                         : v.paints.button_bg,
+                     v.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat
+                         ? v.paints.accent_hover
+                         : v.paints.button_hover,
+                     v.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat
+                         ? v.paints.on_accent
+                         : v.paints.text_primary,
+                     icons::timer(),
+                     36.0f,
+                     16.0f),
+        audio_id_title_("Audio Identification (Shazam / AudD / AcoustID)",
+                        metrics::kFontHeadline,
+                        v.paints.text_primary,
+                        true,
+                        true),
+        audio_id_status_(build_audio_id_status(v),
+                         metrics::kFontCaption,
+                         v.paints.text_secondary,
+                         false,
+                         false),
+        identify_btn_(queue,
+                      app::req::IdentifyCurrentTrack{},
+                      v.audio_id_in_flight ? "Identifying..." : "Identify Current Audio",
+                      v.paints.accent,
+                      v.paints.accent_hover,
+                      v.paints.on_accent,
+                      icons::explore(),
+                      38.0f,
+                      16.0f),
         telemetry_title_("Acoustic Telemetry", metrics::kFontHeadline, v.paints.text_primary, true, true),
         telemetry_body_(std::format(
                             "Novelty: {:.0f}%  |  Max Hamming Sim: {:.0f}%  |  Landmark Hit: {:.0f}%\n"
@@ -199,16 +290,19 @@ public:
                           false,
                           false) {
     this->setGap(metrics::kSpaceMd);
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd},
-    });
+    skiff::scene::Spec page_spec;
+    page_spec.fillX = true;
+    page_spec.autoSize = skiff::scene::axes::kY;
+    page_spec.padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd};
+    this->apply(page_spec);
 
     mode_row_.setHorizontal();
     mode_row_.setGap(8.0f);
     mode_row_.fStack.wrap = true;
-    mode_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec mode_spec;
+    mode_spec.fillX = true;
+    mode_spec.autoSize = skiff::scene::axes::kY;
+    mode_row_.apply(mode_spec);
 
     constexpr std::array<std::pair<UniquenessMode, std::string_view>, 4> kModes = {{
         {UniquenessMode::off, "Off"},
@@ -222,8 +316,8 @@ public:
                               app::req::SetUniquenessMode{.mode = m},
                               std::string(label),
                               sel ? v.paints.accent : v.paints.card_elevated,
-                              v.paints.button_hover,
-                              sel ? v.paints.window_bg : v.paints.text_primary,
+                              sel ? v.paints.accent_hover : v.paints.button_hover,
+                              sel ? v.paints.on_accent : v.paints.text_primary,
                               std::nullopt,
                               38.0f,
                               16.0f);
@@ -233,39 +327,67 @@ public:
     ctrl_row_.setHorizontal();
     ctrl_row_.setGap(8.0f);
     ctrl_row_.fStack.wrap = true;
-    ctrl_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
-    ctrl_row_.a = &auto_switch_btn_;
-    ctrl_row_.b = &check_now_btn_;
-    ctrl_row_.c = &switch_now_btn_;
+    skiff::scene::Spec ctrl_spec;
+    ctrl_spec.fillX = true;
+    ctrl_spec.autoSize = skiff::scene::axes::kY;
+    ctrl_row_.apply(ctrl_spec);
+    ctrl_row_.items = {&auto_switch_btn_, &check_now_btn_, &switch_now_btn_};
+
+    local_ai_row_.setHorizontal();
+    local_ai_row_.setGap(8.0f);
+    local_ai_row_.fStack.wrap = true;
+    skiff::scene::Spec local_row_spec;
+    local_row_spec.fillX = true;
+    local_row_spec.autoSize = skiff::scene::axes::kY;
+    local_ai_row_.apply(local_row_spec);
+    local_ai_row_.items = {&embedded_llama_btn_, &local_model_btn_,
+                           &local_server_btn_, &low_ram_btn_};
+
+    skiff::scene::Spec card_spec;
+    card_spec.fillX = true;
+    card_spec.autoSize = skiff::scene::axes::kY;
+    card_spec.padding = {14.0f, 16.0f, 14.0f, 16.0f};
+    card_spec.cornerRadius = metrics::kCardRadius;
+    card_spec.background = v.paints.card_bg;
+    card_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
+
+    local_ai_card_.setGap(10.0f);
+    local_ai_card_.apply(card_spec);
+    local_ai_card_.t = &local_ai_title_;
+    local_ai_card_.b = &local_ai_status_;
+    local_ai_card_.btns = &local_ai_row_;
+
+    audio_id_row_.setHorizontal();
+    audio_id_row_.setGap(8.0f);
+    audio_id_row_.fStack.wrap = true;
+    skiff::scene::Spec audio_id_row_spec;
+    audio_id_row_spec.fillX = true;
+    audio_id_row_spec.autoSize = skiff::scene::axes::kY;
+    audio_id_row_.apply(audio_id_row_spec);
+    audio_id_row_.items = {&identify_btn_};
+
+    audio_id_card_.setGap(10.0f);
+    audio_id_card_.apply(card_spec);
+    audio_id_card_.t = &audio_id_title_;
+    audio_id_card_.b = &audio_id_status_;
+    audio_id_card_.btns = &audio_id_row_;
 
     telemetry_card_.setGap(8.0f);
-    telemetry_card_.apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {14.0f, 16.0f, 14.0f, 16.0f},
-        .cornerRadius = metrics::kCardRadius,
-        .background = v.paints.card_bg,
-        .border = skiff::scene::Border{v.paints.divider, 1.0f},
-    });
+    telemetry_card_.apply(card_spec);
     telemetry_card_.t = &telemetry_title_;
     telemetry_card_.b = &telemetry_body_;
     telemetry_card_.bar = &telemetry_bar_;
 
     vault_btns_.setHorizontal();
     vault_btns_.setGap(8.0f);
-    vault_btns_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
-    vault_btns_.a = &save_vault_btn_;
-    vault_btns_.b = &clear_vault_btn_;
+    skiff::scene::Spec vault_btns_spec;
+    vault_btns_spec.fillX = true;
+    vault_btns_spec.autoSize = skiff::scene::axes::kY;
+    vault_btns_.apply(vault_btns_spec);
+    vault_btns_.items = {&save_vault_btn_, &clear_vault_btn_};
 
     vault_card_.setGap(8.0f);
-    vault_card_.apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {14.0f, 16.0f, 14.0f, 16.0f},
-        .cornerRadius = metrics::kCardRadius,
-        .background = v.paints.card_bg,
-        .border = skiff::scene::Border{v.paints.divider, 1.0f},
-    });
+    vault_card_.apply(card_spec);
     vault_card_.t = &vault_title_;
     vault_card_.b = &vault_body_;
     vault_card_.btns = &vault_btns_;
@@ -281,6 +403,8 @@ public:
     f(subtitle_);
     f(mode_row_);
     f(ctrl_row_);
+    f(local_ai_card_);
+    f(audio_id_card_);
     f(telemetry_card_);
     f(vault_card_);
     f(candidates_title_);
@@ -292,6 +416,43 @@ public:
   }
 
 private:
+  [[nodiscard]] static std::string build_local_ai_status(const ViewState& v) {
+    const std::string llama_line =
+        v.embedded_llama_compiled
+            ? "Embedded llama.cpp: Available"
+            : "Standard build (install arm64-llama APK for embedded GGUF)";
+    const std::string model_line =
+        v.settings.llm.local_model_path.empty() ? "(no .gguf model loaded)" : v.settings.llm.local_model_path;
+    return std::format("{}  |  Profile: {}  |  Model: {}",
+                       llama_line,
+                       to_string(v.settings.llm.local_ai_profile),
+                       model_line);
+  }
+
+  [[nodiscard]] static std::string build_audio_id_status(const ViewState& v) {
+    const std::string provider = to_string(v.settings.audio_id.provider);
+    const std::string sample = std::format("{}s sample", v.settings.audio_id.sample_seconds);
+    const std::string auto_id =
+        v.settings.audio_id.auto_identify_on_unknown ? "auto-ID on" : "manual ID";
+    std::string result = "Provider: " + provider + " | " + sample + " | " + auto_id;
+    if (v.audio_id_in_flight) {
+      result += "\nStatus: Listening and identifying...";
+    } else if (v.last_audio_id) {
+      if (v.last_audio_id->matched) {
+        result += "\nLatest match: ";
+        if (!v.last_audio_id->artist.empty()) result += v.last_audio_id->artist + " - ";
+        result += v.last_audio_id->title.empty() ? "Unknown title" : v.last_audio_id->title;
+        if (!v.last_audio_id->album.empty()) result += " [" + v.last_audio_id->album + "]";
+        if (!v.last_audio_id->provider_name.empty()) result += " (" + v.last_audio_id->provider_name + ")";
+      } else if (!v.last_audio_id->error.empty()) {
+        result += "\nLatest error: " + v.last_audio_id->error;
+      } else {
+        result += "\nLatest result: No match";
+      }
+    }
+    return result;
+  }
+
   struct BtnVecRow : public skiff::nodes::Stack {
     std::vector<ActionPill>* items = nullptr;
     void forEachChild(auto&& f) {
@@ -300,22 +461,20 @@ private:
       }
     }
   };
-  struct ThreeBtnRow : public skiff::nodes::Stack {
-    ActionPill* a = nullptr;
-    ActionPill* b = nullptr;
-    ActionPill* c = nullptr;
+  struct PtrVecRow : public skiff::nodes::Stack {
+    std::vector<ActionPill*> items;
     void forEachChild(auto&& f) {
-      f(*a);
-      f(*b);
-      f(*c);
+      for (auto* it : items) f(*it);
     }
   };
-  struct TwoBtnRow : public skiff::nodes::Stack {
-    ActionPill* a = nullptr;
-    ActionPill* b = nullptr;
+  struct CardWithRow : public skiff::nodes::Stack {
+    TextLabel* t = nullptr;
+    TextLabel* b = nullptr;
+    PtrVecRow* btns = nullptr;
     void forEachChild(auto&& f) {
-      f(*a);
-      f(*b);
+      if (t) f(*t);
+      if (b) f(*b);
+      if (btns) f(*btns);
     }
   };
   struct TelemetryCard : public skiff::nodes::Stack {
@@ -331,7 +490,7 @@ private:
   struct VaultCard : public skiff::nodes::Stack {
     TextLabel* t = nullptr;
     TextLabel* b = nullptr;
-    TwoBtnRow* btns = nullptr;
+    PtrVecRow* btns = nullptr;
     void forEachChild(auto&& f) {
       f(*t);
       f(*b);
@@ -346,7 +505,20 @@ private:
   ActionPill auto_switch_btn_;
   ActionPill check_now_btn_;
   ActionPill switch_now_btn_;
-  ThreeBtnRow ctrl_row_;
+  PtrVecRow ctrl_row_;
+  TextLabel local_ai_title_;
+  TextLabel local_ai_status_;
+  ActionPill embedded_llama_btn_;
+  ActionPill local_model_btn_;
+  ActionPill local_server_btn_;
+  ActionPill low_ram_btn_;
+  PtrVecRow local_ai_row_;
+  CardWithRow local_ai_card_;
+  TextLabel audio_id_title_;
+  TextLabel audio_id_status_;
+  ActionPill identify_btn_;
+  PtrVecRow audio_id_row_;
+  CardWithRow audio_id_card_;
   TextLabel telemetry_title_;
   TextLabel telemetry_body_;
   MeterBar telemetry_bar_;
@@ -355,7 +527,7 @@ private:
   TextLabel vault_body_;
   ActionPill save_vault_btn_;
   ActionPill clear_vault_btn_;
-  TwoBtnRow vault_btns_;
+  PtrVecRow vault_btns_;
   VaultCard vault_card_;
   TextLabel candidates_title_;
   TextLabel candidates_empty_;

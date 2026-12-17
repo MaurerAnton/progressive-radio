@@ -84,6 +84,30 @@ void request_notification_permission(JNIEnv* env) {
   }
 }
 
+// Route hardware volume buttons to media stream (STREAM_MUSIC = 3) so physical
+// side buttons always adjust radio playback volume.
+void set_media_volume_control_stream(JNIEnv* env) {
+  if (env == nullptr) {
+    return;
+  }
+  auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (activity == nullptr) {
+    return;
+  }
+  jclass activity_class = env->FindClass("android/app/Activity");
+  if (activity_class == nullptr || env->ExceptionCheck()) {
+    return;
+  }
+  jmethodID set_stream = env->GetMethodID(activity_class,
+                                          "setVolumeControlStream", "(I)V");
+  if (set_stream != nullptr && !env->ExceptionCheck()) {
+    env->CallVoidMethod(activity, set_stream, 3);
+  }
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+  }
+}
+
 }  // namespace
 
 extern "C" bool pradio_android_initialize() {
@@ -141,6 +165,7 @@ extern "C" bool pradio_android_initialize() {
   (void)::setenv("SKIFF_GPU_CACHE_MB", "48", 0);
 
   request_notification_permission(jni.env);
+  set_media_volume_control_stream(jni.env);
   if (jni.env->ExceptionCheck()) {
     jni.env->ExceptionClear();
   }

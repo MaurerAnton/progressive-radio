@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: ios
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# iOS foundation build: cross-compiles the C++26 module libraries
+# (pradio_core, pradio_net, pradio_audio) and packages an unsigned arm64
+# iOS IPA using Homebrew LLVM 23, CMake 4.4.4, Ninja, gn, and a static
+# LLVM 23 libc++/libc++abi built from llvm-project for arm64-apple-ios16.0.
+jobs:
+  ios:
+    name: ios (arm64)
+    runs-on: macos-15
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v5
+      - name: Cached toolchain downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pradio-toolchain
+          key: toolchain-ios-cmake-4.4.4-gn-libcxx-v1
+      - name: Install LLVM 23, CMake 4.4.4, Ninja and gn
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ninja || true
+          llvm="$(brew --prefix llvm)"
+          mkdir -p "$HOME/.cache/pradio-toolchain"
+          cmake_dir="$HOME/.cache/pradio-toolchain/cmake-4.4.4-macos-universal"
+          if [ ! -x "$cmake_dir/CMake.app/Contents/bin/cmake" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pradio-toolchain/cmake.tar.gz" \
+              "https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-macos-universal.tar.gz"
+            tar xzf "$HOME/.cache/pradio-toolchain/cmake.tar.gz" \
+              -C "$HOME/.cache/pradio-toolchain"
+          fi
+          cmake_bin="$cmake_dir/CMake.app/Contents/bin"
+          echo "$llvm/bin" >> "$GITHUB_PATH"
+          echo "$cmake_bin" >> "$GITHUB_PATH"
+          gn="$HOME/.cache/pradio-toolchain/gn-mac-arm64"
+          if [ ! -x "$gn" ]; then
+            curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors \
+              -o "$HOME/.cache/pradio-toolchain/gn.zip" \
+              "https://chrome-infra-packages.appspot.com/dl/gn/gn/mac-arm64/+/latest"
+            python3 -c "import zipfile; zipfile.ZipFile('$HOME/.cache/pradio-toolchain/gn.zip').extract('gn', '$HOME/.cache/pradio-toolchain/gn-unpacked')"
+            install -m 755 "$HOME/.cache/pradio-toolchain/gn-unpacked/gn" "$gn"
+          fi
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$gn" /usr/local/bin/gn
+          llvm_ver="$("$llvm/bin/clang++" --version | sed -n 's/.*clang version \([0-9.]*\).*/\1/p' | head -n 1)"
+          echo "PRADIO_LLVM_PREFIX=$llvm" >> "$GITHUB_ENV"
+          echo "PRADIO_LLVM_VER=$llvm_ver" >> "$GITHUB_ENV"
+          "$llvm/bin/clang++" --version
+          "$cmake_bin/cmake" --version
+          ninja --version
+          gn --version
+      - name: Build static LLVM 23 libc++ for iOS arm64
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PRADIO_LLVM_PREFIX"
+          llvm_ver="$PRADIO_LLVM_VER"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          libcxx_prefix="$HOME/.cache/pradio-toolchain/libcxx-ios-arm64-${llvm_ver}"
+          if [ ! -f "$libcxx_prefix/lib/libc++.a" ] || [ ! -f "$libcxx_prefix/lib/libc++abi.a" ]; then
+            rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build "$libcxx_prefix"
+            git clone --depth 1 --branch "llvmorg-${llvm_ver}" \
+              --filter=blob:none --sparse \
+              https://github.com/llvm/llvm-project.git /tmp/llvm-src
+            git -C /tmp/llvm-src sparse-checkout set \
+              runtimes cmake llvm/cmake llvm/utils/llvm-lit libc libcxx libcxxabi libunwind third-party
+            cmake -S /tmp/llvm-src/runtimes -B /tmp/llvm-libcxx-build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SYSTEM_NAME=iOS \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+              -DCMAKE_OSX_SYSROOT="$sdk" \
+              -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+              -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+              -DCMAKE_C_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk" \
+              -DCMAKE_CXX_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk" \
+              -DCMAKE_ASM_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk" \
+              -DCMAKE_INSTALL_PREFIX="$libcxx_prefix" \
+              -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+              -DLLVM_INCLUDE_TESTS=OFF \
+              -DLIBCXX_CXX_ABI=libcxxabi \
+              -DLIBCXX_ENABLE_SHARED=OFF \
+              -DLIBCXX_ENABLE_STATIC=ON \
+              -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
+              -DLIBCXX_ENABLE_VENDOR_AVAILABILITY_ANNOTATIONS=OFF \
+              -DLIBCXX_INSTALL_MODULES=ON \
+              -DLIBCXX_INCLUDE_BENCHMARKS=OFF \
+              -DLIBCXX_INCLUDE_TESTS=OFF \
+              -DLIBCXXABI_ENABLE_SHARED=OFF \
+              -DLIBCXXABI_ENABLE_STATIC=ON \
+              -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+              -DLIBCXXABI_INCLUDE_TESTS=OFF
+            cmake --build /tmp/llvm-libcxx-build --target install --parallel 4
+            rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build
+          fi
+          lipo -info "$libcxx_prefix/lib/libc++.a"
+          lipo -info "$libcxx_prefix/lib/libc++abi.a"
+          echo "PRADIO_LIBCXX_IOS=$libcxx_prefix" >> "$GITHUB_ENV"
+      - name: Configure and build iOS arm64 foundation
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$PRADIO_LLVM_PREFIX"
+          libcxx_prefix="$PRADIO_LIBCXX_IOS"
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          json="$(find -L "$libcxx_prefix" -name 'libc++.modules.json' -print -quit 2>/dev/null || true)"
+          if [ -z "$json" ]; then
+            echo "::error::no libc++.modules.json in iOS libcxx prefix"
+            exit 1
+          fi
+          echo "found $json"
+          cmake -S . -B build-ios -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 \
+            -DCMAKE_OSX_SYSROOT="$sdk" \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_C_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_CXX_COMPILER="$llvm/bin/clang++" \
+            -DCMAKE_ASM_COMPILER="$llvm/bin/clang" \
+            -DCMAKE_C_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk" \
+            -DCMAKE_CXX_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk -stdlib=libc++ -D_LIBCPP_DISABLE_AVAILABILITY -nostdinc++ -isystem $libcxx_prefix/include/c++/v1" \
+            -DCMAKE_ASM_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk" \
+            -DCMAKE_EXE_LINKER_FLAGS="-arch arm64 -miphoneos-version-min=16.0 -isysroot $sdk -nostdlib++ $libcxx_prefix/lib/libc++.a $libcxx_prefix/lib/libc++abi.a" \
+            -DCMAKE_CXX_STDLIB_MODULES_JSON="$json" \
+            -DCME_SYSTEM=NEVER \
+            -DPKG_CONFIG_EXECUTABLE=/usr/bin/false \
+            -DPRADIO_UI=OFF \
+            -DPRADIO_GL=OFF \
+            -DPRADIO_TESTS=OFF \
+            -DPRADIO_ENABLE_LLAMA_CPP=OFF \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)"
+          cmake --build build-ios --target pradio_core pradio_net pradio_audio --parallel 4
+      - name: Package unsigned iOS IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          version="$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' build-ios/CMakeCache.txt)"
+          commit="$(git rev-parse --short=12 HEAD)"
+          name="progressive-radio-${version}-${commit}-ios-arm64"
+          ipa_name="${name}-unsigned.ipa"
+          root="build-ios/${name}"
+          app="${root}/Payload/ProgressiveRadio.app"
+          rm -rf "$root"
+          mkdir -p "$app/Frameworks" "$app/Resources"
+          cat > "$root/main.m" <<'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <UIKit/UIKit.h>
+          int main(int argc, char * argv[]) {
+            @autoreleasepool {
+              return UIApplicationMain(argc, argv, nil, nil);
+            }
+          }
+          OBJC
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 \
+            -isysroot "$sdk" -fobjc-arc -framework UIKit -framework Foundation \
+            -o "$app/progressive-radio" "$root/main.m"
+          cp build-ios/ios/Info.plist "$app/Info.plist"
+          printf 'APPL????' > "$app/PkgInfo"
+          cp LICENSE "$app/Resources/LICENSE"
+          cp fonts/OFL "$app/Resources/OFL" 2>/dev/null || true
+          cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            "$app/Resources/" 2>/dev/null || true
+          for lib in libpradio_core.a libpradio_net.a libpradio_audio.a; do
+            if [ -f "build-ios/${lib}" ]; then
+              cp "build-ios/${lib}" "$app/Frameworks/${lib}"
+            fi
+          done
+          lipo -info "$app/progressive-radio"
+          otool -l "$app/progressive-radio" | grep -A4 LC_BUILD_VERSION
+          (cd "$root" && zip -qry "../${ipa_name}" Payload)
+          unzip -l "build-ios/${ipa_name}"
+      - name: Upload iOS arm64 unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-ios-arm64
+          path: build-ios/progressive-radio-*-ios-arm64-unsigned.ipa
+          if-no-files-found: error

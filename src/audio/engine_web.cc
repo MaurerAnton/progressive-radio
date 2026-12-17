@@ -141,6 +141,20 @@ class RadioEngine {
     pradio_web_set_ducking(duck_active_ ? 1 : 0, duck_ratio_);
   }
 
+  void set_buffer_ms(std::int32_t ms) {
+    buffer_ms_.store(std::clamp(ms, 200, 2000), std::memory_order_relaxed);
+  }
+
+  void set_auto_reconnect(bool enabled) {
+    auto_reconnect_.store(enabled, std::memory_order_relaxed);
+  }
+
+  std::vector<float> capture_recent_mono_pcm(std::int32_t,
+                                             std::int32_t& out_sample_rate) const {
+    out_sample_rate = 16000;
+    return {};
+  }
+
   void push_announcer_pcm(std::span<const float>, std::int32_t, std::int32_t) {
     // Browser HTMLAudioElement handles radio playback; announcer audio uses browser TTS.
   }
@@ -166,12 +180,15 @@ class RadioEngine {
 
  private:
   void set_state(PlaybackState s, std::string_view detail) {
-    state_.store(s, std::memory_order_release);
-    std::string copy(detail);
     {
       std::lock_guard<std::mutex> lock(status_mu_);
-      status_detail_ = copy;
+      if (state_.load(std::memory_order_acquire) == s && status_detail_ == detail) {
+        return;
+      }
+      status_detail_.assign(detail);
+      state_.store(s, std::memory_order_release);
     }
+    std::string copy(detail);
     StateCallbackFn fn = nullptr;
     void* user = nullptr;
     {
@@ -186,6 +203,8 @@ class RadioEngine {
 
   std::atomic<PlaybackState> state_{PlaybackState::stopped};
   std::atomic<AudioCodec> active_codec_{AudioCodec::unknown};
+  std::atomic<std::int32_t> buffer_ms_{450};
+  std::atomic<bool> auto_reconnect_{true};
   bool output_initialized_ = false;
   float volume_ = 0.85f;
   bool muted_ = false;

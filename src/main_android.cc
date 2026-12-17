@@ -116,6 +116,10 @@ int run(int, char**) {
       return 1;
     }
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "android_init ok");
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE_PAUSEAUDIO, "0");
+    SDL_EnableScreenSaver();
     SDL_AddEventWatch(&log_sdl_events, nullptr);
     const int result = pradio_main();
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "exited with %d", result);

@@ -48,7 +48,9 @@ function(pradio_add_android_apk target)
   # and uses RELR relocations (API 28), so an older Android cannot load it.
   set(PRADIO_ANDROID_TARGET_API 35 CACHE STRING "APK target API")
   set(PRADIO_ANDROID_MIN_API 28 CACHE STRING "APK minimum API")
-  set(PRADIO_ANDROID_VERSION_CODE 2 CACHE STRING "Monotonic APK version code")
+  set(PRADIO_ANDROID_VERSION_CODE 3 CACHE STRING "Monotonic APK version code")
+  set(PRADIO_ANDROID_APK_FLAVOR "" CACHE STRING
+      "Optional APK flavor suffix (for example llama)")
   set(PRADIO_ANDROID_SDL_DEX_DIR "" CACHE PATH
       "Directory of the SDL fork's native-activity/dex script")
   option(PRADIO_ANDROID_TEST_KEY "Sign the APK with the public test key" ON)
@@ -171,8 +173,12 @@ function(pradio_add_android_apk target)
     endif()
   endif()
   # Named for what it is before it is named for where it runs: the program's
-  # version, then its commit, then the machine it was made for.
+  # version, then its commit, then the machine it was made for, then any
+  # optional flavor suffix so separate builds do not overwrite each other.
   set(name "progressive-radio-${PRADIO_VERSION_SAID}-${abi}")
+  if(PRADIO_ANDROID_APK_FLAVOR)
+    set(name "${name}-${PRADIO_ANDROID_APK_FLAVOR}")
+  endif()
 
   # The classes: NativeActivity itself, taken for what its callbacks are.
   add_custom_command(OUTPUT "${out}/classes.dex"

@@ -29,6 +29,7 @@ struct ViewState {
   NavTab active_tab = NavTab::now_playing;
   std::string selected_folder_id = "default";
   std::int32_t settings_section = 0;
+  std::int32_t settings_reset_epoch = 0;
 
   PlaybackState playback_state = PlaybackState::stopped;
   std::string playback_detail = "Ready";
@@ -36,7 +37,21 @@ struct ViewState {
   std::optional<Station> current_station;
   TrackMeta current_track;
   bool track_pinned = false;
+  bool current_track_marked_heard = false;
   std::int32_t sleep_remaining_sec = 0;
+
+  bool system_volume_supported = false;
+  double system_volume = 0.85;
+
+  bool show_new_folder_form = false;
+  bool show_add_station_form = false;
+  bool show_custom_sleep_form = false;
+  bool keyboard_open = false;
+
+  bool audio_id_in_flight = false;
+  std::optional<AudioIdResult> last_audio_id;
+
+  bool embedded_llama_compiled = false;
 
   AcousticFeatures acoustic;
   UniquenessDecision last_decision;
@@ -53,6 +68,7 @@ struct ViewState {
   std::string explore_query;
   std::string explore_tag;
   std::string explore_country;
+  std::string active_explore_filter = "topvote";
   bool directory_loading = false;
   std::string directory_error;
   std::vector<Station> directory_results;
@@ -62,7 +78,7 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.1.1";
+  std::string app_version = "0.2.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
@@ -77,7 +93,7 @@ struct ViewState {
   t.fTextDim = p.text_muted;
   t.fTextFaint = p.text_muted;
   t.fAccent = p.accent;
-  t.fOnAccent = p.window_bg;
+  t.fOnAccent = p.on_accent;
   t.fCorner = 12.0f;
   t.fFontSize = metrics::kFontBody;
   t.fRowHeight = 44.0f;
@@ -107,7 +123,8 @@ public:
              skia::SkColor fg,
              std::optional<skiff::nodes::IconShape> icon_shape = std::nullopt,
              float height = 40.0f,
-             float radius = metrics::kPillRadius)
+             float radius = metrics::kPillRadius,
+             float min_width = 0.0f)
       : queue_(queue),
         action_(std::move(action)),
         label_str_(label),
@@ -119,6 +136,9 @@ public:
     skiff::scene::Spec spec;
     spec.height = height;
     spec.autoSize = skiff::scene::axes::kX;
+    if (min_width > 0.0f) {
+      spec.minWidth = min_width;
+    }
     spec.padding = {6.0f, 14.0f, 6.0f, 14.0f};
     spec.background = bg;
     spec.hoverBackground = hover_bg;
@@ -190,7 +210,7 @@ public:
            skia::SkColor track_colour,
            skia::SkColor fill_colour,
            float height = 10.0f)
-      : fill_(fill_colour) {
+      : fill_(fill_colour), height_(height) {
     this->setHorizontal();
     this->setGap(0.0f);
     skiff::scene::Spec outer;
@@ -200,20 +220,135 @@ public:
     outer.background = track_colour;
     outer.masking = true;
     this->apply(outer);
+    set_fraction(fraction);
+  }
 
-    const float clamped = static_cast<float>(std::clamp(fraction, 0.0, 1.0));
+  void set_fraction(double fraction) {
+    const float clamped = std::max(0.02f, static_cast<float>(std::clamp(fraction, 0.0, 1.0)));
+    if (fraction_ >= 0.0f && std::fabs(clamped - fraction_) < 0.0005f) return;
+    fraction_ = clamped;
     skiff::scene::Spec inner;
     inner.relativeSize = skiff::scene::axes::kX;
-    inner.width = std::max(0.02f, clamped);
+    inner.width = clamped;
     inner.fillY = true;
-    inner.cornerRadius = height * 0.5f;
+    inner.cornerRadius = height_ * 0.5f;
     fill_.apply(inner);
+    this->invalidateLayout();
   }
 
   void forEachChild(auto&& f) { f(fill_); }
 
 private:
   skiff::nodes::Box<> fill_;
+  float height_ = 10.0f;
+  float fraction_ = -1.0f;
+};
+
+class VolumeSlider : public skiff::nodes::Stack {
+public:
+  VolumeSlider(app::RequestQueue* queue, double value, const theme::Paints& p)
+      : queue_(queue),
+        value_(std::clamp(value, 0.0, 1.0)),
+        bar_(value_, p.window_bg, p.accent, 12.0f) {
+    this->setGap(0.0f);
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.height = 36.0f;
+    spec.padding = {12.0f, 12.0f, 12.0f, 12.0f};
+    spec.background = p.button_bg;
+    spec.hoverBackground = p.button_hover;
+    spec.border = skiff::scene::Border{p.divider, 1.0f};
+    spec.cornerRadius = 18.0f;
+    this->apply(spec);
+    fState.setCursor(skiff::scene::cursor::hand{});
+  }
+
+  void forEachChild(auto&& f) { f(bar_); }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+
+  [[nodiscard]] skiff::scene::Semantics semantics() const {
+    skiff::scene::Semantics s;
+    s.fRole = skiff::scene::semantic_role::slider{};
+    s.fLabel = "Volume";
+    s.fValue = std::format("{:.0f}%", value_ * 100.0);
+    return s;
+  }
+
+  void set_value(double value) {
+    const double clamped = std::clamp(value, 0.0, 1.0);
+    value_ = clamped;
+    bar_.set_fraction(clamped);
+  }
+
+  using skiff::scene::Node::onPointer;
+
+  void onPointer(skiff::scene::phase::target,
+                 const skiff::scene::pointer::down& press,
+                 skiff::scene::PointerReply& reply) {
+    if (press.button > 1) return;
+    dragging_ = true;
+    last_sent_ = -1.0;
+    apply_x(press.x, true);
+    reply.capturePointer();
+    reply.handle();
+  }
+
+  void onPointer(skiff::scene::phase::target,
+                 const skiff::scene::pointer::move& move,
+                 skiff::scene::PointerReply& reply) {
+    if (!dragging_) return;
+    apply_x(move.x, false);
+    reply.handle();
+  }
+
+  void onPointer(skiff::scene::phase::target,
+                 const skiff::scene::pointer::up& release,
+                 skiff::scene::PointerReply& reply) {
+    if (!dragging_) return;
+    dragging_ = false;
+    apply_x(release.x, false);
+    reply.releasePointer();
+    reply.handle();
+  }
+
+  void onPointer(skiff::scene::phase::target,
+                 const skiff::scene::pointer::cancel&,
+                 skiff::scene::PointerReply& reply) {
+    if (!dragging_) return;
+    dragging_ = false;
+    reply.releasePointer();
+    reply.handle();
+  }
+
+  [[nodiscard]] bool onClick(float x, float y) {
+    if (!fState.fBounds.contains(x, y)) return false;
+    last_sent_ = -1.0;
+    apply_x(x, true);
+    return true;
+  }
+
+private:
+  void apply_x(float x, bool force_push) {
+    const float left = fState.fBounds.fLeft;
+    const float w = std::max(1.0f, fState.fBounds.width());
+    const double frac = std::clamp(static_cast<double>((x - left) / w), 0.0, 1.0);
+    value_ = frac;
+    bar_.set_fraction(frac);
+    if (force_push || last_sent_ < 0.0 || std::fabs(frac - last_sent_) >= 0.01) {
+      last_sent_ = frac;
+      if (queue_ != nullptr) {
+        queue_->push(app::req::SetVolume{.volume = frac});
+      }
+    }
+  }
+
+  app::RequestQueue* queue_ = nullptr;
+  double value_ = 0.85;
+  double last_sent_ = -1.0;
+  bool dragging_ = false;
+  MeterBar bar_;
 };
 
 class SpectrumVisualizer : public skiff::nodes::Stack {
@@ -399,6 +534,11 @@ private:
 
 class MiniPlayerBar : public skiff::nodes::Stack {
 public:
+  [[nodiscard]] static bool is_active_state(PlaybackState s) noexcept {
+    return s == PlaybackState::playing || s == PlaybackState::connecting ||
+           s == PlaybackState::buffering;
+  }
+
   MiniPlayerBar(app::RequestQueue* queue, const ViewState& v)
       : title_col_(v.current_station ? v.current_station->name : "No station selected",
                    !v.current_track.raw_title.empty() ? v.current_track.raw_title : v.playback_detail,
@@ -413,18 +553,18 @@ public:
                   36.0f,
                   14.0f),
         toggle_btn_(queue,
-                    v.playback_state == PlaybackState::playing ||
-                            v.playback_state == PlaybackState::connecting ||
-                            v.playback_state == PlaybackState::buffering
+                    is_active_state(v.playback_state)
                         ? app::Request{app::req::StopPlayback{}}
                         : app::Request{app::req::PlayStation{
                               .station_id = v.current_station ? v.current_station->id : std::string{},
                               .manual = true}},
-                    v.playback_state == PlaybackState::playing ? "Stop" : "Play",
+                    v.playback_state == PlaybackState::playing
+                        ? "Stop"
+                        : (is_active_state(v.playback_state) ? "Cancel" : "Play"),
                     v.paints.accent,
-                    v.paints.accent_soft,
-                    v.paints.window_bg,
-                    v.playback_state == PlaybackState::playing ? icons::stop() : icons::play(),
+                    v.paints.accent_hover,
+                    v.paints.on_accent,
+                    is_active_state(v.playback_state) ? icons::stop() : icons::play(),
                     36.0f,
                     18.0f),
         next_btn_(queue,
@@ -477,6 +617,56 @@ private:
   ActionPill open_btn_;
   ActionPill toggle_btn_;
   ActionPill next_btn_;
+};
+
+class SnackbarBanner : public skiff::nodes::Stack {
+public:
+  SnackbarBanner(app::RequestQueue* queue,
+                 std::string message,
+                 const theme::Paints& p)
+      : msg_col_(std::move(message), p),
+        dismiss_btn_(queue,
+                     app::req::DismissToast{},
+                     "Dismiss",
+                     p.button_bg,
+                     p.button_hover,
+                     p.text_primary,
+                     std::nullopt,
+                     32.0f,
+                     14.0f) {
+    this->setHorizontal();
+    this->setGap(10.0f);
+    fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {8.0f, 14.0f, 8.0f, 10.0f};
+    spec.background = p.card_elevated;
+    spec.border = skiff::scene::Border{p.accent, 1.0f};
+    spec.cornerRadius = 12.0f;
+    this->apply(spec);
+  }
+
+  void forEachChild(auto&& f) {
+    f(msg_col_);
+    f(dismiss_btn_);
+  }
+
+private:
+  struct MsgCol : public skiff::nodes::Stack {
+    MsgCol(std::string message, const theme::Paints& p)
+        : text(std::move(message), metrics::kFontLabel, p.text_primary, false, true) {
+      this->setGap(0.0f);
+      skiff::scene::Spec spec;
+      spec.grow = skiff::scene::axes::kX;
+      spec.autoSize = skiff::scene::axes::kY;
+      this->apply(spec);
+    }
+    TextLabel text;
+    void forEachChild(auto&& f) { f(text); }
+  };
+  MsgCol msg_col_;
+  ActionPill dismiss_btn_;
 };
 
 template <class... Children>

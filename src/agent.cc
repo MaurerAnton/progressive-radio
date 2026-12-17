@@ -8,6 +8,7 @@ import knot;
 import pradio.core;
 import pradio.json;
 import pradio.net;
+import pradio.local_llm;
 
 export namespace pradio::agent {
 
@@ -428,6 +429,134 @@ std::expected<UniquenessDecision, std::string> parse_response(
   return decision;
 }
 
+namespace detail {
+
+std::expected<UniquenessDecision, std::string> parse_decision_text(
+    std::string_view content_text,
+    const std::vector<ProbeResult>& candidates,
+    std::string_view source_name) {
+  std::optional<std::string> json_obj =
+      pradio::json::extract_json_object(content_text);
+  if (!json_obj) {
+    json_obj = std::string(content_text);
+  }
+
+  auto inner_res = knot::try_read<knot::value>(*json_obj);
+  if (!inner_res) {
+    return std::unexpected("failed to parse LLM decision JSON: " +
+                           std::string(inner_res.error().message));
+  }
+  const knot::value& inner = *inner_res;
+  if (!inner.is<knot::value::object>()) {
+    return std::unexpected("LLM decision is not a JSON object");
+  }
+
+  const knot::value& is_unique_val = inner["is_unique"];
+  if (!is_unique_val.is<bool>() && !is_unique_val.is<std::string>() &&
+      !is_unique_val.is<std::int64_t>()) {
+    return std::unexpected("LLM decision missing boolean is_unique");
+  }
+
+  UniquenessDecision decision;
+  decision.is_unique = value_as_bool(is_unique_val, true);
+  decision.confidence =
+      std::clamp(value_as_double(inner["confidence"], 0.0), 0.0, 1.0);
+
+  const knot::value& ct_val = inner["content_type"];
+  if (ct_val.is<std::string>()) {
+    decision.content_type = content_type_from_string(ct_val.as<std::string>());
+  } else {
+    decision.content_type = ContentType::unknown;
+  }
+
+  const knot::value& reason_val = inner["reason"];
+  if (reason_val.is<std::string>()) {
+    decision.reason = reason_val.as<std::string>();
+  }
+
+  const knot::value& rec_val = inner["recommended_station_id"];
+  if (rec_val.is<std::string>()) {
+    const std::string& rec_id = rec_val.as<std::string>();
+    for (const ProbeResult& cand : candidates) {
+      if (cand.station_id == rec_id) {
+        decision.recommended_station_id = rec_id;
+        break;
+      }
+    }
+  }
+
+  decision.source = std::string(source_name);
+  decision.decided_epoch_ms = now_epoch_ms();
+  return decision;
+}
+
+UniquenessDecision compute_low_ram_heuristic_decision(
+    const EvaluationContext& ctx) {
+  UniquenessDecision decision;
+  const AcousticFeatures& a = ctx.acoustic;
+
+  const double novelty = std::clamp(a.novelty_score, 0.0, 1.0);
+  decision.content_type = a.heuristic_type;
+  decision.is_unique = novelty >= 0.65;
+  decision.confidence = std::clamp(1.0 - novelty, 0.05, 0.95);
+  decision.reason = "deterministic low-RAM acoustic heuristic";
+
+  if (a.silence_ratio >= 0.85 || a.rms_db <= -55.0) {
+    decision.is_unique = false;
+    decision.content_type = ContentType::silence;
+    decision.confidence = std::clamp(a.silence_ratio, 0.5, 0.98);
+    decision.reason = "silence detected in acoustic window";
+  } else if (a.loop_periodicity >= 0.82) {
+    decision.is_unique = false;
+    decision.content_type = ContentType::repeat;
+    decision.confidence = std::clamp(a.loop_periodicity, 0.6, 0.95);
+    decision.reason = "high loop periodicity indicates repeat";
+  } else if (a.heuristic_type == ContentType::ad ||
+             a.heuristic_type == ContentType::jingle ||
+             a.heuristic_type == ContentType::repeat ||
+             a.heuristic_type == ContentType::talk ||
+             a.heuristic_type == ContentType::music) {
+    decision.content_type = a.heuristic_type;
+    if (a.heuristic_type != ContentType::music) {
+      decision.is_unique = false;
+      decision.confidence = std::clamp(0.55 + (1.0 - novelty) * 0.4, 0.55, 0.95);
+      decision.reason = "acoustic heuristic classified non-music content";
+    } else {
+      decision.is_unique = novelty >= 0.65;
+      decision.confidence = std::clamp(novelty, 0.1, 0.95);
+      decision.reason = "acoustic heuristic classified music with novelty score";
+    }
+  }
+
+  // Evaluate reachable candidates for a deterministic recommendation.
+  double best_novelty = novelty;
+  const ProbeResult* best = nullptr;
+  for (const ProbeResult& cand : ctx.candidates) {
+    if (!cand.reachable) {
+      continue;
+    }
+    if (cand.station_id.empty() || cand.station_id == ctx.current_station.id) {
+      continue;
+    }
+    if (cand.novelty_score > best_novelty) {
+      best_novelty = cand.novelty_score;
+      best = &cand;
+    }
+  }
+  if (best != nullptr && best_novelty >= novelty + 0.12 && best_novelty >= 0.5) {
+    decision.recommended_station_id = best->station_id;
+    if (!decision.is_unique) {
+      decision.reason += "; higher-novelty candidate available";
+    }
+  }
+
+  decision.source = "compat-local";
+  decision.decided_epoch_ms = now_epoch_ms();
+  return decision;
+}
+
+}  // namespace detail
+
 class LlmAnalyzer {
  public:
   bool can_request(const LlmConfig& cfg, std::int64_t now_ms) const {
@@ -455,6 +584,29 @@ class LlmAnalyzer {
       const LlmConfig& cfg,
       const EvaluationContext& ctx,
       std::stop_token stop = {}) {
+    if (stop.stop_requested()) {
+      return std::unexpected("LLM evaluation cancelled");
+    }
+
+    if (cfg.local_ai_profile == LocalAiProfile::low_ram_compat) {
+      return detail::compute_low_ram_heuristic_decision(ctx);
+    }
+
+    const std::string sys_prompt =
+        cfg.system_prompt_override.empty()
+            ? std::string(detail::kDefaultSystemPrompt)
+            : cfg.system_prompt_override;
+    const std::string user_payload = detail::build_user_prompt_json(ctx);
+
+    if (cfg.local_ai_profile == LocalAiProfile::embedded_llama) {
+      auto llm_res =
+          local_llm::complete_json(cfg, sys_prompt, user_payload, stop);
+      if (!llm_res) {
+        return std::unexpected(llm_res.error());
+      }
+      return detail::parse_decision_text(*llm_res, ctx.candidates, "local-llm");
+    }
+
     const std::int64_t now_ms = now_epoch_ms();
     if (!can_request(cfg, now_ms)) {
       return std::unexpected("LLM rate limit or budget exceeded");

@@ -46,7 +46,7 @@ public:
                     v.paints.text_secondary),
         unique_chip_(uniqueness_badge_label(v),
                      uniqueness_badge_colour(v),
-                     v.paints.window_bg),
+                     v.paints.on_accent_soft),
         visualizer_(v.acoustic.spectrum_bars,
                     v.paints,
                     v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing),
@@ -61,9 +61,7 @@ public:
                        false),
         novelty_bar_(v.acoustic.novelty_score, v.paints.card_elevated, uniqueness_badge_colour(v), 10.0f),
         play_stop_btn_(queue,
-                       (v.playback_state == PlaybackState::playing ||
-                        v.playback_state == PlaybackState::connecting ||
-                        v.playback_state == PlaybackState::buffering)
+                       playback_is_active(v.playback_state)
                            ? app::Request{app::req::StopPlayback{}}
                            : app::Request{app::req::PlayStation{
                                  .station_id = v.current_station
@@ -72,15 +70,13 @@ public:
                                                           ? v.library.saved_stations.front().id
                                                           : std::string{}),
                                  .manual = true}},
-                       (v.playback_state == PlaybackState::playing ||
-                        v.playback_state == PlaybackState::connecting ||
-                        v.playback_state == PlaybackState::buffering)
+                       v.playback_state == PlaybackState::playing
                            ? "Stop"
-                           : "Play",
+                           : (playback_is_active(v.playback_state) ? "Cancel" : "Play"),
                        v.paints.accent,
-                       v.paints.accent_soft,
-                       v.paints.window_bg,
-                       v.playback_state == PlaybackState::playing ? icons::stop() : icons::play(),
+                       v.paints.accent_hover,
+                       v.paints.on_accent,
+                       playback_is_active(v.playback_state) ? icons::stop() : icons::play(),
                        48.0f,
                        24.0f),
         next_unique_btn_(queue,
@@ -96,36 +92,48 @@ public:
                   app::req::ToggleMute{},
                   v.settings.audio.muted ? "Unmute" : "Mute",
                   v.settings.audio.muted ? v.paints.repeat_badge : v.paints.button_bg,
-                  v.paints.button_hover,
-                  v.settings.audio.muted ? v.paints.window_bg : v.paints.text_primary,
+                  v.settings.audio.muted ? v.paints.repeat_badge : v.paints.button_hover,
+                  v.settings.audio.muted ? v.paints.on_accent_soft : v.paints.text_primary,
                   icons::speaker(),
                   48.0f,
                   24.0f),
         mark_heard_btn_(queue,
                         app::req::MarkCurrentAsHeard{},
-                        "Mark Heard",
-                        v.paints.button_bg,
-                        v.paints.button_hover,
-                        v.paints.text_primary,
+                        v.current_track_marked_heard ? "Marked" : "Mark Heard",
+                        v.current_track_marked_heard ? v.paints.accent_soft : v.paints.button_bg,
+                        v.current_track_marked_heard ? v.paints.accent_soft : v.paints.button_hover,
+                        v.current_track_marked_heard ? v.paints.on_accent_soft : v.paints.text_primary,
                         icons::check(),
                         40.0f,
-                        16.0f),
+                        16.0f,
+                        114.0f),
         pin_btn_(queue,
                  app::req::TogglePinCurrentTrack{},
-                 v.track_pinned ? "Track Pinned" : "Pin Track",
+                 v.track_pinned ? "Pinned" : "Pin Track",
                  v.track_pinned ? v.paints.accent_soft : v.paints.button_bg,
-                 v.paints.button_hover,
-                 v.paints.text_primary,
+                 v.track_pinned ? v.paints.accent_soft : v.paints.button_hover,
+                 v.track_pinned ? v.paints.on_accent_soft : v.paints.text_primary,
                  icons::pin(),
                  40.0f,
-                 16.0f),
+                 16.0f,
+                 112.0f),
         announce_btn_(queue,
                       app::req::AnnounceNow{},
-                      v.tts_speaking ? "Speaking..." : "Announce",
-                      v.paints.button_bg,
-                      v.paints.button_hover,
-                      v.paints.text_primary,
+                      v.tts_speaking ? "Speaking..." : "Speak Track",
+                      v.tts_speaking ? v.paints.accent_soft : v.paints.button_bg,
+                      v.tts_speaking ? v.paints.accent_soft : v.paints.button_hover,
+                      v.tts_speaking ? v.paints.on_accent_soft : v.paints.text_primary,
                       icons::speaker(),
+                      40.0f,
+                      16.0f,
+                      120.0f),
+        identify_btn_(queue,
+                      app::req::IdentifyCurrentTrack{},
+                      v.audio_id_in_flight ? "Identifying..." : "Identify Song",
+                      v.paints.accent,
+                      v.paints.accent_hover,
+                      v.paints.on_accent,
+                      icons::explore(),
                       40.0f,
                       16.0f),
         check_btn_(queue,
@@ -137,18 +145,42 @@ public:
                    icons::sparkles(),
                    40.0f,
                    16.0f),
-        vol_label_(std::format("Volume: {}%  |  Sleep Timer: {}",
-                               static_cast<int>(std::lround(v.settings.audio.volume * 100.0)),
-                               v.sleep_remaining_sec > 0
-                                   ? std::format("{}m {}s", v.sleep_remaining_sec / 60, v.sleep_remaining_sec % 60)
-                                   : std::string("Off")),
+        audio_id_note_(build_audio_id_note(v),
+                       metrics::kFontCaption,
+                       v.last_audio_id && v.last_audio_id->matched ? v.paints.unique_badge
+                                                                   : (v.last_audio_id && !v.last_audio_id->error.empty()
+                                                                          ? v.paints.danger
+                                                                          : v.paints.text_muted),
+                       false,
+                       true),
+        vol_label_(build_volume_sleep_summary(v),
                    metrics::kFontLabel,
                    v.paints.text_secondary,
                    false,
                    true),
+        vol_slider_(queue, effective_volume(v), v.paints),
+        vol_mode_btn_(queue,
+                      app::req::SetVolumeMode{.mode = v.settings.audio.volume_mode == VolumeControlMode::system
+                                                          ? VolumeControlMode::app
+                                                          : VolumeControlMode::system},
+                      v.settings.audio.volume_mode == VolumeControlMode::system
+                          ? "Volume: System"
+                          : "Volume: App",
+                      v.settings.audio.volume_mode == VolumeControlMode::system && v.system_volume_supported
+                          ? v.paints.accent_soft
+                          : v.paints.button_bg,
+                      v.settings.audio.volume_mode == VolumeControlMode::system && v.system_volume_supported
+                          ? v.paints.accent_soft
+                          : v.paints.button_hover,
+                      v.settings.audio.volume_mode == VolumeControlMode::system && v.system_volume_supported
+                          ? v.paints.on_accent_soft
+                          : v.paints.text_primary,
+                      icons::speaker(),
+                      36.0f,
+                      14.0f),
         vol_down_btn_(queue,
-                      app::req::SetVolume{.volume = std::clamp(v.settings.audio.volume - 0.10, 0.0, 1.0)},
-                      "Vol -10%",
+                      app::req::SetVolume{.volume = std::clamp(effective_volume(v) - 0.05, 0.0, 1.0)},
+                      "-5%",
                       v.paints.button_bg,
                       v.paints.button_hover,
                       v.paints.text_primary,
@@ -156,8 +188,8 @@ public:
                       36.0f,
                       14.0f),
         vol_up_btn_(queue,
-                    app::req::SetVolume{.volume = std::clamp(v.settings.audio.volume + 0.10, 0.0, 1.0)},
-                    "Vol +10%",
+                    app::req::SetVolume{.volume = std::clamp(effective_volume(v) + 0.05, 0.0, 1.0)},
+                    "+5%",
                     v.paints.button_bg,
                     v.paints.button_hover,
                     v.paints.text_primary,
@@ -168,8 +200,8 @@ public:
                        app::req::SetSleepTimer{.minutes = 0},
                        "Sleep Off",
                        v.sleep_remaining_sec == 0 ? v.paints.accent_soft : v.paints.button_bg,
-                       v.paints.button_hover,
-                       v.paints.text_primary,
+                       v.sleep_remaining_sec == 0 ? v.paints.accent_soft : v.paints.button_hover,
+                       v.sleep_remaining_sec == 0 ? v.paints.on_accent_soft : v.paints.text_primary,
                        icons::timer(),
                        36.0f,
                        14.0f),
@@ -199,7 +231,34 @@ public:
                       v.paints.text_primary,
                       std::nullopt,
                       36.0f,
-                      14.0f) {
+                      14.0f),
+        sleep_minus5_btn_(queue,
+                          app::req::AdjustSleepTimer{.delta_minutes = -5},
+                          "-5m",
+                          v.paints.button_bg,
+                          v.paints.button_hover,
+                          v.paints.text_primary,
+                          std::nullopt,
+                          36.0f,
+                          14.0f),
+        sleep_plus5_btn_(queue,
+                         app::req::AdjustSleepTimer{.delta_minutes = 5},
+                         "+5m",
+                         v.paints.button_bg,
+                         v.paints.button_hover,
+                         v.paints.text_primary,
+                         std::nullopt,
+                         36.0f,
+                         14.0f),
+        sleep_custom_btn_(queue,
+                          app::req::ToggleCustomSleepForm{.show = !v.show_custom_sleep_form},
+                          v.show_custom_sleep_form ? "Custom (open)" : "Custom",
+                          v.show_custom_sleep_form ? v.paints.accent : v.paints.button_bg,
+                          v.show_custom_sleep_form ? v.paints.accent_hover : v.paints.button_hover,
+                          v.show_custom_sleep_form ? v.paints.on_accent : v.paints.text_primary,
+                          std::nullopt,
+                          36.0f,
+                          14.0f) {
     this->setGap(metrics::kSpaceMd);
     skiff::scene::Spec spec;
     spec.fillX = true;
@@ -207,51 +266,74 @@ public:
     spec.padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd};
     this->apply(spec);
 
-    // Organize sub-rows cleanly using lightweight wrapper stacks.
     chips_row_.setHorizontal();
     chips_row_.setGap(8.0f);
     chips_row_.fStack.wrap = true;
-    chips_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec row_spec;
+    row_spec.fillX = true;
+    row_spec.autoSize = skiff::scene::axes::kY;
+    chips_row_.apply(row_spec);
 
     transport_row_.setHorizontal();
     transport_row_.setGap(10.0f);
     transport_row_.fStack.wrap = true;
-    transport_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec transport_spec;
+    transport_spec.fillX = true;
+    transport_spec.autoSize = skiff::scene::axes::kY;
+    transport_row_.apply(transport_spec);
 
     actions_row_.setHorizontal();
     actions_row_.setGap(8.0f);
     actions_row_.fStack.wrap = true;
-    actions_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec actions_spec;
+    actions_spec.fillX = true;
+    actions_spec.autoSize = skiff::scene::axes::kY;
+    actions_row_.apply(actions_spec);
 
-    util_row_.setHorizontal();
-    util_row_.setGap(8.0f);
-    util_row_.fStack.wrap = true;
-    util_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    vol_row_.setHorizontal();
+    vol_row_.setGap(8.0f);
+    vol_row_.fStack.wrap = true;
+    vol_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec vol_row_spec;
+    vol_row_spec.fillX = true;
+    vol_row_spec.autoSize = skiff::scene::axes::kY;
+    vol_row_.apply(vol_row_spec);
+
+    sleep_row_.setHorizontal();
+    sleep_row_.setGap(8.0f);
+    sleep_row_.fStack.wrap = true;
+    sleep_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec sleep_row_spec;
+    sleep_row_spec.fillX = true;
+    sleep_row_spec.autoSize = skiff::scene::axes::kY;
+    sleep_row_.apply(sleep_row_spec);
 
     hero_card_.setGap(12.0f);
-    hero_card_.apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {18.0f, 18.0f, 18.0f, 18.0f},
-        .cornerRadius = metrics::kCardRadius,
-        .background = v.paints.card_bg,
-        .border = skiff::scene::Border{v.paints.divider, 1.0f},
-    });
+    skiff::scene::Spec hero_spec;
+    hero_spec.fillX = true;
+    hero_spec.autoSize = skiff::scene::axes::kY;
+    hero_spec.padding = {18.0f, 18.0f, 18.0f, 18.0f};
+    hero_spec.cornerRadius = metrics::kCardRadius;
+    hero_spec.background = v.paints.card_bg;
+    hero_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
+    hero_card_.apply(hero_spec);
 
     util_card_.setGap(10.0f);
-    util_card_.apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {14.0f, 16.0f, 14.0f, 16.0f},
-        .cornerRadius = metrics::kCardRadius,
-        .background = v.paints.card_bg,
-        .border = skiff::scene::Border{v.paints.divider, 1.0f},
-    });
+    skiff::scene::Spec util_spec;
+    util_spec.fillX = true;
+    util_spec.autoSize = skiff::scene::axes::kY;
+    util_spec.padding = {14.0f, 16.0f, 14.0f, 16.0f};
+    util_spec.cornerRadius = metrics::kCardRadius;
+    util_spec.background = v.paints.card_bg;
+    util_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
+    util_card_.apply(util_spec);
 
     chips_row_.items = {&codec_chip_, &unique_chip_};
     transport_row_.items = {&play_stop_btn_, &next_unique_btn_, &mute_btn_};
-    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &check_btn_};
-    util_row_.items = {&vol_down_btn_, &vol_up_btn_, &sleep_off_btn_, &sleep_15_btn_, &sleep_30_btn_, &sleep_60_btn_};
+    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_};
+    vol_row_.items = {&vol_slider_, &vol_mode_btn_, &vol_down_btn_, &vol_up_btn_};
+    sleep_row_.items = {&sleep_off_btn_, &sleep_15_btn_, &sleep_30_btn_, &sleep_60_btn_,
+                        &sleep_minus5_btn_, &sleep_plus5_btn_, &sleep_custom_btn_};
 
     hero_card_.station = &station_name_;
     hero_card_.track = &track_title_;
@@ -261,9 +343,11 @@ public:
     hero_card_.nov_bar = &novelty_bar_;
     hero_card_.transport = &transport_row_;
     hero_card_.actions = &actions_row_;
+    hero_card_.audio_id_note = &audio_id_note_;
 
     util_card_.label = &vol_label_;
-    util_card_.row = &util_row_;
+    util_card_.vol_row = &vol_row_;
+    util_card_.sleep_row = &sleep_row_;
   }
 
   void update_visualizer(const std::array<float, 24>& bars,
@@ -280,6 +364,52 @@ public:
   }
 
 private:
+  [[nodiscard]] static bool playback_is_active(PlaybackState state) noexcept {
+    return state == PlaybackState::playing || state == PlaybackState::connecting ||
+           state == PlaybackState::buffering;
+  }
+
+  [[nodiscard]] static double effective_volume(const ViewState& v) noexcept {
+    if (v.settings.audio.volume_mode == VolumeControlMode::system && v.system_volume_supported) {
+      return std::clamp(v.system_volume, 0.0, 1.0);
+    }
+    return std::clamp(v.settings.audio.volume, 0.0, 1.0);
+  }
+
+  [[nodiscard]] static std::string build_volume_sleep_summary(const ViewState& v) {
+    const bool use_sys =
+        (v.settings.audio.volume_mode == VolumeControlMode::system && v.system_volume_supported);
+    const int pct = static_cast<int>(std::lround(effective_volume(v) * 100.0));
+    const std::string sleep_txt =
+        v.sleep_remaining_sec > 0
+            ? std::format("{}m {}s", v.sleep_remaining_sec / 60, v.sleep_remaining_sec % 60)
+            : std::string("Off");
+    return std::format("Volume: {}% ({})  |  Sleep Timer: {}", pct, use_sys ? "System" : "App", sleep_txt);
+  }
+
+  [[nodiscard]] static std::string build_audio_id_note(const ViewState& v) {
+    if (v.audio_id_in_flight) return "Audio identification in progress...";
+    if (v.last_audio_id) {
+      if (v.last_audio_id->matched) {
+        std::string text = "Identified: ";
+        if (!v.last_audio_id->artist.empty()) text += v.last_audio_id->artist + " - ";
+        text += v.last_audio_id->title.empty() ? "Unknown title" : v.last_audio_id->title;
+        if (!v.last_audio_id->provider_name.empty()) {
+          text += " (" + v.last_audio_id->provider_name + ")";
+        }
+        return text;
+      }
+      if (!v.last_audio_id->error.empty()) {
+        return "Audio ID error: " + v.last_audio_id->error;
+      }
+      return "No matching track found";
+    }
+    if (v.settings.audio_id.provider == AudioIdProviderKind::off) {
+      return "Audio identification is off (enable in Settings > Audio ID).";
+    }
+    return std::format("Audio ID ready ({})", to_string(v.settings.audio_id.provider));
+  }
+
   struct ChipsRow : public skiff::nodes::Stack {
     std::vector<BadgeChip*> items;
     void forEachChild(auto&& f) {
@@ -292,6 +422,18 @@ private:
       for (auto* it : items) f(*it);
     }
   };
+  struct VolRow : public skiff::nodes::Stack {
+    VolumeSlider* slider = nullptr;
+    ActionPill* mode = nullptr;
+    ActionPill* down = nullptr;
+    ActionPill* up = nullptr;
+    void forEachChild(auto&& f) {
+      if (slider) f(*slider);
+      if (mode) f(*mode);
+      if (down) f(*down);
+      if (up) f(*up);
+    }
+  };
   struct HeroCard : public skiff::nodes::Stack {
     TextLabel* station = nullptr;
     TextLabel* track = nullptr;
@@ -301,6 +443,7 @@ private:
     MeterBar* nov_bar = nullptr;
     ButtonsRow* transport = nullptr;
     ButtonsRow* actions = nullptr;
+    TextLabel* audio_id_note = nullptr;
     void forEachChild(auto&& f) {
       f(*station);
       f(*track);
@@ -310,14 +453,17 @@ private:
       f(*nov_bar);
       f(*transport);
       f(*actions);
+      if (audio_id_note) f(*audio_id_note);
     }
   };
   struct UtilCard : public skiff::nodes::Stack {
     TextLabel* label = nullptr;
-    ButtonsRow* row = nullptr;
+    VolRow* vol_row = nullptr;
+    ButtonsRow* sleep_row = nullptr;
     void forEachChild(auto&& f) {
-      f(*label);
-      f(*row);
+      if (label) f(*label);
+      if (vol_row) f(*vol_row);
+      if (sleep_row) f(*sleep_row);
     }
   };
 
@@ -336,19 +482,27 @@ private:
   ActionPill mark_heard_btn_;
   ActionPill pin_btn_;
   ActionPill announce_btn_;
+  ActionPill identify_btn_;
   ActionPill check_btn_;
+  TextLabel audio_id_note_;
   TextLabel vol_label_;
+  VolumeSlider vol_slider_;
+  ActionPill vol_mode_btn_;
   ActionPill vol_down_btn_;
   ActionPill vol_up_btn_;
   ActionPill sleep_off_btn_;
   ActionPill sleep_15_btn_;
   ActionPill sleep_30_btn_;
   ActionPill sleep_60_btn_;
+  ActionPill sleep_minus5_btn_;
+  ActionPill sleep_plus5_btn_;
+  ActionPill sleep_custom_btn_;
 
   ChipsRow chips_row_;
   ButtonsRow transport_row_;
   ButtonsRow actions_row_;
-  ButtonsRow util_row_;
+  VolRow vol_row_;
+  ButtonsRow sleep_row_;
   HeroCard hero_card_;
   UtilCard util_card_;
 };

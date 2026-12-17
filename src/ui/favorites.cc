@@ -29,14 +29,16 @@ public:
               is_playing,
               p),
         play_btn_(queue,
-                  app::req::PlayStation{.station_id = st.id, .manual = true},
-                  is_playing ? "Playing" : "Play",
+                  is_playing ? app::Request{app::req::StopPlayback{}}
+                             : app::Request{app::req::PlayStation{.station_id = st.id, .manual = true}},
+                  is_playing ? "Stop" : "Play",
                   is_playing ? p.accent : p.button_bg,
-                  p.button_hover,
-                  is_playing ? p.window_bg : p.text_primary,
-                  icons::play(),
+                  is_playing ? p.accent_hover : p.button_hover,
+                  is_playing ? p.on_accent : p.text_primary,
+                  is_playing ? icons::stop() : icons::play(),
                   36.0f,
-                  16.0f),
+                  16.0f,
+                  86.0f),
         remove_btn_(queue,
                     app::req::RemoveStationFromFolder{.station_id = st.id, .folder_id = folder_id},
                     "Remove",
@@ -49,14 +51,14 @@ public:
     this->setHorizontal();
     this->setGap(10.0f);
     fStack.crossAlign = skiff::scene::align::kMiddle;
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {12.0f, 14.0f, 12.0f, 14.0f},
-        .cornerRadius = 14.0f,
-        .background = is_playing ? p.card_elevated : p.card_bg,
-        .border = skiff::scene::Border{is_playing ? p.accent : p.divider, 1.0f},
-    });
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {12.0f, 14.0f, 12.0f, 14.0f};
+    spec.cornerRadius = 14.0f;
+    spec.background = is_playing ? p.card_elevated : p.card_bg;
+    spec.border = skiff::scene::Border{is_playing ? p.accent : p.divider, 1.0f};
+    this->apply(spec);
   }
 
   void forEachChild(auto&& f) {
@@ -71,7 +73,10 @@ private:
         : n(std::move(name), metrics::kFontBody, is_playing ? p.accent : p.text_primary, true, true),
           m(std::move(meta), metrics::kFontCaption, p.text_secondary, false, true) {
       this->setGap(3.0f);
-      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+      skiff::scene::Spec spec;
+      spec.autoSize = skiff::scene::axes::kY;
+      spec.grow = skiff::scene::axes::kX;
+      this->apply(spec);
     }
     TextLabel n;
     TextLabel m;
@@ -102,11 +107,33 @@ public:
                         v.settings.uniqueness.active_folder_id == v.selected_folder_id
                             ? v.paints.unique_badge
                             : v.paints.button_bg,
-                        v.paints.button_hover,
                         v.settings.uniqueness.active_folder_id == v.selected_folder_id
-                            ? v.paints.window_bg
+                            ? v.paints.unique_badge
+                            : v.paints.button_hover,
+                        v.settings.uniqueness.active_folder_id == v.selected_folder_id
+                            ? v.paints.on_accent_soft
                             : v.paints.text_primary,
                         icons::sparkles(),
+                        38.0f,
+                        16.0f),
+        new_folder_btn_(queue,
+                        app::req::ToggleFolderForm{.show_new_folder = !v.show_new_folder_form,
+                                                   .show_add_station = false},
+                        v.show_new_folder_form ? "New Folder..." : "+ New Folder",
+                        v.show_new_folder_form ? v.paints.accent_soft : v.paints.button_bg,
+                        v.show_new_folder_form ? v.paints.accent_soft : v.paints.button_hover,
+                        v.show_new_folder_form ? v.paints.on_accent_soft : v.paints.text_primary,
+                        icons::folder(),
+                        38.0f,
+                        16.0f),
+        add_stream_btn_(queue,
+                        app::req::ToggleFolderForm{.show_new_folder = false,
+                                                   .show_add_station = !v.show_add_station_form},
+                        v.show_add_station_form ? "Add Stream..." : "+ Add Stream",
+                        v.show_add_station_form ? v.paints.accent_soft : v.paints.button_bg,
+                        v.show_add_station_form ? v.paints.accent_soft : v.paints.button_hover,
+                        v.show_add_station_form ? v.paints.on_accent_soft : v.paints.text_primary,
+                        icons::plus(),
                         38.0f,
                         16.0f),
         import_btn_(queue,
@@ -127,22 +154,25 @@ public:
                     icons::folder(),
                     38.0f,
                     16.0f),
-        empty_note_("No stations in this folder yet. Add from Explore or import an M3U playlist.",
+        empty_note_("No stations in this folder yet. Tap + Add Stream, import an M3U playlist, or save stations from Explore.",
                     metrics::kFontBody,
                     v.paints.text_muted,
                     false,
                     false) {
     this->setGap(metrics::kSpaceMd);
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd},
-    });
+    skiff::scene::Spec page_spec;
+    page_spec.fillX = true;
+    page_spec.autoSize = skiff::scene::axes::kY;
+    page_spec.padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd};
+    this->apply(page_spec);
 
     folders_row_.setHorizontal();
     folders_row_.setGap(8.0f);
     folders_row_.fStack.wrap = true;
-    folders_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec folders_spec;
+    folders_spec.fillX = true;
+    folders_spec.autoSize = skiff::scene::axes::kY;
+    folders_row_.apply(folders_spec);
 
     for (const auto& folder : v.library.folders) {
       const bool sel = (folder.id == v.selected_folder_id);
@@ -153,8 +183,8 @@ public:
                                  app::req::SelectFolder{.folder_id = folder.id},
                                  std::move(label),
                                  sel ? v.paints.accent : v.paints.card_elevated,
-                                 v.paints.button_hover,
-                                 sel ? v.paints.window_bg : v.paints.text_primary,
+                                 sel ? v.paints.accent_hover : v.paints.button_hover,
+                                 sel ? v.paints.on_accent : v.paints.text_primary,
                                  icons::folder(),
                                  38.0f,
                                  16.0f);
@@ -164,10 +194,16 @@ public:
     actions_row_.setHorizontal();
     actions_row_.setGap(8.0f);
     actions_row_.fStack.wrap = true;
-    actions_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    actions_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec actions_spec;
+    actions_spec.fillX = true;
+    actions_spec.autoSize = skiff::scene::axes::kY;
+    actions_row_.apply(actions_spec);
     actions_row_.a = &set_switch_btn_;
-    actions_row_.b = &import_btn_;
-    actions_row_.c = &export_btn_;
+    actions_row_.b = &new_folder_btn_;
+    actions_row_.c = &add_stream_btn_;
+    actions_row_.d = &import_btn_;
+    actions_row_.e = &export_btn_;
 
     const FavoriteFolder* selected = nullptr;
     for (const auto& f : v.library.folders) {
@@ -181,8 +217,11 @@ public:
       for (const auto& sid : selected->station_ids) {
         for (const auto& st : v.library.saved_stations) {
           if (st.id == sid) {
-            const bool playing = v.current_station && v.current_station->id == st.id &&
-                                 v.playback_state == PlaybackState::playing;
+            const bool active_state =
+                (v.playback_state == PlaybackState::playing ||
+                 v.playback_state == PlaybackState::connecting ||
+                 v.playback_state == PlaybackState::buffering);
+            const bool playing = v.current_station && v.current_station->id == st.id && active_state;
             cards_.emplace_back(queue, st, selected->id, playing, v.paints);
             break;
           }
@@ -221,13 +260,9 @@ private:
     }
   };
   struct ActionsRow : public skiff::nodes::Stack {
-    ActionPill* a = nullptr;
-    ActionPill* b = nullptr;
-    ActionPill* c = nullptr;
+    std::vector<ActionPill*> items;
     void forEachChild(auto&& f) {
-      f(*a);
-      f(*b);
-      f(*c);
+      for (auto* it : items) f(*it);
     }
   };
 
@@ -236,6 +271,8 @@ private:
   std::vector<ActionPill> folder_chips_;
   FolderRow folders_row_;
   ActionPill set_switch_btn_;
+  ActionPill new_folder_btn_;
+  ActionPill add_stream_btn_;
   ActionPill import_btn_;
   ActionPill export_btn_;
   ActionsRow actions_row_;

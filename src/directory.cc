@@ -16,7 +16,7 @@ std::vector<std::string> fallback_mirrors();
 namespace detail {
 
 inline constexpr const char* kUserAgent =
-    "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";
+    "ProgressiveRadio/0.2 (+https://github.com/MaurerAnton/progressive-radio)";
 
 std::string strip_trailing_slashes(std::string_view mirror) {
   while (!mirror.empty() && mirror.back() == '/') {
@@ -60,7 +60,11 @@ std::expected<std::vector<Station>, std::string> fetch_json_with_failover(
     UrlBuilder&& build_url,
     std::stop_token stop) {
   const auto mirrors = mirror_candidates(preferred_mirror);
-  std::string last_error = "no directory mirrors configured";
+  if (mirrors.empty()) {
+    return std::unexpected("no directory mirrors configured");
+  }
+  std::vector<std::string> attempt_errors;
+  attempt_errors.reserve(mirrors.size());
 
   for (const auto& mirror : mirrors) {
     if (stop.stop_requested()) {
@@ -73,20 +77,30 @@ std::expected<std::vector<Station>, std::string> fetch_json_with_failover(
       return std::unexpected("cancelled");
     }
     if (!resp.error.empty()) {
-      last_error = std::format("{}: {}", mirror, resp.error);
+      attempt_errors.push_back(std::format("{}: {}", mirror, resp.error));
       continue;
     }
     if (resp.status < 200 || resp.status >= 300) {
-      last_error = std::format("{}: HTTP {}", mirror, resp.status);
+      attempt_errors.push_back(std::format("{}: HTTP {}", mirror, resp.status));
       continue;
     }
     auto parsed = json::parse_radio_browser_stations(resp.body);
     if (parsed) {
       return parsed;
     }
-    last_error = std::format("{}: {}", mirror, parsed.error());
+    attempt_errors.push_back(std::format("{}: {}", mirror, parsed.error()));
   }
-  return std::unexpected(std::move(last_error));
+  std::string summary = std::format("directory failover failed across {} mirror(s)", mirrors.size());
+  if (!attempt_errors.empty()) {
+    summary += ": ";
+    for (std::size_t i = 0; i < attempt_errors.size(); ++i) {
+      if (i > 0) {
+        summary += " | ";
+      }
+      summary += attempt_errors[i];
+    }
+  }
+  return std::unexpected(std::move(summary));
 }
 
 }  // namespace detail
@@ -104,11 +118,10 @@ struct SearchFilter {
 
 std::vector<std::string> fallback_mirrors() {
   return {
+      "https://all.api.radio-browser.info",
       "https://de1.api.radio-browser.info",
       "https://de2.api.radio-browser.info",
-      "https://at1.api.radio-browser.info",
       "https://fi1.api.radio-browser.info",
-      "https://nl1.api.radio-browser.info",
   };
 }
 

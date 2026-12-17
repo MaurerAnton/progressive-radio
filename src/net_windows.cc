@@ -791,6 +791,7 @@ std::string build_raw_stream_request(const HttpRequest& req, const ParsedUrl& ur
   }
 
   if (!has_host) {
+    out += "Host: ";
     const bool default_port = (url.scheme == "https" && url.port == 443) ||
                               (url.scheme == "http" && url.port == 80);
     if (url.host.find(':') != std::string::npos) {
@@ -1252,6 +1253,17 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
       return {};
     }
   }
+}
+
+std::string format_http_request_for_test(const HttpRequest& req, const ParsedUrl& url, bool is_redirect = false) {
+  if (!is_redirect) {
+    return build_raw_stream_request(req, url);
+  }
+  HttpRequest stripped = req;
+  stripped.method = "GET";
+  stripped.body.clear();
+  stripped.headers.clear();
+  return build_raw_stream_request(stripped, url);
 }
 
 }  // namespace pradio::net

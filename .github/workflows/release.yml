@@ -28,9 +28,12 @@ jobs:
   macos:
     uses: ./.github/workflows/macos.yml
 
+  ios:
+    uses: ./.github/workflows/ios.yml
+
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [desktop, android, web, windows, macos]
+    needs: [desktop, android, web, windows, macos, ios]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -49,6 +52,11 @@ jobs:
           find artifacts -maxdepth 3 -type f | sort
 
           # Android APKs (signed + unsigned stripped release variants; skip debug artifacts)
+          # Signed APKs stay at the top level for Obtainium/F-Droid; all
+          # unsigned stripped APKs are bundled into a single tarball instead
+          # of loose top-level .apk files so Obtainium never mistakes an
+          # unsigned archive for an installable APK.
+          mkdir -p unsigned-apks
           for abi in arm64-v8a armeabi-v7a x86_64; do
             dir="artifacts/progressive-radio-${abi}-apk"
             signed="$(find "$dir" -type f -name "progressive-radio-*-${abi}.apk" ! -name '*-unsigned.apk' | head -n 1)"
@@ -56,8 +64,18 @@ jobs:
             test -n "$signed" || { echo "::error::missing signed APK for ${abi}"; exit 1; }
             test -n "$unsigned" || { echo "::error::missing unsigned APK for ${abi}"; exit 1; }
             cp "$signed" "release-assets/progressive-radio-${ver}-android-${abi}.apk"
-            cp "$unsigned" "release-assets/progressive-radio-${ver}-android-${abi}-unsigned.apk"
+            cp "$unsigned" "unsigned-apks/progressive-radio-${ver}-android-${abi}-unsigned.apk"
           done
+
+          # Android arm64-v8a llama flavor APK (embedded llama.cpp)
+          llama_dir="artifacts/progressive-radio-arm64-v8a-llama-apk"
+          llama_signed="$(find "$llama_dir" -type f -name "progressive-radio-*-arm64-v8a-llama.apk" ! -name '*-unsigned.apk' | head -n 1)"
+          llama_unsigned="$(find "$llama_dir" -type f -name "progressive-radio-*-arm64-v8a-llama-unsigned.apk" | head -n 1)"
+          test -n "$llama_signed" || { echo "::error::missing signed llama APK"; exit 1; }
+          test -n "$llama_unsigned" || { echo "::error::missing unsigned llama APK"; exit 1; }
+          cp "$llama_signed" "release-assets/progressive-radio-${ver}-android-arm64-v8a-llama.apk"
+          cp "$llama_unsigned" "unsigned-apks/progressive-radio-${ver}-android-arm64-v8a-llama-unsigned.apk"
+          tar -czf "release-assets/progressive-radio-${ver}-android-unsigned-apks.tar.gz" -C unsigned-apks .
 
           # Linux tarballs (x86_64, arm64)
           for arch in x86_64 arm64; do
@@ -79,6 +97,11 @@ jobs:
             test -n "$pkg" || { echo "::error::missing macOS tarball for ${arch}"; exit 1; }
             cp "$pkg" "release-assets/progressive-radio-${ver}-macos-${arch}.tar.gz"
           done
+
+          # iOS unsigned arm64 IPA
+          ios_ipa="$(find artifacts/progressive-radio-ios-arm64 -type f -name "progressive-radio-*-ios-arm64-unsigned.ipa" | head -n 1)"
+          test -n "$ios_ipa" || { echo "::error::missing iOS IPA in progressive-radio-ios-arm64"; exit 1; }
+          cp "$ios_ipa" "release-assets/progressive-radio-${ver}-ios-arm64-unsigned.ipa"
 
           # Web / WASM self-hostable static bundle
           web_index="$(find artifacts/progressive-radio-web-wasm -type f -name 'index.html' | head -n 1)"

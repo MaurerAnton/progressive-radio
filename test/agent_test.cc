@@ -5,6 +5,7 @@ export module pradio.test.agent;
 
 import std;
 import pradio.core;
+import pradio.json;
 import pradio.agent;
 
 using namespace pradio;
@@ -101,6 +102,64 @@ PRADIO_TEST(agent, parse_openai_anthropic_and_reject_hallucinated_station) {
   // Error envelope returns unexpected.
   const std::string err_body = R"({"error": {"message": "invalid api key"}})";
   EXPECT_FALSE(parse_response(LlmProviderKind::openai_compatible, err_body, cands).has_value());
+}
+
+PRADIO_TEST(agent, local_ai_profiles_and_embedded_llama_fallback) {
+  // Verify enum conversions for all local AI profiles.
+  EXPECT_EQ(to_string(LocalAiProfile::off), "off");
+  EXPECT_EQ(to_string(LocalAiProfile::embedded_llama), "embedded_llama");
+  EXPECT_EQ(to_string(LocalAiProfile::local_server), "local_server");
+  EXPECT_EQ(to_string(LocalAiProfile::low_ram_compat), "low_ram_compat");
+
+  EXPECT_EQ(local_ai_profile_from_string("embedded_llama"), LocalAiProfile::embedded_llama);
+  EXPECT_EQ(local_ai_profile_from_string("llama_cpp"), LocalAiProfile::embedded_llama);
+  EXPECT_EQ(local_ai_profile_from_string("local_server"), LocalAiProfile::local_server);
+  EXPECT_EQ(local_ai_profile_from_string("low_ram_compat"), LocalAiProfile::low_ram_compat);
+  EXPECT_EQ(local_ai_profile_from_string("low_ram"), LocalAiProfile::low_ram_compat);
+  EXPECT_EQ(local_ai_profile_from_string("off"), LocalAiProfile::off);
+
+  // Embedded llama.cpp profile routes to a local OpenAI-compatible HTTP endpoint.
+  EvaluationContext ctx;
+  ctx.current_station = Station{.id = "st-1", .name = "FIP", .codec = "MP3"};
+
+  LlmConfig embedded;
+  embedded.provider = LlmProviderKind::openai_compatible;
+  embedded.base_url = "http://127.0.0.1:8080/v1";
+  embedded.model = "qwen2.5-1.5b-instruct-q4_k_m.gguf";
+  embedded.local_ai_profile = LocalAiProfile::embedded_llama;
+  embedded.local_model_path = "/data/user/0/org.pradio/files/models/qwen2.5-1.5b-q4.gguf";
+  embedded.local_threads = 2;
+  embedded.local_context_tokens = 512;
+  const auto wire_embedded = build_request(embedded, ctx);
+  EXPECT_EQ(wire_embedded.url, "http://127.0.0.1:8080/v1/chat/completions");
+  EXPECT_NE(wire_embedded.body.find("qwen2.5-1.5b-instruct-q4_k_m.gguf"), std::string::npos);
+
+  // Low-RAM compatibility profile round-trips cleanly through JSON settings.
+  AppSettings s;
+  s.llm = embedded;
+  s.llm.local_ai_profile = LocalAiProfile::low_ram_compat;
+  s.llm.local_threads = 2;
+  s.llm.local_context_tokens = 512;
+  const std::string encoded = json::serialize_settings(s);
+  const auto decoded = json::parse_settings(encoded);
+  EXPECT_TRUE(decoded.has_value());
+  if (decoded) {
+    EXPECT_EQ(decoded->llm.local_ai_profile, LocalAiProfile::low_ram_compat);
+    EXPECT_EQ(decoded->llm.local_model_path, embedded.local_model_path);
+    EXPECT_EQ(decoded->llm.local_threads, 2);
+    EXPECT_EQ(decoded->llm.local_context_tokens, 512);
+  }
+
+  // Offline/cancelled embedded llama evaluation fails cleanly so the caller
+  // can fall back to the algorithmic engine.
+  LlmAnalyzer analyzer;
+  LlmConfig offline = embedded;
+  offline.base_url = "http://127.0.0.1:1/v1";
+  offline.timeout_ms = 250;
+  std::stop_source stop_src;
+  stop_src.request_stop();
+  const auto res = analyzer.evaluate(offline, ctx, stop_src.get_token());
+  EXPECT_FALSE(res.has_value());
 }
 
 PRADIO_TEST(agent, budget_allows_initial_request) {

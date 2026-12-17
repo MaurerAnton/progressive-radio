@@ -12,6 +12,19 @@ export namespace pradio::theme {
   return (argb & 0x00FFFFFFu) | (static_cast<argb_t>(alpha) << 24);
 }
 
+[[nodiscard]] inline argb_t blend_argb(argb_t base, argb_t target, double amount) noexcept {
+  const double t = std::clamp(amount, 0.0, 1.0);
+  const auto mix = [t](std::uint32_t a, std::uint32_t b) -> std::uint32_t {
+    return static_cast<std::uint32_t>(
+        std::lround(static_cast<double>(a) * (1.0 - t) + static_cast<double>(b) * t));
+  };
+  const std::uint32_t alpha = (base >> 24) & 0xFFu;
+  const std::uint32_t r = mix((base >> 16) & 0xFFu, (target >> 16) & 0xFFu);
+  const std::uint32_t g = mix((base >> 8) & 0xFFu, (target >> 8) & 0xFFu);
+  const std::uint32_t b = mix(base & 0xFFu, target & 0xFFu);
+  return (alpha << 24) | (r << 16) | (g << 8) | b;
+}
+
 struct Paints {
   argb_t window_bg = 0;
   argb_t nav_bg = 0;
@@ -22,7 +35,10 @@ struct Paints {
   argb_t text_secondary = 0;
   argb_t text_muted = 0;
   argb_t accent = 0;
+  argb_t accent_hover = 0;
   argb_t accent_soft = 0;
+  argb_t on_accent = 0;
+  argb_t on_accent_soft = 0;
   argb_t unique_badge = 0;
   argb_t repeat_badge = 0;
   argb_t ad_badge = 0;
@@ -57,7 +73,11 @@ struct Paints {
   paints.text_muted = with_alpha(scheme.on_surface_variant, dark ? 0x99u : 0xB3u);
 
   paints.accent = scheme.primary;
+  paints.accent_hover = blend_argb(
+      scheme.primary, dark ? 0xFFFFFFFFu : 0xFF000000u, dark ? 0.18 : 0.16);
   paints.accent_soft = scheme.primary_container;
+  paints.on_accent = scheme.on_primary;
+  paints.on_accent_soft = scheme.on_primary_container;
 
   // Distinct semantic status colors derived from tonal OKLCH hues:
   // - unique: emerald/teal (hue ~158)

@@ -38,7 +38,7 @@ import pradio.platform.trust;
 export namespace pradio::net {
 
 inline constexpr const char* kDefaultUserAgent =
-    "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";
+    "ProgressiveRadio/0.2 (+https://github.com/MaurerAnton/progressive-radio)";
 
 struct ParsedUrl {
   std::string scheme;
@@ -784,6 +784,9 @@ std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, boo
 
   for (const auto& [k, v] : req.headers) {
     const std::string lk = to_lower_ascii(k);
+    if (is_redirect && (lk == "host" || lk == "content-length" || lk == "transfer-encoding")) {
+      continue;
+    }
     if (lk == "host") {
       has_host = true;
     } else if (lk == "user-agent") {
@@ -797,9 +800,6 @@ std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, boo
     } else if (lk == "accept") {
       has_accept = true;
     }
-    if (is_redirect && (lk == "host" || lk == "content-length" || lk == "transfer-encoding")) {
-      continue;
-    }
     out += k;
     out += ": ";
     out += v;
@@ -809,6 +809,7 @@ std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, boo
   if (!has_host) {
     const bool default_port = (url.scheme == "https" && url.port == 443) ||
                               (url.scheme == "http" && url.port == 80);
+    out += "Host: ";
     if (url.host.find(':') != std::string::npos) {
       out += "[";
       out += url.host;
@@ -1158,6 +1159,10 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
     on_headers(sh, user);
   }
 
+  if (sh.status >= 400) {
+    return std::unexpected("HTTP " + std::to_string(sh.status));
+  }
+
   ReaderBuffer reader;
   reader.conn = &opened->conn;
   reader.buf = std::move(opened->leftover);
@@ -1264,6 +1269,11 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
       return std::unexpected(reader.error);
     }
   }
+}
+
+std::string format_http_request_for_test(const HttpRequest& req, const ParsedUrl& url, bool is_redirect = false) {
+  const std::string_view method = req.method.empty() ? std::string_view{"GET"} : std::string_view{req.method};
+  return detail::build_http_request(req, url, is_redirect, method);
 }
 
 }  // namespace pradio::net

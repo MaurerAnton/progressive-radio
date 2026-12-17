@@ -12,12 +12,15 @@ import pradio.directory;
 import pradio.dsp;
 import pradio.fingerprint;
 import pradio.agent;
+import pradio.audio_id;
+import pradio.local_llm;
 import pradio.probe;
 import pradio.autoswitch;
 import pradio.audio.decoder;
 import pradio.audio.engine;
 import pradio.tts;
 import pradio.version;
+import pradio.platform.system_audio;
 import pradio.app.requests;
 import pradio.ui;
 
@@ -30,6 +33,11 @@ public:
     state_.settings = config::load_settings();
     state_.library = config::load_library();
     state_.app_version = version_string();
+    state_.embedded_llama_compiled = local_llm::is_compiled_in();
+    state_.system_volume_supported = platform::has_system_volume_control();
+    if (state_.system_volume_supported) {
+      state_.system_volume = platform::get_system_media_volume();
+    }
     refresh_theme();
 
     if (!state_.library.folders.empty()) {
@@ -64,8 +72,11 @@ public:
                           &Controller::on_meta_update,
                           &Controller::on_state_update,
                           this);
-    engine_.set_volume(static_cast<float>(state_.settings.audio.volume));
+    engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+    engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+    apply_engine_volume();
     engine_.set_muted(state_.settings.audio.muted);
+    platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
 
     if (!state_.settings.last_station_id.empty()) {
       if (const auto* st = find_station(state_.settings.last_station_id)) {
@@ -83,6 +94,42 @@ public:
   [[nodiscard]] ui::WindowScene& window() noexcept { return window_.scene(); }
   [[nodiscard]] int interface_scale() const noexcept { return state_.settings.appearance.ui_scale_percent; }
 
+  [[nodiscard]] double next_wake_ms() const noexcept {
+    if (dirty_) {
+      return 16.0;
+    }
+    const bool playing = (state_.playback_state == PlaybackState::playing);
+    const bool active_viz = state_.settings.appearance.show_visualizer &&
+                            playing &&
+                            state_.active_tab == NavTab::now_playing;
+    if (active_viz) {
+      return 95.0;
+    }
+    if (state_.directory_loading || state_.llm_check_in_flight || state_.audio_id_in_flight ||
+        state_.playback_state == PlaybackState::connecting ||
+        state_.playback_state == PlaybackState::buffering ||
+        state_.tts_speaking ||
+        toast_expires_ms_ > 0 ||
+        settings_save_due_ms_ > 0) {
+      return 250.0;
+    }
+    if (sleep_deadline_ms_ > 0 || playing) {
+      return 1000.0;
+    }
+    return std::numeric_limits<double>::infinity();
+  }
+
+  void set_keyboard_open(bool open) {
+    if (state_.keyboard_open != open) {
+      state_.keyboard_open = open;
+      dirty_ = true;
+    }
+  }
+
+  [[nodiscard]] bool consume_clear_focus_request() noexcept {
+    return std::exchange(clear_focus_requested_, false);
+  }
+
   void resized(float width, float height) {
     if (std::fabs(state_.viewport_width - width) > 1.0f ||
         std::fabs(state_.viewport_height - height) > 1.0f) {
@@ -93,6 +140,20 @@ public:
   }
 
   void import_files(std::vector<std::string> paths) {
+    const FileDialogPurpose purpose =
+        std::exchange(file_dialog_purpose_, FileDialogPurpose::playlist);
+    if (paths.empty()) return;
+
+    if (purpose == FileDialogPurpose::gguf_model) {
+      state_.settings.llm.local_model_path = paths.front();
+      state_.settings.llm.local_ai_profile = LocalAiProfile::embedded_llama;
+      ++state_.settings_reset_epoch;
+      (void)config::save_settings(state_.settings);
+      show_toast("Selected GGUF model: " +
+                 std::filesystem::path(paths.front()).filename().string());
+      return;
+    }
+
     for (const auto& p : paths) {
       const auto text = config::read_file_text(std::filesystem::path(p));
       if (!text) continue;
@@ -133,7 +194,21 @@ public:
   }
 
   void on_backgrounded() {
+    // Pause background station probing to conserve battery/data while keeping
+    // the active radio stream alive when background_playback is enabled.
     prober_.stop();
+    if (!state_.settings.audio.background_playback &&
+        state_.playback_state != PlaybackState::stopped) {
+      engine_.stop();
+      state_.playback_state = PlaybackState::stopped;
+      state_.playback_detail = "Paused in background";
+      sync_background_service(false);
+    } else if (state_.playback_state == PlaybackState::playing ||
+               state_.playback_state == PlaybackState::buffering ||
+               state_.playback_state == PlaybackState::connecting) {
+      sync_background_service(true);
+    }
+    (void)config::save_settings(state_.settings);
     if (state_.settings.uniqueness.persist_fingerprints) {
       (void)vault_.save_binary(vault_path());
     }
@@ -143,9 +218,12 @@ public:
     prober_.stop();
     directory_worker_.request_stop();
     llm_worker_.request_stop();
+    audio_id_worker_.request_stop();
     engine_.stop();
     engine_.shutdown();
     announcer_.stop();
+    sync_background_service(false);
+    platform::set_keep_screen_on(false);
     (void)config::save_settings(state_.settings);
     (void)config::save_library(state_.library);
     if (state_.settings.uniqueness.persist_fingerprints) {
@@ -161,6 +239,12 @@ public:
     tick_sleep_timer(now_ms);
     tick_tts_ducking(now_ms);
     tick_uniqueness_scheduler(now_ms);
+    tick_toast_and_system_volume(now_ms);
+
+    if (settings_save_due_ms_ > 0 && now_ms >= settings_save_due_ms_) {
+      settings_save_due_ms_ = 0;
+      (void)config::save_settings(state_.settings);
+    }
 
     const bool active_viz = state_.settings.appearance.show_visualizer &&
                             state_.playback_state == PlaybackState::playing &&
@@ -177,6 +261,8 @@ public:
   }
 
 private:
+  enum class FileDialogPurpose { playlist, gguf_model };
+
   [[nodiscard]] static std::filesystem::path vault_path() {
     return config::app_data_dir() / "fingerprints.bin";
   }
@@ -186,8 +272,34 @@ private:
     state_.paints = theme::make_paints(state_.settings.appearance);
   }
 
-  void show_toast(std::string msg) {
+  void apply_engine_volume() {
+    const bool use_system =
+        state_.system_volume_supported &&
+        state_.settings.audio.volume_mode == VolumeControlMode::system;
+    const float gain = use_system ? 1.0f : static_cast<float>(state_.settings.audio.volume);
+    engine_.set_volume(gain);
+  }
+
+  void sync_background_service(bool active) {
+    const bool enable = active && state_.settings.audio.background_playback;
+    const std::string station =
+        state_.current_station ? state_.current_station->name : std::string("Progressive Radio");
+    const std::string track =
+        !state_.current_track.raw_title.empty() ? state_.current_track.raw_title
+                                                : state_.playback_detail;
+    if (enable == bg_service_active_ &&
+        (!enable || (station == bg_last_station_ && track == bg_last_track_))) {
+      return;
+    }
+    bg_service_active_ = enable;
+    bg_last_station_ = enable ? station : std::string{};
+    bg_last_track_ = enable ? track : std::string{};
+    platform::set_background_playback_active(enable, station, track);
+  }
+
+  void show_toast(std::string msg, std::int64_t duration_ms = 3500) {
     state_.toast_message = std::move(msg);
+    toast_expires_ms_ = now_epoch_ms() + duration_ms;
     dirty_ = true;
   }
 
@@ -244,6 +356,8 @@ private:
     state_.current_track = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
     state_.settings.last_station_id = st.id;
     state_.track_pinned = false;
+    state_.current_track_marked_heard = false;
+    state_.last_audio_id.reset();
     last_track_announced_.clear();
 
     {
@@ -253,7 +367,11 @@ private:
     }
 
     policy_.on_station_started(st.id, manual, now_ms);
+    engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+    engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+    apply_engine_volume();
     engine_.play(st);
+    sync_background_service(true);
     announcer_.on_station_changed(st, folder_name(state_.settings.uniqueness.active_folder_id), now_ms);
     restart_prober();
     (void)config::save_settings(state_.settings);
@@ -273,6 +391,22 @@ private:
       return;
     }
     prober_.start(candidates, cur_id, &vault_, state_.settings.uniqueness);
+  }
+
+  void apply_sleep_minutes(std::int32_t minutes, std::int64_t now_ms) {
+    const std::int32_t clamped = std::clamp<std::int32_t>(minutes, 0, 720);
+    state_.settings.audio.sleep_timer_minutes = clamped;
+    if (clamped <= 0) {
+      sleep_deadline_ms_ = 0;
+      state_.sleep_remaining_sec = 0;
+      apply_engine_volume();
+      show_toast("Sleep timer off");
+    } else {
+      sleep_deadline_ms_ = now_ms + static_cast<std::int64_t>(clamped) * 60000LL;
+      state_.sleep_remaining_sec = clamped * 60;
+      show_toast(std::format("Sleep timer set to {} min", clamped));
+    }
+    dirty_ = true;
   }
 
   void drain_requests(std::int64_t now_ms) {
@@ -298,6 +432,7 @@ private:
                 prober_.stop();
                 state_.playback_state = PlaybackState::stopped;
                 state_.playback_detail = "Stopped";
+                sync_background_service(false);
                 dirty_ = true;
               },
               [&](const req::ToggleMute&) {
@@ -307,16 +442,114 @@ private:
                 dirty_ = true;
               },
               [&](const req::SetVolume& m) {
-                state_.settings.audio.volume = std::clamp(m.volume, 0.0, 1.0);
+                const double vol = std::clamp(m.volume, 0.0, 1.0);
                 state_.settings.audio.muted = false;
                 engine_.set_muted(false);
-                engine_.set_volume(static_cast<float>(state_.settings.audio.volume));
-                (void)config::save_settings(state_.settings);
+                if (state_.system_volume_supported &&
+                    state_.settings.audio.volume_mode == VolumeControlMode::system) {
+                  state_.system_volume = vol;
+                  platform::set_system_media_volume(vol);
+                  engine_.set_volume(1.0f);
+                } else {
+                  state_.settings.audio.volume = vol;
+                  engine_.set_volume(static_cast<float>(vol));
+                  settings_save_due_ms_ = now_ms + 400;
+                }
                 dirty_ = true;
               },
+              [&](const req::SetVolumeMode& m) {
+                state_.settings.audio.volume_mode = m.mode;
+                if (state_.system_volume_supported) {
+                  state_.system_volume = platform::get_system_media_volume();
+                }
+                apply_engine_volume();
+                (void)config::save_settings(state_.settings);
+                show_toast(m.mode == VolumeControlMode::system
+                               ? "Volume mode: System Media Volume"
+                               : "Volume mode: In-App Volume");
+              },
+              [&](const req::ToggleFolderForm& m) {
+                state_.show_new_folder_form = m.show_new_folder;
+                state_.show_add_station_form = m.show_add_station;
+                if (!m.show_new_folder && !m.show_add_station) {
+                  clear_focus_requested_ = true;
+                }
+                dirty_ = true;
+              },
+              [&](const req::ToggleCustomSleepForm& m) {
+                state_.show_custom_sleep_form = m.show;
+                if (!m.show) {
+                  clear_focus_requested_ = true;
+                }
+                dirty_ = true;
+              },
+              [&](const req::SetCustomSleepTimer& m) {
+                const std::string clean = trim(m.minutes_text);
+                int mins = 0;
+                const auto [ptr, ec] =
+                    std::from_chars(clean.data(), clean.data() + clean.size(), mins);
+                if (clean.empty() || ec != std::errc{} || ptr != clean.data() + clean.size() ||
+                    mins < 0 || mins > 720) {
+                  show_toast("Enter sleep timer minutes between 0 and 720");
+                  return;
+                }
+                state_.show_custom_sleep_form = false;
+                clear_focus_requested_ = true;
+                apply_sleep_minutes(mins, now_ms);
+              },
+              [&](const req::AdjustSleepTimer& m) {
+                const std::int32_t cur_min =
+                    (state_.sleep_remaining_sec > 0)
+                        ? static_cast<std::int32_t>((state_.sleep_remaining_sec + 59) / 60)
+                        : 0;
+                apply_sleep_minutes(std::max<std::int32_t>(0, cur_min + m.delta_minutes), now_ms);
+              },
+              [&](const req::IdentifyCurrentTrack&) {
+                launch_audio_identification();
+              },
+              [&](const req::UpdateAudioIdConfig& m) {
+                state_.settings.audio_id = m.config;
+                ++state_.settings_reset_epoch;
+                (void)config::save_settings(state_.settings);
+                show_toast("Saved Audio ID API settings");
+              },
+              [&](const req::ApplyLocalAiProfile& m) {
+                apply_local_ai_profile(m.profile);
+              },
+              [&](const req::PickLocalModelDialog&) {
+                if (dialogs_ != nullptr) {
+                  file_dialog_purpose_ = FileDialogPurpose::gguf_model;
+                  dialogs_->choose_files();
+                } else {
+                  show_toast("Enter the .gguf path in Settings -> LLM & Local AI");
+                }
+              },
+              [&](const req::SaveSettingsNow&) {
+                settings_save_due_ms_ = 0;
+                const auto s_res = config::save_settings(state_.settings);
+                (void)config::save_library(state_.library);
+                if (state_.settings.uniqueness.persist_fingerprints) {
+                  (void)vault_.save_binary(vault_path());
+                }
+                if (s_res) {
+                  show_toast("Settings saved");
+                } else {
+                  show_toast("Save failed: " + s_res.error());
+                }
+              },
+              [&](const req::ResetSettingsSection& m) {
+                reset_settings_section(m.section);
+              },
               [&](const req::SelectTab& m) {
+                if (state_.active_tab != m.tab) {
+                  clear_focus_requested_ = true;
+                  state_.show_new_folder_form = false;
+                  state_.show_add_station_form = false;
+                  state_.show_custom_sleep_form = false;
+                }
                 state_.active_tab = m.tab;
                 if (m.tab == NavTab::explore && state_.directory_results.empty() && !state_.directory_loading) {
+                  state_.active_explore_filter = "topvote";
                   launch_directory_top(true);
                 }
                 dirty_ = true;
@@ -334,6 +567,8 @@ private:
                 const std::string id = make_station_id("folder:" + clean);
                 state_.library.folders.push_back(FavoriteFolder{.id = id, .name = clean});
                 state_.selected_folder_id = id;
+                state_.show_new_folder_form = false;
+                clear_focus_requested_ = true;
                 (void)config::save_library(state_.library);
                 show_toast("Created folder " + clean);
               },
@@ -384,6 +619,8 @@ private:
                 st.stream_url = url;
                 st.is_custom = true;
                 add_station_to_folder(st, m.folder_id);
+                state_.show_add_station_form = false;
+                clear_focus_requested_ = true;
                 (void)config::save_library(state_.library);
                 show_toast("Added custom station " + name);
               },
@@ -391,14 +628,20 @@ private:
                 state_.explore_query = m.query;
                 state_.explore_tag = m.tag;
                 state_.explore_country = m.country;
+                state_.active_explore_filter = m.tag.empty() ? "search" : "tag";
+                clear_focus_requested_ = true;
                 launch_directory_search(m.query, m.tag, m.country);
               },
               [&](const req::LoadTopVoted&) {
                 state_.explore_tag.clear();
+                state_.active_explore_filter = "topvote";
+                clear_focus_requested_ = true;
                 launch_directory_top(true);
               },
               [&](const req::LoadTopClicked&) {
                 state_.explore_tag.clear();
+                state_.active_explore_filter = "topclick";
+                clear_focus_requested_ = true;
                 launch_directory_top(false);
               },
               [&](const req::SetUniquenessMode& m) {
@@ -420,16 +663,35 @@ private:
                 switch_to_best_unique(now_ms);
               },
               [&](const req::MarkCurrentAsHeard&) {
-                std::scoped_lock lock(dsp_mu_);
-                if (latest_window_) {
-                  const std::string sid = state_.current_station ? state_.current_station->id : std::string{};
-                  (void)vault_.record(*latest_window_, sid, state_.current_track.raw_title, true);
-                  state_.vault_blocks = vault_.block_count();
-                  state_.vault_landmarks = vault_.landmark_count();
-                  show_toast("Marked current audio as heard");
-                } else {
-                  show_toast("Waiting for audio window to mark");
+                const std::string sid = state_.current_station ? state_.current_station->id : std::string{};
+                const std::string title =
+                    !state_.current_track.raw_title.empty()
+                        ? state_.current_track.raw_title
+                        : (state_.current_station ? state_.current_station->name : std::string{});
+                bool recorded_audio = false;
+                {
+                  std::scoped_lock lock(dsp_mu_);
+                  if (latest_window_) {
+                    (void)vault_.record(*latest_window_, sid, title, true);
+                    recorded_audio = true;
+                  }
                 }
+                if (!recorded_audio && !title.empty()) {
+                  vault_.record_title(sid, title);
+                }
+                if (!recorded_audio && title.empty()) {
+                  show_toast("Play a station before marking as heard");
+                  return;
+                }
+                state_.current_track_marked_heard = true;
+                state_.vault_blocks = vault_.block_count();
+                state_.vault_landmarks = vault_.landmark_count();
+                if (state_.settings.uniqueness.persist_fingerprints) {
+                  (void)vault_.save_binary(vault_path());
+                }
+                show_toast(recorded_audio
+                               ? "Marked track and acoustic fingerprint as heard"
+                               : "Marked current track title as heard");
               },
               [&](const req::TogglePinCurrentTrack&) {
                 if (!state_.current_station) return;
@@ -448,6 +710,7 @@ private:
                 vault_.clear();
                 state_.vault_blocks = 0;
                 state_.vault_landmarks = 0;
+                state_.current_track_marked_heard = false;
                 show_toast("Cleared fingerprint vault");
               },
               [&](const req::SaveFingerprintVault&) {
@@ -464,29 +727,26 @@ private:
                 dirty_ = true;
               },
               [&](const req::AnnounceNow&) {
-                if (state_.current_station) {
-                  const std::string txt = tts::format_announcement(
-                      state_.current_track.raw_title.empty() ? state_.settings.tts.station_template
-                                                             : state_.settings.tts.track_template,
-                      *state_.current_station,
-                      state_.current_track,
-                      folder_name(state_.settings.uniqueness.active_folder_id));
-                  announcer_.speak_now(txt, now_ms);
-                  state_.last_announcement = txt;
-                  dirty_ = true;
+                if (!state_.current_station) {
+                  show_toast("Select a station first to announce");
+                  return;
+                }
+                const std::string txt = tts::format_announcement(
+                    state_.current_track.raw_title.empty() ? state_.settings.tts.station_template
+                                                           : state_.settings.tts.track_template,
+                    *state_.current_station,
+                    state_.current_track,
+                    folder_name(state_.settings.uniqueness.active_folder_id));
+                const bool spoke = announcer_.speak_now(txt, now_ms);
+                state_.last_announcement = txt;
+                if (spoke) {
+                  show_toast("Speaking: " + txt);
+                } else {
+                  show_toast("Speech engine unavailable or initializing — check system TTS");
                 }
               },
               [&](const req::SetSleepTimer& m) {
-                state_.settings.audio.sleep_timer_minutes = m.minutes;
-                if (m.minutes <= 0) {
-                  sleep_deadline_ms_ = 0;
-                  state_.sleep_remaining_sec = 0;
-                  engine_.set_volume(static_cast<float>(state_.settings.audio.volume));
-                } else {
-                  sleep_deadline_ms_ = now_ms + static_cast<std::int64_t>(m.minutes) * 60000LL;
-                  state_.sleep_remaining_sec = m.minutes * 60;
-                }
-                dirty_ = true;
+                apply_sleep_minutes(m.minutes, now_ms);
               },
               [&](const req::SetThemeMode& m) {
                 state_.settings.appearance.theme_mode = m.mode;
@@ -523,8 +783,14 @@ private:
               },
               [&](const req::UpdateAudioConfig& m) {
                 state_.settings.audio = m.config;
-                engine_.set_volume(static_cast<float>(m.config.volume));
+                engine_.set_buffer_ms(m.config.buffer_ms);
+                engine_.set_auto_reconnect(m.config.auto_reconnect);
+                apply_engine_volume();
                 engine_.set_muted(m.config.muted);
+                platform::set_keep_screen_on(m.config.keep_screen_on);
+                sync_background_service(
+                    state_.playback_state == PlaybackState::playing ||
+                    state_.playback_state == PlaybackState::buffering);
                 (void)config::save_settings(state_.settings);
                 dirty_ = true;
               },
@@ -537,21 +803,27 @@ private:
               },
               [&](const req::UpdateLlmConfig& m) {
                 state_.settings.llm = m.config;
+                ++state_.settings_reset_epoch;
                 (void)config::save_settings(state_.settings);
-                show_toast("Saved LLM API settings");
+                show_toast("Saved LLM & Local AI settings");
               },
               [&](const req::UpdateTtsConfig& m) {
                 state_.settings.tts = m.config;
+                ++state_.settings_reset_epoch;
                 announcer_.configure(m.config);
                 (void)config::save_settings(state_.settings);
                 show_toast("Saved Announcer settings");
               },
               [&](const req::SelectSettingsSection& m) {
+                if (state_.settings_section != m.section) {
+                  clear_focus_requested_ = true;
+                }
                 state_.settings_section = m.section;
                 dirty_ = true;
               },
               [&](const req::ImportPlaylistDialog&) {
                 if (dialogs_ != nullptr) {
+                  file_dialog_purpose_ = FileDialogPurpose::playlist;
                   dialogs_->choose_files();
                 } else {
                   show_toast("File picker unavailable on this target");
@@ -565,19 +837,150 @@ private:
                 }
               },
               [&](const req::ResetSettings&) {
-                state_.settings = AppSettings{};
+                state_.settings = config::default_settings();
+                ++state_.settings_reset_epoch;
                 refresh_theme();
+                engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+                engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+                apply_engine_volume();
+                engine_.set_muted(state_.settings.audio.muted);
+                platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
                 announcer_.configure(state_.settings.tts);
+                restart_prober();
                 (void)config::save_settings(state_.settings);
-                show_toast("Reset settings to defaults");
+                show_toast("Reset all settings to defaults");
               },
               [&](const req::DismissToast&) {
                 state_.toast_message.clear();
+                toast_expires_ms_ = 0;
                 dirty_ = true;
               },
           },
           r);
     }
+  }
+
+  void apply_local_ai_profile(LocalAiProfile profile) {
+    state_.settings.llm.local_ai_profile = profile;
+    switch (profile) {
+      case LocalAiProfile::embedded_llama:
+        state_.settings.uniqueness.mode = UniquenessMode::hybrid;
+        ++state_.settings_reset_epoch;
+        (void)config::save_settings(state_.settings);
+        if (!state_.embedded_llama_compiled) {
+          show_toast("Embedded llama.cpp profile set (install arm64-llama APK for GGUF)", 4500);
+        } else if (state_.settings.llm.local_model_path.empty()) {
+          show_toast("Embedded llama.cpp ready — choose a .gguf model file", 4500);
+        } else {
+          show_toast("Switched to Embedded llama.cpp GGUF inference");
+        }
+        break;
+      case LocalAiProfile::local_server:
+        state_.settings.llm.provider = LlmProviderKind::openai_compatible;
+        state_.settings.llm.base_url = "http://127.0.0.1:11434/v1";
+        if (state_.settings.llm.model.empty() || state_.settings.llm.model == "gpt-4o-mini") {
+          state_.settings.llm.model = "qwen2.5:1.5b-instruct";
+        }
+        state_.settings.uniqueness.mode = UniquenessMode::hybrid;
+        ++state_.settings_reset_epoch;
+        (void)config::save_settings(state_.settings);
+        show_toast("Configured Local Server preset (Ollama / llama-server)");
+        break;
+      case LocalAiProfile::low_ram_compat:
+        state_.settings.uniqueness.mode = UniquenessMode::algorithmic;
+        state_.settings.uniqueness.data_saver_mode = true;
+        state_.settings.uniqueness.background_probe_enabled = false;
+        ++state_.settings_reset_epoch;
+        restart_prober();
+        (void)config::save_settings(state_.settings);
+        show_toast("Enabled Low-RAM compatibility mode for older devices");
+        break;
+      case LocalAiProfile::off:
+        ++state_.settings_reset_epoch;
+        (void)config::save_settings(state_.settings);
+        show_toast("Disabled Local AI profile (using API / Algorithmic settings)");
+        break;
+    }
+    dirty_ = true;
+  }
+
+  void reset_settings_section(std::int32_t section) {
+    const AppSettings defaults = config::default_settings();
+    switch (section) {
+      case 0:
+        state_.settings.audio = defaults.audio;
+        engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+        engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+        apply_engine_volume();
+        engine_.set_muted(state_.settings.audio.muted);
+        platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
+        break;
+      case 1:
+        state_.settings.uniqueness = defaults.uniqueness;
+        vault_.set_max_blocks(static_cast<std::size_t>(
+            std::max<std::int32_t>(100, state_.settings.uniqueness.max_fingerprint_blocks)));
+        restart_prober();
+        break;
+      case 2:
+        state_.settings.llm = defaults.llm;
+        break;
+      case 3:
+        state_.settings.audio_id = defaults.audio_id;
+        break;
+      case 4:
+        state_.settings.tts = defaults.tts;
+        announcer_.configure(state_.settings.tts);
+        break;
+      case 5:
+        state_.settings.appearance = defaults.appearance;
+        refresh_theme();
+        break;
+      default:
+        state_.settings = defaults;
+        refresh_theme();
+        announcer_.configure(state_.settings.tts);
+        restart_prober();
+        break;
+    }
+    ++state_.settings_reset_epoch;
+    (void)config::save_settings(state_.settings);
+    show_toast("Reset section to defaults");
+  }
+
+  void launch_audio_identification() {
+    if (state_.audio_id_in_flight) {
+      show_toast("Audio identification already running...");
+      return;
+    }
+    if (state_.settings.audio_id.provider == AudioIdProviderKind::off) {
+      show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
+      return;
+    }
+    std::int32_t sr = 16000;
+    std::vector<float> pcm =
+        engine_.capture_recent_mono_pcm(state_.settings.audio_id.sample_seconds, sr);
+    if (pcm.empty()) {
+      show_toast("Play audio for a few seconds before identifying");
+      return;
+    }
+
+    state_.audio_id_in_flight = true;
+    dirty_ = true;
+    AudioIdConfig cfg = state_.settings.audio_id;
+    std::string station_name =
+        state_.current_station ? state_.current_station->name : std::string{};
+    std::string icy_title = state_.current_track.raw_title;
+    audio_id_worker_ = std::jthread([this,
+                                     cfg = std::move(cfg),
+                                     pcm = std::move(pcm),
+                                     sr,
+                                     station_name = std::move(station_name),
+                                     icy_title = std::move(icy_title)](std::stop_token stop) {
+      AudioIdResult res =
+          audio_id::identify_audio(cfg, pcm, sr, station_name, icy_title, stop);
+      std::scoped_lock lock(async_mu_);
+      pending_audio_id_ = std::move(res);
+    });
   }
 
   static void on_pcm_tap(std::span<const float> interleaved,
@@ -606,11 +1009,22 @@ private:
     {
       std::scoped_lock lock(event_mu_);
       if (pending_state_) {
-        state_.playback_state = *pending_state_;
-        state_.playback_detail = pending_detail_;
-        state_.active_codec = engine_.active_codec();
+        const PlaybackState next_state = *pending_state_;
+        const std::string next_detail = pending_detail_;
         pending_state_.reset();
-        dirty_ = true;
+        const AudioCodec next_codec = engine_.active_codec();
+        if (state_.playback_state != next_state ||
+            state_.playback_detail != next_detail ||
+            state_.active_codec != next_codec) {
+          state_.playback_state = next_state;
+          state_.playback_detail = next_detail;
+          state_.active_codec = next_codec;
+          sync_background_service(
+              next_state == PlaybackState::playing ||
+              next_state == PlaybackState::buffering ||
+              next_state == PlaybackState::connecting);
+          dirty_ = true;
+        }
       }
       if (pending_meta_) {
         const TrackMeta m = *pending_meta_;
@@ -618,6 +1032,7 @@ private:
         const bool title_changed = !m.raw_title.empty() && m.raw_title != state_.current_track.raw_title;
         state_.current_track = m;
         if (title_changed && state_.current_station) {
+          state_.current_track_marked_heard = false;
           recent_tracks_.push_back(m);
           if (recent_tracks_.size() > 16) recent_tracks_.erase(recent_tracks_.begin());
           if (m.raw_title != last_track_announced_) {
@@ -627,6 +1042,7 @@ private:
                                         folder_name(state_.settings.uniqueness.active_folder_id),
                                         now_ms);
           }
+          sync_background_service(state_.playback_state == PlaybackState::playing);
         }
         dirty_ = true;
       }
@@ -655,7 +1071,6 @@ private:
       state_.acoustic.matched_station_id = match.matched_station_id;
       state_.acoustic.matched_title = match.matched_title;
 
-      // Record novel windows into the vault so future repeats are caught!
       if (match.novelty_score >= state_.settings.uniqueness.novelty_threshold &&
           match.heuristic_type != ContentType::silence &&
           match.heuristic_type != ContentType::ad) {
@@ -701,10 +1116,15 @@ private:
     const bool want_llm =
         (ucfg.mode == UniquenessMode::llm) ||
         (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80));
+    const bool local_no_url_needed =
+        state_.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama ||
+        state_.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat;
+    const bool llm_ready =
+        local_no_url_needed ||
+        (!state_.settings.llm.base_url.empty() &&
+         llm_analyzer_.can_request(state_.settings.llm, now_ms));
 
-    if (want_llm && !state_.llm_check_in_flight &&
-        !state_.settings.llm.base_url.empty() &&
-        llm_analyzer_.can_request(state_.settings.llm, now_ms)) {
+    if (want_llm && !state_.llm_check_in_flight && llm_ready) {
       agent::EvaluationContext ctx;
       ctx.current_station = *state_.current_station;
       ctx.recent_tracks = recent_tracks_;
@@ -761,16 +1181,18 @@ private:
         return;
       }
     }
-    // Fallback: rotate to next station in active folder.
     const auto folder_list = stations_in_folder(state_.settings.uniqueness.active_folder_id);
     if (folder_list.size() > 1) {
       for (std::size_t i = 0; i < folder_list.size(); ++i) {
         if (folder_list[i].id == cur_id) {
-          start_station(folder_list[(i + 1) % folder_list.size()], true, now_ms);
+          const Station& next = folder_list[(i + 1) % folder_list.size()];
+          start_station(next, true, now_ms);
+          show_toast("Switched to " + next.name);
           return;
         }
       }
       start_station(folder_list.front(), true, now_ms);
+      show_toast("Switched to " + folder_list.front().name);
     } else {
       show_toast("Add more stations to your active folder to switch");
     }
@@ -820,6 +1242,7 @@ private:
   void poll_async_workers(std::int64_t now_ms) {
     std::optional<std::expected<std::vector<Station>, std::string>> dir_done;
     std::optional<std::expected<UniquenessDecision, std::string>> llm_done;
+    std::optional<AudioIdResult> aid_done;
     {
       std::scoped_lock lock(async_mu_);
       if (pending_directory_) {
@@ -829,6 +1252,10 @@ private:
       if (pending_llm_) {
         llm_done = std::move(*pending_llm_);
         pending_llm_.reset();
+      }
+      if (pending_audio_id_) {
+        aid_done = std::move(*pending_audio_id_);
+        pending_audio_id_.reset();
       }
     }
     if (dir_done) {
@@ -846,7 +1273,29 @@ private:
       if (*llm_done) {
         apply_decision(**llm_done, now_ms);
       } else {
-        show_toast("LLM check failed (using algorithmic fallback): " + llm_done->error());
+        show_toast("AI check fallback: " + llm_done->error(), 4500);
+      }
+      dirty_ = true;
+    }
+    if (aid_done) {
+      state_.audio_id_in_flight = false;
+      state_.last_audio_id = *aid_done;
+      if (aid_done->matched) {
+        const std::string label =
+            aid_done->artist.empty() ? aid_done->title
+                                     : (aid_done->artist + " - " + aid_done->title);
+        if (state_.current_track.raw_title.empty()) {
+          state_.current_track.raw_title = label;
+          state_.current_track.artist = aid_done->artist;
+          state_.current_track.title = aid_done->title;
+          state_.current_track.updated_epoch_ms = now_ms;
+          sync_background_service(state_.playback_state == PlaybackState::playing);
+        }
+        show_toast("Identified: " + label, 4500);
+      } else if (!aid_done->error.empty()) {
+        show_toast("Audio ID error: " + aid_done->error, 4500);
+      } else {
+        show_toast("No matching song found");
       }
       dirty_ = true;
     }
@@ -859,7 +1308,8 @@ private:
       sleep_deadline_ms_ = 0;
       state_.sleep_remaining_sec = 0;
       engine_.stop();
-      engine_.set_volume(static_cast<float>(state_.settings.audio.volume));
+      sync_background_service(false);
+      apply_engine_volume();
       show_toast("Sleep timer stopped playback");
       return;
     }
@@ -868,7 +1318,11 @@ private:
       state_.sleep_remaining_sec = rem_sec;
       if (state_.settings.audio.sleep_fade_out && rem_sec <= 30) {
         const double factor = static_cast<double>(rem_sec) / 30.0;
-        engine_.set_volume(static_cast<float>(state_.settings.audio.volume * factor));
+        const bool use_system =
+            state_.system_volume_supported &&
+            state_.settings.audio.volume_mode == VolumeControlMode::system;
+        const double base = use_system ? 1.0 : state_.settings.audio.volume;
+        engine_.set_volume(static_cast<float>(base * factor));
       }
       dirty_ = true;
     }
@@ -880,6 +1334,27 @@ private:
       state_.tts_speaking = speaking;
       engine_.set_ducking(speaking, static_cast<float>(state_.settings.tts.duck_ratio));
       dirty_ = true;
+    }
+  }
+
+  void tick_toast_and_system_volume(std::int64_t now_ms) {
+    if (toast_expires_ms_ > 0 && now_ms >= toast_expires_ms_) {
+      toast_expires_ms_ = 0;
+      if (!state_.toast_message.empty()) {
+        state_.toast_message.clear();
+        dirty_ = true;
+      }
+    }
+    if (state_.system_volume_supported &&
+        state_.settings.audio.volume_mode == VolumeControlMode::system &&
+        state_.active_tab == NavTab::now_playing &&
+        (now_ms - last_sys_vol_poll_ms_) >= 1000) {
+      last_sys_vol_poll_ms_ = now_ms;
+      const double cur = platform::get_system_media_volume();
+      if (std::fabs(cur - state_.system_volume) > 0.015) {
+        state_.system_volume = cur;
+        dirty_ = true;
+      }
     }
   }
 
@@ -901,6 +1376,7 @@ private:
   ui::ViewState state_;
   ui::AppWindow window_;
   skiff::platform::dialogs::dialogs* dialogs_ = nullptr;
+  FileDialogPurpose file_dialog_purpose_ = FileDialogPurpose::playlist;
 
   audio::RadioEngine engine_;
   std::mutex dsp_mu_;
@@ -920,14 +1396,23 @@ private:
   std::mutex async_mu_;
   std::jthread directory_worker_;
   std::jthread llm_worker_;
+  std::jthread audio_id_worker_;
   std::optional<std::expected<std::vector<Station>, std::string>> pending_directory_;
   std::optional<std::expected<UniquenessDecision, std::string>> pending_llm_;
+  std::optional<AudioIdResult> pending_audio_id_;
 
   std::vector<TrackMeta> recent_tracks_;
   std::string last_track_announced_;
   std::int64_t last_check_ms_ = 0;
   std::int64_t last_ui_sync_ms_ = 0;
+  std::int64_t last_sys_vol_poll_ms_ = 0;
   std::int64_t sleep_deadline_ms_ = 0;
+  std::int64_t toast_expires_ms_ = 0;
+  std::int64_t settings_save_due_ms_ = 0;
+  bool bg_service_active_ = false;
+  std::string bg_last_station_;
+  std::string bg_last_track_;
+  bool clear_focus_requested_ = false;
   bool dirty_ = true;
 };
 

@@ -5,15 +5,25 @@ An Android-first, cross-platform internet radio player written in pure **C++26 m
 
 Licensed strictly under **AGPL-3.0-only**. Zero ads, zero telemetry, zero tracking.
 
+## What's New in v0.2.0
+
+- **Expanded International Starter Library** — 27 live-verified stations across 10+ countries (France, Switzerland, United Kingdom, Germany, Netherlands, Norway, Japan, Canada, Australia, United States), organized into 5 balanced folders: `Favorites`, `Electronic & Chill`, `Jazz & Classical`, `Indie & Eclectic`, and `News & World`.
+- **Live Audio Identification API** — Identify the currently playing track in real time by sending captured stream PCM (WAV PCM16 + Base64) to AudD, AcoustID, or a custom Shazam-compatible HTTP endpoint, with optional auto-identify on unknown audio.
+- **Embedded `llama.cpp` Android APK & Local AI Profiles** — A dedicated `arm64-v8a-llama` Android APK variant embeds `llama.cpp` for on-device GGUF CPU inference alongside `local_server` (Ollama / llama.cpp HTTP), `embedded_llama`, and deterministic `low_ram_compat` profiles.
+- **iOS CI Build Pipeline** — GitHub Actions CI now includes an iOS build workflow alongside Android, Linux, Windows, macOS, and Web targets.
+- **Background Playback, Hardware Media Volume & Reliability Fixes** — Foreground/lock-screen playback wake support, configurable hardware system vs. in-app volume control, custom sleep timer, reliable HTTP `Host` header formatting across redirects, live Radio Browser directory mirrors, and instant stream-gain mute/volume response.
+
 ## Highlights
 
 - **Pure C++26 Module Architecture** — Built from one portable C++26 source tree using `import std;`, `#embed` fonts, CMake platform overlays (no `#if` platform spaghetti in shared modules), and zero Java/Kotlin/Gradle/Rust/Electron toolchains.
-- **Android-First Material Design 3 UI** — Clean-room Material Design 3 interface with an OKLab tonal palette generator (8 seed presets, 4 palette styles, Dark/Light modes), responsive mobile bottom navigation bar (`< 720dp`) / desktop-tablet navigation rail (`>= 720dp`), persistent mini-player bar, and live 24-bar audio spectrum visualizer.
+- **Android-First Material Design 3 UI** — Clean-room Material Design 3 interface with an OKLab tonal palette generator (8 seed presets, 4 palette styles, Dark/Light modes), responsive mobile bottom navigation bar (`< 720dp`) / desktop-tablet navigation rail (`>= 720dp`), persistent mini-player bar, live 24-bar audio spectrum visualizer, and background playback with system or app volume control and custom sleep timer.
+- **Curated Global Radio Library & Live Directory** — Ships with 27 verified international stations grouped across 5 folders (`Favorites`, `Electronic & Chill`, `Jazz & Classical`, `Indie & Eclectic`, `News & World`), plus mirror-resilient `radio-browser.info` search & discovery (`all.api.radio-browser.info`, `de1`, `de2`, `fi1`) with Country/Language/Tag filters.
+- **Live Audio Identification (`pradio.audio_id`)** — Captures the latest seconds of decoded stream audio at 16 kHz mono, encodes a compact RIFF/WAVE PCM16 clip, Base64-encodes it, and queries AudD, AcoustID, or any Shazam-compatible endpoint to resolve unknown tracks without interrupting playback.
 - **Algorithmic Audio Uniqueness & Acoustic Fingerprinting** — Real-time pure-C++26 DSP pipeline (8 kHz anti-aliased downsampler, 1024-point radix-2 FFT, 33 log-spaced Bark bands, Haitsma-Kalker 32-bit differential sub-fingerprints, Wang/Shazam constellation peak-pair landmarks, autocorrelation jingle/loop detection, and normalized ICY `StreamTitle` fuzzy matching) backed by a compact persistent fingerprint vault.
-- **Optional OpenAI & Anthropic-Compatible LLM Agent** — Connect any OpenAI-compatible (`/v1/chat/completions` — OpenAI, OpenRouter, Ollama, llama.cpp, vLLM, Groq, DeepSeek) or Anthropic-compatible (`/v1/messages`) model to periodically evaluate whether the current audio is genuinely novel vs. a repeat, ad break, or jingle, and recommend the best unique candidate station. Runs in `Off`, `Algorithmic`, `LLM`, or `Hybrid` mode with configurable rate limits, budgets, and custom system prompts.
+- **Flexible LLM Agent: Cloud, Local Server, Embedded GGUF & Low-RAM Compat** — Connect any OpenAI-compatible (`/v1/chat/completions` — OpenAI, OpenRouter, Ollama, llama.cpp, vLLM, Groq, DeepSeek) or Anthropic-compatible (`/v1/messages`) model, pair with the `arm64-v8a-llama` Android APK for built-in `llama.cpp` GGUF inference, or select `LocalAiProfile::low_ram_compat` for zero-overhead deterministic acoustic verdicts on memory-constrained devices. Runs in `Off`, `Algorithmic`, `LLM`, or `Hybrid` mode with configurable rate limits and budgets.
 - **Favorites Folders & Smart Auto-Switch** — Organize favorites into folders, pick an active Smart Switch folder, run a lightweight background prober (ICY metadata peek + configurable N-second acoustic peek or Data Saver mode) without interrupting playback, and automatically switch to a station playing unique audio with cooldown, hysteresis, anti-flip-flop banning, manual "Mark as Heard", and "Pin Track" overrides.
 - **Cross-Platform Speech Announcer (TTS)** — Optionally announces station names and/or track titles with customizable templates (`{station}`, `{track}`, `{artist}`, `{title}`, `{folder}`), debounce, quiet hours, and smooth radio volume ducking. Pure C++ backends: Android JNI `TextToSpeech` (zero Java), Linux Speech Dispatcher SSIP socket + `spd-say`/`espeak-ng`, Windows SAPI5 COM, macOS `say`, Web `window.speechSynthesis`, plus optional OpenAI-compatible `/v1/audio/speech` remote TTS mixed directly into the SDL3 audio stream.
-- **Complete Internet Radio Feature Set** — Mirror-resilient `radio-browser.info` search & discovery (Top Voted, Top Clicked, Country/Language/Tag filters), custom stream URLs, M3U/M3U8/PLS playlist import & export, live HLS with an embedded pure-C++26 MPEG-TS demuxer, ICY metadata (`Icy-MetaData: 1`, `icy-metaint`, `StreamTitle`), sleep timer with fade-out, and wide codec support (MP3, AAC/HE-AAC, Ogg Opus, Ogg Vorbis, FLAC).
+- **Complete Internet Radio Feature Set** — Custom stream URLs, M3U/M3U8/PLS playlist import & export, live HLS with an embedded pure-C++26 MPEG-TS demuxer, ICY metadata (`Icy-MetaData: 1`, `icy-metaint`, `StreamTitle`), sleep timer with fade-out, and wide codec support (MP3, AAC/HE-AAC, Ogg Opus, Ogg Vorbis, FLAC).
 
 ## Architecture
 
@@ -22,7 +32,7 @@ flowchart LR
   entry["main_desktop.cc · main_android.cc · main_web.cc"] --> app["pradio_app<br/>controller · program"]
   app --> ui["pradio_ui<br/>Material 3 over skiff / Skia / DOM"]
   app --> audio["pradio_audio<br/>SDL3 engine · codecs · prober · autoswitch · TTS"]
-  audio --> net["pradio_net<br/>OpenSSL HTTP/ICY · directory · LLM agent"]
+  audio --> net["pradio_net<br/>OpenSSL HTTP/ICY · audio_id · directory · LLM agent · local_llm"]
   net --> core["pradio_core<br/>model · knot JSON · config · OKLab theme · playlist/HLS/TS · DSP · fingerprint vault"]
 ```
 
@@ -34,12 +44,13 @@ All heavy cross-compilation and packaging is offloaded to GitHub Actions workflo
 
 | Platform | Architectures | Rendering / Audio / AAC | Workflow |
 | --- | --- | --- | --- |
-| **Android** | `arm64-v8a`, `armeabi-v7a`, `x86_64` | SDL3 NativeActivity + Skia GLES / AAudio / `AMediaCodec` (`libmediandk`) / JNI TTS, zero Java/Gradle (`minimal-android-ndk` + `sdl-native-dex`) | `.github/workflows/android.yml` |
+| **Android** | `arm64-v8a`, `armeabi-v7a`, `x86_64` (+ `arm64-v8a-llama` variant) | SDL3 NativeActivity + Skia GLES / AAudio / `AMediaCodec` (`libmediandk`) / JNI TTS, zero Java/Gradle (`minimal-android-ndk` + `sdl-native-dex`); `arm64-v8a-llama` embeds `llama.cpp` for GGUF CPU inference | `.github/workflows/android.yml` |
+| **iOS** | `arm64` | SDL3 + Skia / CoreAudio / `AudioToolbox` / `say` CI build pipeline | `.github/workflows/ios.yml` |
 | **Linux** | `x86_64`, `arm64` | SDL3 X11/Wayland + Skia / PipeWire-Pulse-ALSA / `FAAD2` / Speech Dispatcher SSIP | `.github/workflows/desktop.yml` |
 | **Windows** | `x86_64`, `arm64` | SDL3 + Skia / WASAPI / Media Foundation / SAPI5 (`llvm-mingw` clang 23) | `.github/workflows/windows.yml` |
 | **macOS** | `arm64`, `x86_64` | SDL3 + Skia / CoreAudio / `AudioToolbox` / `say` (Homebrew LLVM 23) | `.github/workflows/macos.yml` |
 | **Web** | `wasm32` | `skiff::browser` DOM mirror / HTML5 Audio + WebAudio / `speechSynthesis` (Emscripten 6.0.13 + GitHub Pages) | `.github/workflows/web.yml` |
-| **Checks & Tests** | Linux `x86_64` | SPDX + English-only tidy checks, 10 offline C++26 CTest suites, APK packager unit tests | `.github/workflows/check.yml` |
+| **Checks & Tests** | Linux `x86_64` | SPDX + English-only tidy checks, 14 offline C++26 CTest suites, APK packager unit tests | `.github/workflows/check.yml` |
 
 ## Building Locally
 
@@ -68,7 +79,7 @@ Progressive Radio is licensed under **`AGPL-3.0-only`** (`LICENSE`). Every bundl
 
 | Component | License | Role |
 | --- | --- | --- |
-| `progressive-radio` | `AGPL-3.0-only` | Application, DSP, fingerprinting, LLM agent, TTS, UI, build scripts |
+| `progressive-radio` | `AGPL-3.0-only` | Application, DSP, fingerprinting, Audio ID, LLM agent, TTS, UI, build scripts |
 | `skiff`, `skiff-widgets`, `skiff-framework`, `knot`, `alef` | `AGPL-3.0-only` | Scene graph, widgets, platform window/browser host, C++26 JSON, Unicode |
 | `splice` | `GPL-3.0-only` | Transitive utility dependency of `skiff` (compatible under AGPLv3 §13) |
 | `cmake-everywhere` | `MIT` | CMake dependency provider |
@@ -77,6 +88,7 @@ Progressive Radio is licensed under **`AGPL-3.0-only`** (`LICENSE`). Every bundl
 | `minimp3` | `CC0-1.0` | MP3 streaming decoder |
 | `Opus`, `Vorbis`, `Ogg`, `FLAC` | `BSD-3-Clause` | Ogg Opus, Ogg Vorbis, and FLAC streaming decoders |
 | `FAAD2` (Linux fallback) | `GPL-2.0-or-later` | AAC / HE-AAC decoding on Linux (upgradable to GPLv3/AGPLv3) |
+| `llama.cpp` (optional, `arm64-v8a-llama` APK) | `MIT` | Embedded on-device GGUF CPU inference for `LocalAiProfile::embedded_llama` |
 | `Open Sans` (`fonts/`) | `SIL OFL 1.1` | Embedded UI typography (`#embed`) |
 
 ## Credits

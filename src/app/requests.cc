@@ -23,6 +23,34 @@ struct ToggleMute {};
 struct SetVolume {
   double volume = 0.85;
 };
+struct SetVolumeMode {
+  VolumeControlMode mode = VolumeControlMode::system;
+};
+struct ToggleFolderForm {
+  bool show_new_folder = false;
+  bool show_add_station = false;
+};
+struct ToggleCustomSleepForm {
+  bool show = false;
+};
+struct SetCustomSleepTimer {
+  std::string minutes_text;
+};
+struct AdjustSleepTimer {
+  std::int32_t delta_minutes = 5;
+};
+struct IdentifyCurrentTrack {};
+struct UpdateAudioIdConfig {
+  AudioIdConfig config;
+};
+struct ApplyLocalAiProfile {
+  LocalAiProfile profile = LocalAiProfile::off;
+};
+struct PickLocalModelDialog {};
+struct SaveSettingsNow {};
+struct ResetSettingsSection {
+  std::int32_t section = 0;
+};
 
 struct SelectTab {
   NavTab tab = NavTab::now_playing;
@@ -151,6 +179,17 @@ using Request = std::variant<
     req::StopPlayback,
     req::ToggleMute,
     req::SetVolume,
+    req::SetVolumeMode,
+    req::ToggleFolderForm,
+    req::ToggleCustomSleepForm,
+    req::SetCustomSleepTimer,
+    req::AdjustSleepTimer,
+    req::IdentifyCurrentTrack,
+    req::UpdateAudioIdConfig,
+    req::ApplyLocalAiProfile,
+    req::PickLocalModelDialog,
+    req::SaveSettingsNow,
+    req::ResetSettingsSection,
     req::SelectTab,
     req::SelectFolder,
     req::CreateFolder,

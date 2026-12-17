@@ -31,8 +31,8 @@ public:
                   app::req::PlayDirectStation{.station = st, .add_to_active_folder = false},
                   "Play",
                   p.accent,
-                  p.accent_soft,
-                  p.window_bg,
+                  p.accent_hover,
+                  p.on_accent,
                   icons::play(),
                   36.0f,
                   16.0f),
@@ -48,14 +48,14 @@ public:
     this->setHorizontal();
     this->setGap(10.0f);
     fStack.crossAlign = skiff::scene::align::kMiddle;
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {12.0f, 14.0f, 12.0f, 14.0f},
-        .cornerRadius = 14.0f,
-        .background = p.card_bg,
-        .border = skiff::scene::Border{p.divider, 1.0f},
-    });
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {12.0f, 14.0f, 12.0f, 14.0f};
+    spec.cornerRadius = 14.0f;
+    spec.background = p.card_bg;
+    spec.border = skiff::scene::Border{p.divider, 1.0f};
+    this->apply(spec);
   }
 
   void forEachChild(auto&& f) {
@@ -70,7 +70,10 @@ private:
         : t(std::move(title), metrics::kFontBody, p.text_primary, true, true),
           d(std::move(detail), metrics::kFontCaption, p.text_secondary, false, true) {
       this->setGap(3.0f);
-      this->apply({.autoSize = skiff::scene::axes::kY, .grow = skiff::scene::axes::kX});
+      skiff::scene::Spec spec;
+      spec.autoSize = skiff::scene::axes::kY;
+      spec.grow = skiff::scene::axes::kX;
+      this->apply(spec);
     }
     TextLabel t;
     TextLabel d;
@@ -88,7 +91,7 @@ class ExplorePage : public skiff::nodes::Stack {
 public:
   ExplorePage(app::RequestQueue* queue, const ViewState& v)
       : heading_("Explore Stations", metrics::kFontTitle, v.paints.text_primary, true, true),
-        subtitle_("Community directory via radio-browser.info mirrors",
+        subtitle_("Community station directory via radio-browser.info mirrors",
                   metrics::kFontCaption,
                   v.paints.text_secondary,
                   false,
@@ -103,21 +106,41 @@ public:
                      false,
                      false) {
     this->setGap(metrics::kSpaceMd);
-    this->apply({
-        .fillX = true,
-        .autoSize = skiff::scene::axes::kY,
-        .padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd},
-    });
+    skiff::scene::Spec page_spec;
+    page_spec.fillX = true;
+    page_spec.autoSize = skiff::scene::axes::kY;
+    page_spec.padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd};
+    this->apply(page_spec);
 
     chips_row_.setHorizontal();
     chips_row_.setGap(8.0f);
     chips_row_.fStack.wrap = true;
-    chips_row_.apply({.fillX = true, .autoSize = skiff::scene::axes::kY});
+    skiff::scene::Spec chips_spec;
+    chips_spec.fillX = true;
+    chips_spec.autoSize = skiff::scene::axes::kY;
+    chips_row_.apply(chips_spec);
 
-    chips_.emplace_back(queue, app::req::LoadTopVoted{}, "Top Voted", v.paints.accent, v.paints.accent_soft,
-                        v.paints.window_bg, icons::heart(), 36.0f, 16.0f);
-    chips_.emplace_back(queue, app::req::LoadTopClicked{}, "Trending", v.paints.button_bg, v.paints.button_hover,
-                        v.paints.text_primary, icons::explore(), 36.0f, 16.0f);
+    const bool is_topvote =
+        (v.active_explore_filter.empty() || v.active_explore_filter == "topvote");
+    const bool is_trending = (v.active_explore_filter == "topclick");
+    chips_.emplace_back(queue,
+                        app::req::LoadTopVoted{},
+                        "Top Voted",
+                        is_topvote ? v.paints.accent : v.paints.button_bg,
+                        is_topvote ? v.paints.accent_hover : v.paints.button_hover,
+                        is_topvote ? v.paints.on_accent : v.paints.text_primary,
+                        icons::heart(),
+                        36.0f,
+                        16.0f);
+    chips_.emplace_back(queue,
+                        app::req::LoadTopClicked{},
+                        "Trending",
+                        is_trending ? v.paints.accent : v.paints.button_bg,
+                        is_trending ? v.paints.accent_hover : v.paints.button_hover,
+                        is_trending ? v.paints.on_accent : v.paints.text_primary,
+                        icons::explore(),
+                        36.0f,
+                        16.0f);
 
     constexpr std::array<std::string_view, 7> kTags = {
         "electronic", "jazz", "ambient", "classical", "rock", "lofi", "news",
@@ -128,8 +151,8 @@ public:
                           app::req::SearchDirectory{.query = v.explore_query, .tag = std::string(tag), .country = {}},
                           std::string(tag),
                           active ? v.paints.accent_soft : v.paints.card_elevated,
-                          v.paints.button_hover,
-                          v.paints.text_primary,
+                          active ? v.paints.accent_soft : v.paints.button_hover,
+                          active ? v.paints.on_accent_soft : v.paints.text_primary,
                           std::nullopt,
                           36.0f,
                           16.0f);

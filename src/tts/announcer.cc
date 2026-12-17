@@ -169,7 +169,7 @@ class Announcer {
     // collapsed into the station announcement.
     last_was_station_ = true;
     if (should_emit(text, now_ms)) {
-      dispatch_speech(text, now_ms);
+      (void)dispatch_speech(text, now_ms);
     }
   }
 
@@ -192,16 +192,16 @@ class Announcer {
     }
     last_non_station_text_ = text;
     if (should_emit(text, now_ms)) {
-      dispatch_speech(text, now_ms);
+      (void)dispatch_speech(text, now_ms);
     }
   }
 
-  void speak_now(std::string_view text, std::int64_t now_ms) {
+  bool speak_now(std::string_view text, std::int64_t now_ms) {
     const std::string cleaned = detail::collapse_whitespace(text);
     if (cleaned.empty()) {
-      return;
+      return false;
     }
-    dispatch_speech(cleaned, now_ms);
+    return dispatch_speech(cleaned, now_ms);
   }
 
   void stop() {
@@ -259,7 +259,7 @@ class Announcer {
     return true;
   }
 
-  void dispatch_speech(const std::string& text, std::int64_t now_ms) {
+  bool dispatch_speech(const std::string& text, std::int64_t now_ms) {
     const double est_sec = estimate_duration_sec(text);
     const std::int64_t est_ms = static_cast<std::int64_t>(est_sec * 1000.0);
 
@@ -289,6 +289,7 @@ class Announcer {
       speaking_ = true;
       speaking_until_ms_ = now_ms + est_ms;
     }
+    return spoke;
   }
 
   TtsConfig cfg_{};

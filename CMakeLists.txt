@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.1.1 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.2.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -114,6 +114,7 @@ endif()
 option(PRADIO_FAAD2 "Decode AAC through FAAD2 on Linux desktop builds"
   ${pradio_faad2_default})
 option(PRADIO_AUDIO_DEVICE "Enable SDL audio output" ${PRADIO_UI})
+option(PRADIO_ENABLE_LLAMA_CPP "Bundle llama.cpp for on-device GGUF inference" OFF)
 
 # Full BMIs outside a release build. There a view is not inline, and a
 # reduced BMI leaves out the definition of a function that is not inline --
@@ -141,8 +142,14 @@ set(pradio_std_flags
 
 # macOS OpenSSL and cross-arch overrides must be declared before the first
 # find_package(), which loads cmake-everywhere's built-in port registry.
+# iOS also uses Apple frameworks and needs its own cross-compilation port
+# setup rather than the macOS host OpenSSL target.
 if(APPLE AND NOT PRADIO_BROWSER)
-  include(cmake/openssl-macos.cmake)
+  if(IOS)
+    include(cmake/ios.cmake)
+  else()
+    include(cmake/openssl-macos.cmake)
+  endif()
 endif()
 
 # splice, said before alef, knot and skiff: they ask for splice too, and the
@@ -256,7 +263,7 @@ elseif(UNIX AND NOT APPLE)
   set(PRADIO_PLATFORM_SUFFIX freedesktop)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   set(PRADIO_PLATFORM_SUFFIX windows)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR IOS)
   set(PRADIO_PLATFORM_SUFFIX macos)
 else()
   set(PRADIO_PLATFORM_SUFFIX "")
@@ -315,10 +322,24 @@ pradio_overlay_source(src/net.cc pradio_net_source)
 add_library(pradio_net STATIC)
 target_sources(pradio_net PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES ${pradio_net_trust} ${pradio_net_source}
-        src/stream.cc src/directory.cc src/agent.cc)
+        src/stream.cc src/directory.cc src/audio_id.cc
+        src/local_llm.cc src/agent.cc)
+# The optional embedded llama.cpp bridge is plain C++ (not a module unit),
+# so it is compiled without module scanning even though it belongs to the
+# module-bearing pradio_net target.
+target_sources(pradio_net PRIVATE src/local_llm_impl.cc)
+set_source_files_properties(src/local_llm_impl.cc PROPERTIES
+  CXX_SCAN_FOR_MODULES OFF)
 target_compile_features(pradio_net PUBLIC cxx_std_26)
 target_compile_options(pradio_net PUBLIC ${pradio_std_flags})
 target_link_libraries(pradio_net PUBLIC pradio_core)
+if(PRADIO_ENABLE_LLAMA_CPP)
+  include(cmake/llama.cmake)
+  target_link_libraries(pradio_net PRIVATE llama)
+  target_compile_definitions(pradio_net PRIVATE PRADIO_HAVE_LLAMA_CPP=1)
+  set_source_files_properties(src/local_llm_impl.cc PROPERTIES
+    COMPILE_DEFINITIONS "PRADIO_HAVE_LLAMA_CPP=1")
+endif()
 if(NOT PRADIO_BROWSER AND NOT WIN32)
   target_link_libraries(pradio_net PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 endif()
@@ -331,6 +352,11 @@ endif()
 pradio_overlay_source(src/audio/decoder_aac.cc pradio_audio_aac)
 pradio_overlay_source(src/audio/engine.cc pradio_audio_engine)
 pradio_overlay_source(src/tts/backend.cc pradio_audio_tts)
+if(IOS)
+  # iOS sandboxes executables and has no /usr/bin/say; use the portable
+  # fallback TTS backend instead of the macOS posix_spawn overlay.
+  set(pradio_audio_tts "src/tts/backend.cc")
+endif()
 
 add_library(pradio_audio STATIC)
 target_sources(pradio_audio PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
@@ -354,6 +380,9 @@ if(ANDROID)
 elseif(APPLE)
   target_link_libraries(pradio_audio PUBLIC
     "-framework AudioToolbox" "-framework CoreFoundation")
+  if(IOS AND TARGET pradio_ios_frameworks)
+    target_link_libraries(pradio_audio PUBLIC pradio_ios_frameworks)
+  endif()
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   target_link_libraries(pradio_audio PUBLIC
     ws2_32 crypt32 ole32 mfplat mfuuid sapi wmcodecdspuuid advapi32 user32 bcrypt)

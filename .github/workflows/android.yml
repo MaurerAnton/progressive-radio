@@ -61,6 +61,7 @@ jobs:
             -DCME_BUILD_MACHINE_CXX_COMPILER=clang++-23 \
             -DCME_BUILD_MACHINE_CXX_FLAGS='-stdlib=libc++ -fno-experimental-new-constant-interpreter' \
             -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)" \
+            -DPRADIO_ENABLE_LLAMA_CPP=OFF \
             -DPRADIO_TESTS=OFF
       - name: Build
         run: cmake --build build-android --target progressive-radio -- -k 0
@@ -119,6 +120,102 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: progressive-radio-${{ matrix.abi }}-debug
+          path: |
+            build-android/apk/debug/progressive-radio-test-signed.apk
+            build-android/apk/debug/progressive-radio-unsigned.apk
+            build-android/libprogressive-radio.so
+          if-no-files-found: error
+
+  apk-llama:
+    name: apk-llama (arm64-v8a, embedded llama.cpp)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    concurrency:
+      group: android-${{ github.ref }}-arm64-v8a-llama
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/desktop-setup
+      - uses: ./.github/actions/android-setup
+        with:
+          abi: arm64-v8a
+      - uses: actions/cache@v4
+        with:
+          path: build-android
+          key: android-arm64-v8a-llama-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'android/abis.json', '.github/workflows/android.yml') }}
+      - name: Configure
+        run: |
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_C_FLAGS_DEBUG='-O3 -g0' \
+            -DCMAKE_TOOLCHAIN_FILE="$HOME/.cache/pradio-android-arm64-v8a/cmake/target.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-28 \
+            -DPRADIO_ANDROID_SDL_DEX_DIR="$HOME/pradio-tools/sdl-dex/build-scripts/native-activity/dex" \
+            -DCME_BUILD_MACHINE_CXX_COMPILER=clang++-23 \
+            -DCME_BUILD_MACHINE_CXX_FLAGS='-stdlib=libc++ -fno-experimental-new-constant-interpreter' \
+            -DPRADIO_REVISION="$(git rev-parse --short=12 HEAD)" \
+            -DPRADIO_ENABLE_LLAMA_CPP=ON \
+            -DPRADIO_ANDROID_APK_FLAVOR=llama \
+            -DPRADIO_TESTS=OFF
+      - name: Build
+        run: cmake --build build-android --target progressive-radio -- -k 0
+      - name: Nothing packaged before
+        run: |
+          rm -f build-android/progressive-radio-*-arm64-v8a-llama.apk \
+                build-android/progressive-radio-*-arm64-v8a-llama-unsigned.apk
+          rm -rf build-android/apk
+      - name: Package APKs (stripped + debug, signed + unsigned)
+        run: cmake --build build-android --target progressive-radio-apk-out -- -k 0
+      - name: Verify APK contents, alignment, manifest and signature
+        run: |
+          set -euo pipefail
+          signed="$(ls build-android/progressive-radio-*-arm64-v8a-llama.apk | head -1)"
+          unsigned="$(ls build-android/progressive-radio-*-arm64-v8a-llama-unsigned.apk | head -1)"
+          debug_signed="build-android/apk/debug/progressive-radio-test-signed.apk"
+          debug_unsigned="build-android/apk/debug/progressive-radio-unsigned.apk"
+          test -f "$signed"
+          test -f "$unsigned"
+          test -f "$debug_signed"
+          test -f "$debug_unsigned"
+          echo "== signed stripped APK: $signed =="
+          unzip -l "$signed"
+          zipalign -c 4 "$signed"
+          zipalign -c 4 "$unsigned"
+          zipalign -c 4 "$debug_signed"
+          zipalign -c 4 "$debug_unsigned"
+          java -jar "$HOME/.cache/pradio-android-arm64-v8a/tools/apksigner.jar" verify \
+            --min-sdk-version 28 "$signed"
+          java -jar "$HOME/.cache/pradio-android-arm64-v8a/tools/apksigner.jar" verify \
+            --min-sdk-version 28 "$debug_signed"
+          dexdump -f "$signed" >/dev/null 2>&1 || unzip -p "$signed" classes.dex | head -c 4
+          # Verify debuggable differs between variants.
+          aapt2 dump xmltree --file AndroidManifest.xml "$signed" > /tmp/manifest-stripped.txt
+          aapt2 dump xmltree --file AndroidManifest.xml "$debug_signed" > /tmp/manifest-debug.txt
+          grep -q "org.progressiveradio.app" /tmp/manifest-stripped.txt
+          grep -q "progressive-radio" /tmp/manifest-stripped.txt
+          ! grep -q "android:debuggable" /tmp/manifest-stripped.txt
+          grep -q "android:debuggable" /tmp/manifest-debug.txt
+          # Guard against linking Bionic API 28+ iconv (loops forever on NUL bytes in SDL_iconv_string).
+          if readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -qE '\biconv(_open|_close)?(@|[[:space:]]|$)'; then
+            echo "::error::libprogressive-radio.so must not import Bionic iconv" >&2
+            readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -E '\biconv(_open|_close)?(@|[[:space:]]|$)' >&2
+            exit 1
+          fi
+          python3 test/android_apk_test.py
+      - name: Upload signed stripped APK (llama flavor)
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-arm64-v8a-llama-apk
+          path: |
+            build-android/progressive-radio-*-arm64-v8a-llama.apk
+            build-android/progressive-radio-*-arm64-v8a-llama-unsigned.apk
+          if-no-files-found: error
+      - name: Upload debug APK and library (llama flavor)
+        uses: actions/upload-artifact@v4
+        with:
+          name: progressive-radio-arm64-v8a-llama-debug
           path: |
             build-android/apk/debug/progressive-radio-test-signed.apk
             build-android/apk/debug/progressive-radio-unsigned.apk
