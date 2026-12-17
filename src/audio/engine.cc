@@ -22,7 +22,7 @@ using PcmTapFn = void (*)(std::span<const float> interleaved, std::int32_t sampl
 using MetaCallbackFn = void (*)(const TrackMeta& meta, void* user);
 using StateCallbackFn = void (*)(PlaybackState state, std::string_view detail, void* user);
 
-namespace {
+namespace detail {
 
 // 15 ms linear fade-in at 48 kHz to prevent clicks/pops at stream start, station
 // switches, reconnects, and sample-rate/channel transitions.
@@ -34,10 +34,6 @@ struct Point2D {
   float l = 0.0f;
   float r = 0.0f;
 };
-
-}  // namespace
-
-namespace detail {
 
 inline constexpr const char* kUserAgent =
     "ProgressiveRadio/0.1 (+https://github.com/MaurerAnton/progressive-radio)";

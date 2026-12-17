@@ -210,7 +210,7 @@ jobs:
           # Link the complete iOS 15 arm64 executable with Apple Clang and
           # Homebrew LLVM 23 static libc++ (no /opt/homebrew runtime dylibs).
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
-            -isysroot "$sdk" -nostdlib++ \
+            -isysroot "$sdk" -fobjc-arc -nostdlib++ \
             -o "$app/progressive-radio" \
             "$root/app_ios.o" \
             "$bridge_a" "$audio_a" "$net_a" "$core_a" \
@@ -218,6 +218,7 @@ jobs:
             "${std_objs[@]}" \
             "$libcxx_prefix/lib/libc++.a" \
             "$libcxx_prefix/lib/libc++abi.a" \
+            -lobjc \
             -framework UIKit \
             -framework Foundation \
             -framework AVFoundation \
@@ -231,6 +232,12 @@ jobs:
 
           cp build-ios/ios/Info.plist "$app/Info.plist"
           printf 'APPL????' > "$app/PkgInfo"
+          if [ -f android/icon-source.png ]; then
+            sips -z 120 120 android/icon-source.png --out "$app/AppIcon120.png" >/dev/null
+            sips -z 152 152 android/icon-source.png --out "$app/AppIcon152.png" >/dev/null
+            sips -z 167 167 android/icon-source.png --out "$app/AppIcon167.png" >/dev/null
+            sips -z 180 180 android/icon-source.png --out "$app/AppIcon180.png" >/dev/null
+          fi
           cp LICENSE "$app/Resources/LICENSE"
           cp fonts/OFL "$app/Resources/OFL" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \

@@ -450,10 +450,12 @@ if(PRADIO_UI)
     "_(android|web|wasi|freedesktop|windows|macos)(_(android|web|wasi|freedesktop|windows|macos))*\\.cc$")
   foreach(source IN LISTS pradio_platform_all)
     get_filename_component(source_name "${source}" NAME)
-    # trust belongs to pradio_net; runtime_android is linked into the
-    # Android program target, not the UI module library.
+    # trust belongs to pradio_net; runtime_android and playback_service_android
+    # are plain JNI translation units linked directly into the Android program
+    # target, not C++26 module units in pradio_ui.
     if(source_name MATCHES "^trust(_|\\.cc$)" OR
-       source_name STREQUAL "runtime_android.cc")
+       source_name STREQUAL "runtime_android.cc" OR
+       source_name STREQUAL "playback_service_android.cc")
       continue()
     endif()
     if(source_name MATCHES "${pradio_platform_overlay_regex}")

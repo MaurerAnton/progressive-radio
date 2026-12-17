@@ -298,8 +298,29 @@ file(WRITE "${PRADIO_IOS_INFO_PLIST}" "<?xml version=\"1.0\" encoding=\"UTF-8\"?
   <key>CFBundleName</key><string>Progressive Radio</string>
   <key>CFBundleDisplayName</key><string>Progressive Radio</string>
   <key>CFBundleIdentifier</key><string>${PRADIO_IOS_BUNDLE_ID}</string>
-  <key>CFBundleIconName</key><string>AppIcon</string>
-  <key>CFBundleVersion</key><string>${PRADIO_VERSION_SAID}</string>
+  <key>CFBundleIcons</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key>
+      <array>
+        <string>AppIcon180.png</string>
+        <string>AppIcon120.png</string>
+      </array>
+    </dict>
+  </dict>
+  <key>CFBundleIcons~ipad</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key>
+      <array>
+        <string>AppIcon167.png</string>
+        <string>AppIcon152.png</string>
+      </array>
+    </dict>
+  </dict>
+  <key>CFBundleVersion</key><string>${PROJECT_VERSION}</string>
   <key>CFBundleShortVersionString</key><string>${PROJECT_VERSION}</string>
   <key>CFBundleExecutable</key><string>${PRADIO_IOS_EXECUTABLE}</string>
   <key>CFBundlePackageType</key><string>APPL</string>

@@ -240,6 +240,11 @@ jobject& media_session_global() {
   return session;
 }
 
+bool& service_running() {
+  static bool running = false;
+  return running;
+}
+
 void ensure_wake_lock(JNIEnv* env, jobject activity, bool acquire) {
   if (env == nullptr || activity == nullptr) {
     return;
@@ -1035,12 +1040,22 @@ void set_background_playback_active(bool playing,
     jobject audio_manager = get_system_service(env, activity, "audio");
     request_audio_focus(env, audio_manager);
     update_media_session(env, activity, true, station_name, track_title);
-    if (!start_playback_service(env, activity, station_name, track_title)) {
+    if (!service_running()) {
+      if (start_playback_service(env, activity, station_name, track_title)) {
+        service_running() = true;
+      } else {
+        ensure_notification_channel(env, activity);
+        post_playback_notification(env, activity, station_name, track_title);
+      }
+    } else {
+      // Update the ongoing foreground service notification in-place without
+      // re-calling startForegroundService from background on track changes.
       ensure_notification_channel(env, activity);
       post_playback_notification(env, activity, station_name, track_title);
     }
   } else {
     stop_playback_service(env, activity);
+    service_running() = false;
     cancel_playback_notification(env, activity);
     update_media_session(env, activity, false, station_name, track_title);
     jobject audio_manager = get_system_service(env, activity, "audio");
