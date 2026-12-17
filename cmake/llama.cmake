@@ -65,14 +65,23 @@ endif()
 FetchContent_Declare(llama_cpp
   URL "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.2.0.tar.gz"
   URL_HASH "SHA256=37b7738ab4410424bc0534720c39b9cfd0157f2ee99f971b2428f512c386f895"
-  DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  PATCH_COMMAND "${CMAKE_COMMAND}" -P
+    "${CMAKE_CURRENT_LIST_DIR}/patches/llama-kpool-layout.cmake")
+
+# llama.cpp is a plain C++17 codebase: temporarily switch CMAKE_CXX_STANDARD
+# to 17 while configuring its subproject so Clang 23 does not apply C++26
+# constexpr unique_ptr rules to upstream sources, then restore C++26.
+set(_pradio_saved_cxx_standard "${CMAKE_CXX_STANDARD}")
+set(CMAKE_CXX_STANDARD 17)
 FetchContent_MakeAvailable(llama_cpp)
+set(CMAKE_CXX_STANDARD "${_pradio_saved_cxx_standard}")
 
 # llama.cpp and ggml targets are plain C/C++17 targets: never scan them for
 # C++26 modules or force the std module on them.
 foreach(target llama ggml ggml-base ggml-cpu)
   if(TARGET ${target})
     set_target_properties(${target} PROPERTIES
-      CXX_SCAN_FOR_MODULES OFF CXX_MODULE_STD OFF)
+      CXX_STANDARD 17 CXX_SCAN_FOR_MODULES OFF CXX_MODULE_STD OFF)
   endif()
 endforeach()

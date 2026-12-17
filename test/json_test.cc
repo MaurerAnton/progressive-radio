@@ -154,10 +154,10 @@ PRADIO_TEST(json, settings_backward_compatible_v011) {
 }
 
 PRADIO_TEST(json, v020_enum_string_conversions) {
-  EXPECT_EQ(to_string(LocalAiProfile::off), "off");
-  EXPECT_EQ(to_string(LocalAiProfile::embedded_llama), "embedded_llama");
-  EXPECT_EQ(to_string(LocalAiProfile::local_server), "local_server");
-  EXPECT_EQ(to_string(LocalAiProfile::low_ram_compat), "low_ram_compat");
+  EXPECT_EQ(std::string_view(to_string(LocalAiProfile::off)), "off");
+  EXPECT_EQ(std::string_view(to_string(LocalAiProfile::embedded_llama)), "embedded_llama");
+  EXPECT_EQ(std::string_view(to_string(LocalAiProfile::local_server)), "local_server");
+  EXPECT_EQ(std::string_view(to_string(LocalAiProfile::low_ram_compat)), "low_ram_compat");
   EXPECT_EQ(local_ai_profile_from_string("embedded_llama"), LocalAiProfile::embedded_llama);
   EXPECT_EQ(local_ai_profile_from_string("llama_cpp"), LocalAiProfile::embedded_llama);
   EXPECT_EQ(local_ai_profile_from_string("ollama"), LocalAiProfile::local_server);
@@ -165,18 +165,18 @@ PRADIO_TEST(json, v020_enum_string_conversions) {
   EXPECT_EQ(local_ai_profile_from_string("low-ram"), LocalAiProfile::low_ram_compat);
   EXPECT_EQ(local_ai_profile_from_string("unknown"), LocalAiProfile::off);
 
-  EXPECT_EQ(to_string(AudioIdProviderKind::off), "off");
-  EXPECT_EQ(to_string(AudioIdProviderKind::audd), "audd");
-  EXPECT_EQ(to_string(AudioIdProviderKind::acoustid), "acoustid");
-  EXPECT_EQ(to_string(AudioIdProviderKind::shazam_compatible), "shazam_compatible");
+  EXPECT_EQ(std::string_view(to_string(AudioIdProviderKind::off)), "off");
+  EXPECT_EQ(std::string_view(to_string(AudioIdProviderKind::audd)), "audd");
+  EXPECT_EQ(std::string_view(to_string(AudioIdProviderKind::acoustid)), "acoustid");
+  EXPECT_EQ(std::string_view(to_string(AudioIdProviderKind::shazam_compatible)), "shazam_compatible");
   EXPECT_EQ(audio_id_provider_kind_from_string("audd"), AudioIdProviderKind::audd);
   EXPECT_EQ(audio_id_provider_kind_from_string("acoustid"), AudioIdProviderKind::acoustid);
   EXPECT_EQ(audio_id_provider_kind_from_string("shazam"), AudioIdProviderKind::shazam_compatible);
   EXPECT_EQ(audio_id_provider_kind_from_string("custom"), AudioIdProviderKind::shazam_compatible);
   EXPECT_EQ(audio_id_provider_kind_from_string("none"), AudioIdProviderKind::off);
 
-  EXPECT_EQ(to_string(VolumeControlMode::system), "system");
-  EXPECT_EQ(to_string(VolumeControlMode::app), "app");
+  EXPECT_EQ(std::string_view(to_string(VolumeControlMode::system)), "system");
+  EXPECT_EQ(std::string_view(to_string(VolumeControlMode::app)), "app");
   EXPECT_EQ(volume_control_mode_from_string("system"), VolumeControlMode::system);
   EXPECT_EQ(volume_control_mode_from_string("app"), VolumeControlMode::app);
   EXPECT_EQ(volume_control_mode_from_string("software"), VolumeControlMode::app);

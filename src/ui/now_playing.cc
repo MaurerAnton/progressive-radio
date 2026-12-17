@@ -331,7 +331,9 @@ public:
     chips_row_.items = {&codec_chip_, &unique_chip_};
     transport_row_.items = {&play_stop_btn_, &next_unique_btn_, &mute_btn_};
     actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_};
-    vol_row_.items = {&vol_slider_, &vol_mode_btn_, &vol_down_btn_, &vol_up_btn_};
+    vol_row_.mode = &vol_mode_btn_;
+    vol_row_.down = &vol_down_btn_;
+    vol_row_.up = &vol_up_btn_;
     sleep_row_.items = {&sleep_off_btn_, &sleep_15_btn_, &sleep_30_btn_, &sleep_60_btn_,
                         &sleep_minus5_btn_, &sleep_plus5_btn_, &sleep_custom_btn_};
 
@@ -346,6 +348,7 @@ public:
     hero_card_.audio_id_note = &audio_id_note_;
 
     util_card_.label = &vol_label_;
+    util_card_.vol_slider = &vol_slider_;
     util_card_.vol_row = &vol_row_;
     util_card_.sleep_row = &sleep_row_;
   }
@@ -423,12 +426,10 @@ private:
     }
   };
   struct VolRow : public skiff::nodes::Stack {
-    VolumeSlider* slider = nullptr;
     ActionPill* mode = nullptr;
     ActionPill* down = nullptr;
     ActionPill* up = nullptr;
     void forEachChild(auto&& f) {
-      if (slider) f(*slider);
       if (mode) f(*mode);
       if (down) f(*down);
       if (up) f(*up);
@@ -458,10 +459,12 @@ private:
   };
   struct UtilCard : public skiff::nodes::Stack {
     TextLabel* label = nullptr;
+    VolumeSlider* vol_slider = nullptr;
     VolRow* vol_row = nullptr;
     ButtonsRow* sleep_row = nullptr;
     void forEachChild(auto&& f) {
       if (label) f(*label);
+      if (vol_slider) f(*vol_slider);
       if (vol_row) f(*vol_row);
       if (sleep_row) f(*sleep_row);
     }

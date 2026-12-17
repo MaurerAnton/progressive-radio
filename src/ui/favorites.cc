@@ -199,11 +199,8 @@ public:
     actions_spec.fillX = true;
     actions_spec.autoSize = skiff::scene::axes::kY;
     actions_row_.apply(actions_spec);
-    actions_row_.a = &set_switch_btn_;
-    actions_row_.b = &new_folder_btn_;
-    actions_row_.c = &add_stream_btn_;
-    actions_row_.d = &import_btn_;
-    actions_row_.e = &export_btn_;
+    actions_row_.items = {&set_switch_btn_, &new_folder_btn_, &add_stream_btn_,
+                          &import_btn_, &export_btn_};
 
     const FavoriteFolder* selected = nullptr;
     for (const auto& f : v.library.folders) {
