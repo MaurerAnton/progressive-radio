@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.1.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.1.1 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every

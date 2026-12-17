@@ -62,7 +62,7 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.1.0";
+  std::string app_version = "0.1.1";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
