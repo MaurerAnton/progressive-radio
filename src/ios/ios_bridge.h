@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Progressive Radio native iOS/iPadOS C ABI bridge.
+// Exposes the pure C++26 core, network, and audio modules to the native
+// Objective-C UIKit application shell (app_ios.m) without any C++ ABI or STL
+// dependency in Objective-C code.
+
+#ifndef PRADIO_IOS_BRIDGE_H
+#define PRADIO_IOS_BRIDGE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Initializes runtime directories, loads settings/library/fingerprint vault,
+// and prepares the streaming engine, DSP analyzer, and background prober.
+void pradio_ios_init(const char* docs_dir, const char* cache_dir);
+
+// Stops workers, flushes settings, library, and fingerprint vault.
+void pradio_ios_shutdown(void);
+
+// Periodic tick (typically every 100 ms on the main thread): drains async
+// workers, evaluates acoustic fingerprints, updates sleep timer and scheduler.
+void pradio_ios_tick(void);
+
+// Called when the app enters the background. Pauses background probing and
+// stops playback if background playback is disabled.
+void pradio_ios_on_backgrounded(void);
+
+// Pulls 48 kHz interleaved stereo float32 PCM for AVAudioSourceNode.
+// Returns the number of floats written into interleaved_48k_stereo.
+size_t pradio_ios_pull_pcm(float* interleaved_48k_stereo, size_t max_floats);
+
+// Returns a malloc-allocated UTF-8 JSON snapshot of the full application state.
+// Free with pradio_ios_free_string().
+char* pradio_ios_copy_state_json(void);
+
+// Free strings returned by pradio_ios_copy_state_json() and
+// pradio_ios_take_announcement().
+void pradio_ios_free_string(char* s);
+
+// Returns a malloc-allocated pending TTS announcement text, or NULL if none.
+// Free with pradio_ios_free_string().
+char* pradio_ios_take_announcement(void);
+
+// Playback and station actions.
+void pradio_ios_play_station_id(const char* station_id);
+void pradio_ios_play_stream(const char* name, const char* url, const char* country);
+void pradio_ios_toggle_play_stop(void);
+void pradio_ios_stop(void);
+void pradio_ios_set_volume(double volume);
+void pradio_ios_toggle_mute(void);
+void pradio_ios_next_unique(void);
+
+// Uniqueness, fingerprint vault, and announcement actions.
+void pradio_ios_mark_heard(void);
+void pradio_ios_toggle_pin(void);
+void pradio_ios_announce_now(void);
+void pradio_ios_identify_track(void);
+void pradio_ios_check_uniqueness_now(void);
+void pradio_ios_set_sleep_timer_minutes(int minutes);
+
+// Favorites and folder actions.
+void pradio_ios_select_folder(const char* folder_id);
+void pradio_ios_set_active_switch_folder(const char* folder_id);
+void pradio_ios_create_folder(const char* name);
+void pradio_ios_add_custom_station(const char* name, const char* url, const char* folder_id);
+void pradio_ios_save_directory_station(int result_index, const char* folder_id);
+void pradio_ios_remove_station_from_folder(const char* station_id, const char* folder_id);
+
+// Radio directory search actions.
+void pradio_ios_search_directory(const char* query, const char* tag, const char* country);
+void pradio_ios_fetch_top_directory(int by_votes);
+
+// Settings and data management actions.
+void pradio_ios_update_settings_json(const char* settings_json);
+void pradio_ios_reset_settings(void);
+void pradio_ios_clear_vault(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // PRADIO_IOS_BRIDGE_H

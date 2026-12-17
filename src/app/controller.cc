@@ -37,6 +37,7 @@ public:
     state_.system_volume_supported = platform::has_system_volume_control();
     if (state_.system_volume_supported) {
       state_.system_volume = platform::get_system_media_volume();
+      last_hw_volume_ = state_.system_volume;
     }
     refresh_theme();
 
@@ -112,6 +113,11 @@ public:
         toast_expires_ms_ > 0 ||
         settings_save_due_ms_ > 0) {
       return 250.0;
+    }
+    if (state_.system_volume_supported &&
+        state_.settings.audio.volume_mode == VolumeControlMode::system &&
+        state_.active_tab == NavTab::now_playing) {
+      return 350.0;
     }
     if (sleep_deadline_ms_ > 0 || playing) {
       return 1000.0;
@@ -272,12 +278,46 @@ private:
     state_.paints = theme::make_paints(state_.settings.appearance);
   }
 
-  void apply_engine_volume() {
+  [[nodiscard]] double effective_volume_value() const noexcept {
+    if (state_.system_volume_supported &&
+        state_.settings.audio.volume_mode == VolumeControlMode::system) {
+      return std::clamp(state_.system_volume, 0.0, 1.0);
+    }
+    return std::clamp(state_.settings.audio.volume, 0.0, 1.0);
+  }
+
+  [[nodiscard]] double compute_engine_gain() const noexcept {
     const bool use_system =
         state_.system_volume_supported &&
         state_.settings.audio.volume_mode == VolumeControlMode::system;
-    const float gain = use_system ? 1.0f : static_cast<float>(state_.settings.audio.volume);
-    engine_.set_volume(gain);
+    if (!use_system) {
+      return std::clamp(state_.settings.audio.volume, 0.0, 1.0);
+    }
+    const double v = std::clamp(state_.system_volume, 0.0, 1.0);
+    if (v <= 0.001) {
+      return 0.0;
+    }
+    const double hw = platform::get_system_media_volume();
+    if (hw > 0.001) {
+      return std::clamp(v / hw, 0.0, 1.0);
+    }
+    return v;
+  }
+
+  [[nodiscard]] std::string build_volume_sleep_summary() const {
+    const bool use_sys =
+        (state_.system_volume_supported &&
+         state_.settings.audio.volume_mode == VolumeControlMode::system);
+    const int pct = static_cast<int>(std::lround(effective_volume_value() * 100.0));
+    const std::string sleep_txt =
+        state_.sleep_remaining_sec > 0
+            ? std::format("{}m {}s", state_.sleep_remaining_sec / 60, state_.sleep_remaining_sec % 60)
+            : std::string("Off");
+    return std::format("Volume: {}% ({})  |  Sleep Timer: {}", pct, use_sys ? "System" : "App", sleep_txt);
+  }
+
+  void apply_engine_volume() {
+    engine_.set_volume(static_cast<float>(compute_engine_gain()));
   }
 
   void sync_background_service(bool active) {
@@ -443,24 +483,38 @@ private:
               },
               [&](const req::SetVolume& m) {
                 const double vol = std::clamp(m.volume, 0.0, 1.0);
+                state_.settings.audio.volume = vol;
                 state_.settings.audio.muted = false;
                 engine_.set_muted(false);
+                last_volume_request_ms_ = now_ms;
                 if (state_.system_volume_supported &&
                     state_.settings.audio.volume_mode == VolumeControlMode::system) {
                   state_.system_volume = vol;
                   platform::set_system_media_volume(vol);
-                  engine_.set_volume(1.0f);
+                  double hw = platform::get_system_media_volume();
+                  if (vol > 0.001 && hw < vol - 0.0005 && vol < 0.999) {
+                    platform::set_system_media_volume(std::min(1.0, vol + 0.04));
+                    hw = platform::get_system_media_volume();
+                  }
+                  last_hw_volume_ = hw;
+                  apply_engine_volume();
                 } else {
-                  state_.settings.audio.volume = vol;
                   engine_.set_volume(static_cast<float>(vol));
-                  settings_save_due_ms_ = now_ms + 400;
                 }
-                dirty_ = true;
+                settings_save_due_ms_ = now_ms + 400;
+                if (state_.active_tab == NavTab::now_playing) {
+                  window_.update_volume(effective_volume_value(),
+                                        state_.paints,
+                                        build_volume_sleep_summary());
+                } else {
+                  dirty_ = true;
+                }
               },
               [&](const req::SetVolumeMode& m) {
                 state_.settings.audio.volume_mode = m.mode;
                 if (state_.system_volume_supported) {
                   state_.system_volume = platform::get_system_media_volume();
+                  last_hw_volume_ = state_.system_volume;
                 }
                 apply_engine_volume();
                 (void)config::save_settings(state_.settings);
@@ -1098,18 +1152,26 @@ private:
 
     const auto& ucfg = state_.settings.uniqueness;
     const double nov = state_.acoustic.novelty_score;
-    const bool algo_unique = (nov >= ucfg.novelty_threshold) &&
-                             state_.acoustic.heuristic_type != ContentType::ad &&
-                             state_.acoustic.heuristic_type != ContentType::jingle &&
-                             state_.acoustic.heuristic_type != ContentType::repeat;
+    const bool is_silence = (state_.acoustic.heuristic_type == ContentType::silence);
+    const bool silence_preserved = is_silence && !ucfg.silence_skip_enabled;
+    const bool algo_unique =
+        silence_preserved ||
+        (nov >= ucfg.novelty_threshold &&
+         !is_silence &&
+         state_.acoustic.heuristic_type != ContentType::ad &&
+         state_.acoustic.heuristic_type != ContentType::jingle &&
+         state_.acoustic.heuristic_type != ContentType::repeat);
 
     UniquenessDecision algo_dec;
     algo_dec.is_unique = algo_unique;
-    algo_dec.confidence = algo_unique ? nov : (1.0 - nov);
+    algo_dec.confidence = algo_unique ? (silence_preserved ? 0.9 : nov) : (1.0 - nov);
     algo_dec.content_type = state_.acoustic.heuristic_type;
-    algo_dec.reason = algo_unique ? "Acoustic novelty above threshold"
-                                  : std::format("Low novelty ({:.0f}%) or {}", nov * 100.0,
-                                                to_string(state_.acoustic.heuristic_type));
+    algo_dec.reason = algo_unique
+                          ? (silence_preserved
+                                 ? "Quiet pause preserved (silence auto-skip off)"
+                                 : "Acoustic novelty above threshold")
+                          : std::format("Low novelty ({:.0f}%) or {}", nov * 100.0,
+                                        to_string(state_.acoustic.heuristic_type));
     algo_dec.source = "algorithmic";
     algo_dec.decided_epoch_ms = now_ms;
 
@@ -1318,11 +1380,7 @@ private:
       state_.sleep_remaining_sec = rem_sec;
       if (state_.settings.audio.sleep_fade_out && rem_sec <= 30) {
         const double factor = static_cast<double>(rem_sec) / 30.0;
-        const bool use_system =
-            state_.system_volume_supported &&
-            state_.settings.audio.volume_mode == VolumeControlMode::system;
-        const double base = use_system ? 1.0 : state_.settings.audio.volume;
-        engine_.set_volume(static_cast<float>(base * factor));
+        engine_.set_volume(static_cast<float>(compute_engine_gain() * factor));
       }
       dirty_ = true;
     }
@@ -1347,13 +1405,20 @@ private:
     }
     if (state_.system_volume_supported &&
         state_.settings.audio.volume_mode == VolumeControlMode::system &&
-        state_.active_tab == NavTab::now_playing &&
-        (now_ms - last_sys_vol_poll_ms_) >= 1000) {
+        !window_.is_volume_dragging() &&
+        (now_ms - last_volume_request_ms_) >= 600 &&
+        (now_ms - last_sys_vol_poll_ms_) >= 350) {
       last_sys_vol_poll_ms_ = now_ms;
       const double cur = platform::get_system_media_volume();
-      if (std::fabs(cur - state_.system_volume) > 0.015) {
+      if (std::fabs(cur - last_hw_volume_) > 0.015) {
+        last_hw_volume_ = cur;
         state_.system_volume = cur;
-        dirty_ = true;
+        engine_.set_volume(1.0f);
+        if (state_.active_tab == NavTab::now_playing) {
+          window_.update_volume(cur, state_.paints, build_volume_sleep_summary());
+        } else {
+          dirty_ = true;
+        }
       }
     }
   }
@@ -1406,6 +1471,8 @@ private:
   std::int64_t last_check_ms_ = 0;
   std::int64_t last_ui_sync_ms_ = 0;
   std::int64_t last_sys_vol_poll_ms_ = 0;
+  std::int64_t last_volume_request_ms_ = -1000000;
+  double last_hw_volume_ = 0.85;
   std::int64_t sleep_deadline_ms_ = 0;
   std::int64_t toast_expires_ms_ = 0;
   std::int64_t settings_save_due_ms_ = 0;

@@ -8,6 +8,9 @@
   global:
     ANativeActivity_onCreate;
     JNI_OnLoad;
+    Java_org_progressiveradio_app_PlaybackService_onBind;
+    Java_org_progressiveradio_app_PlaybackService_onStartCommand;
+    Java_org_progressiveradio_app_PlaybackService_onDestroy;
   local:
     *;
 };

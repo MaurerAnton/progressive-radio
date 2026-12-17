@@ -110,6 +110,12 @@ class AutoSwitchPolicy {
       out.reason = "switch cooldown active";
       return out;
     }
+    if (!cfg.silence_skip_enabled &&
+        decision.content_type == ContentType::silence) {
+      consecutive_non_unique_ = 0;
+      out.reason = "silence skipping is disabled";
+      return out;
+    }
 
     const bool explicit_ad_or_repeat =
         (decision.content_type == ContentType::ad ||
@@ -148,7 +154,10 @@ class AutoSwitchPolicy {
       if (!cand.reachable || is_banned(cand.station_id)) {
         return false;
       }
-      if (cand.heuristic_type == ContentType::ad ||
+      if (cand.heuristic_type == ContentType::ad) {
+        return false;
+      }
+      if (cfg.silence_skip_enabled &&
           cand.heuristic_type == ContentType::silence) {
         return false;
       }

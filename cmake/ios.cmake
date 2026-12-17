@@ -12,7 +12,7 @@ set(PRADIO_IOS_BUNDLE_ID "org.progressiveradio.app" CACHE STRING
   "iOS application bundle identifier")
 set(PRADIO_IOS_EXECUTABLE "progressive-radio" CACHE STRING
   "iOS application bundle executable name")
-set(PRADIO_IOS_DEPLOYMENT_TARGET "16.0" CACHE STRING
+set(PRADIO_IOS_DEPLOYMENT_TARGET "15.0" CACHE STRING
   "iOS deployment target")
 if(CMAKE_OSX_DEPLOYMENT_TARGET)
   set(PRADIO_IOS_DEPLOYMENT_TARGET "${CMAKE_OSX_DEPLOYMENT_TARGET}")
@@ -252,9 +252,11 @@ set(PRADIO_IOS_FRAMEWORKS
   CoreAudio
   AVFoundation
   Foundation
+  MediaPlayer
   QuartzCore
   CoreGraphics
   Metal
+  Security
   CACHE STRING "iOS frameworks linked into progressive-radio libraries")
 
 add_library(pradio_ios_frameworks INTERFACE)
@@ -296,6 +298,7 @@ file(WRITE "${PRADIO_IOS_INFO_PLIST}" "<?xml version=\"1.0\" encoding=\"UTF-8\"?
   <key>CFBundleName</key><string>Progressive Radio</string>
   <key>CFBundleDisplayName</key><string>Progressive Radio</string>
   <key>CFBundleIdentifier</key><string>${PRADIO_IOS_BUNDLE_ID}</string>
+  <key>CFBundleIconName</key><string>AppIcon</string>
   <key>CFBundleVersion</key><string>${PRADIO_VERSION_SAID}</string>
   <key>CFBundleShortVersionString</key><string>${PROJECT_VERSION}</string>
   <key>CFBundleExecutable</key><string>${PRADIO_IOS_EXECUTABLE}</string>
@@ -304,9 +307,26 @@ file(WRITE "${PRADIO_IOS_INFO_PLIST}" "<?xml version=\"1.0\" encoding=\"UTF-8\"?
   <key>LSRequiresIPhoneOS</key><true/>
   <key>UILaunchScreen</key><dict/>
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+  <key>UIDeviceFamily</key>
+  <array>
+    <integer>1</integer>
+    <integer>2</integer>
+  </array>
+  <key>UIRequiresFullScreen</key><false/>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>audio</string>
+  </array>
   <key>UISupportedInterfaceOrientations</key>
   <array>
     <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>

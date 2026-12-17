@@ -1,0 +1,1557 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Progressive Radio native iOS/iPadOS C ABI bridge implementation.
+// Connects the pure C++26 modules (pradio_core, pradio_net, pradio_audio)
+// to the Objective-C UIKit application shell (app_ios.m) through a clean
+// C interface, ensuring complete ABI isolation.
+
+#include <cstdlib>
+#include <cstring>
+#include "ios_bridge.h"
+
+import std;
+import knot;
+import pradio.core;
+import pradio.config;
+import pradio.json;
+import pradio.directory;
+import pradio.dsp;
+import pradio.fingerprint;
+import pradio.agent;
+import pradio.audio_id;
+import pradio.audio.engine;
+import pradio.probe;
+import pradio.autoswitch;
+import pradio.tts;
+import pradio.version;
+
+namespace {
+
+using namespace pradio;
+
+[[nodiscard]] char* dup_c_string(const std::string& text) {
+  const std::size_t len = text.size();
+  auto* out = static_cast<char*>(std::malloc(len + 1));
+  if (out == nullptr) {
+    return nullptr;
+  }
+  if (len > 0) {
+    std::memcpy(out, text.data(), len);
+  }
+  out[len] = '\0';
+  return out;
+}
+
+[[nodiscard]] std::string safe_cstr(const char* s) {
+  return s != nullptr ? std::string(s) : std::string{};
+}
+
+class IosBridge {
+ public:
+  void init(const char* docs_dir, const char* cache_dir) {
+    std::scoped_lock lock(mu_);
+    if (initialized_) {
+      return;
+    }
+
+    const std::string docs = safe_cstr(docs_dir);
+    const std::string cache = safe_cstr(cache_dir);
+    if (!docs.empty()) {
+      ::setenv("HOME", docs.c_str(), 1);
+      const std::string cfg_dir = (std::filesystem::path(docs) / "config").string();
+      const std::string state_dir = (std::filesystem::path(docs) / "state").string();
+      ::setenv("XDG_CONFIG_HOME", cfg_dir.c_str(), 1);
+      ::setenv("XDG_STATE_HOME", state_dir.c_str(), 1);
+    }
+    if (!cache.empty()) {
+      ::setenv("XDG_CACHE_HOME", cache.c_str(), 1);
+    }
+
+    settings_ = config::load_settings();
+    library_ = config::load_library();
+    app_version_ = version_string();
+
+    if (!library_.folders.empty()) {
+      selected_folder_id_ = library_.folders.front().id;
+      bool found_active = false;
+      for (const auto& f : library_.folders) {
+        if (f.id == settings_.uniqueness.active_folder_id) {
+          found_active = true;
+          break;
+        }
+      }
+      if (!found_active) {
+        settings_.uniqueness.active_folder_id = library_.folders.front().id;
+      }
+    }
+
+    vault_.set_max_blocks(static_cast<std::size_t>(
+        std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
+    if (settings_.uniqueness.persist_fingerprints) {
+      (void)vault_.load_binary(vault_path());
+    }
+
+    engine_.set_callbacks(&IosBridge::on_pcm_tap,
+                          &IosBridge::on_meta_update,
+                          &IosBridge::on_state_update,
+                          this);
+    engine_.set_buffer_ms(settings_.audio.buffer_ms);
+    engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
+    apply_engine_volume();
+    engine_.set_muted(settings_.audio.muted);
+
+    if (!settings_.last_station_id.empty()) {
+      if (const auto* st = find_station(settings_.last_station_id)) {
+        current_station_ = *st;
+      }
+    } else if (!library_.saved_stations.empty()) {
+      current_station_ = library_.saved_stations.front();
+    }
+
+    if (settings_.audio.sleep_timer_minutes > 0) {
+      const std::int64_t now_ms = now_epoch_ms();
+      sleep_deadline_ms_ =
+          now_ms + static_cast<std::int64_t>(settings_.audio.sleep_timer_minutes) * 60000LL;
+      sleep_remaining_sec_ = settings_.audio.sleep_timer_minutes * 60;
+    }
+
+    initialized_ = true;
+  }
+
+  void shutdown() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) {
+      return;
+    }
+    prober_.stop();
+    if (directory_worker_.joinable()) {
+      directory_worker_.request_stop();
+      directory_worker_.join();
+    }
+    if (llm_worker_.joinable()) {
+      llm_worker_.request_stop();
+      llm_worker_.join();
+    }
+    if (audio_id_worker_.joinable()) {
+      audio_id_worker_.request_stop();
+      audio_id_worker_.join();
+    }
+    engine_.stop();
+    engine_.shutdown();
+    (void)config::save_settings(settings_);
+    (void)config::save_library(library_);
+    if (settings_.uniqueness.persist_fingerprints) {
+      (void)vault_.save_binary(vault_path());
+    }
+    initialized_ = false;
+  }
+
+  void tick() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) {
+      return;
+    }
+    const std::int64_t now_ms = now_epoch_ms();
+    poll_audio_and_dsp(now_ms);
+    poll_async_workers(now_ms);
+    tick_sleep_timer(now_ms);
+    tick_uniqueness_scheduler(now_ms);
+    tick_toast(now_ms);
+    if (settings_save_due_ms_ > 0 && now_ms >= settings_save_due_ms_) {
+      settings_save_due_ms_ = 0;
+      (void)config::save_settings(settings_);
+    }
+  }
+
+  void on_backgrounded() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) {
+      return;
+    }
+    prober_.stop();
+    if (!settings_.audio.background_playback &&
+        playback_state_ != PlaybackState::stopped) {
+      engine_.stop();
+      playback_state_ = PlaybackState::stopped;
+      playback_detail_ = "Paused in background";
+    }
+    (void)config::save_settings(settings_);
+    if (settings_.uniqueness.persist_fingerprints) {
+      (void)vault_.save_binary(vault_path());
+    }
+  }
+
+  std::size_t pull_pcm(float* dst, std::size_t max_floats) {
+    if (dst == nullptr || max_floats == 0) {
+      return 0;
+    }
+    return engine_.pull_output_pcm(std::span<float>(dst, max_floats));
+  }
+
+  std::string copy_state_json() {
+    std::scoped_lock lock(mu_);
+    knot::value::object root;
+
+    root.emplace("app_version", knot::value(app_version_));
+
+    const PlaybackState pstate =
+        initialized_ ? engine_.state()
+                     : (playback_state_ != PlaybackState::stopped ? playback_state_
+                                                                  : PlaybackState::stopped);
+    const AudioCodec active_codec = initialized_ ? engine_.active_codec() : active_codec_;
+    root.emplace("playback_state", knot::value(std::string(to_string(pstate))));
+    root.emplace("playback_detail",
+                 knot::value(initialized_ ? engine_.status_detail() : playback_detail_));
+    root.emplace("codec", knot::value(std::string(to_string(active_codec))));
+    root.emplace("muted", knot::value(settings_.audio.muted));
+    root.emplace("volume", knot::value(settings_.audio.volume));
+    root.emplace("sleep_remaining_sec", knot::value(sleep_remaining_sec_));
+
+    if (current_station_) {
+      const Station& st = *current_station_;
+      knot::value::object st_obj;
+      st_obj.emplace("id", knot::value(st.id));
+      st_obj.emplace("name", knot::value(st.name));
+      st_obj.emplace("stream_url", knot::value(st.stream_url));
+      st_obj.emplace("country", knot::value(st.country));
+      knot::value::array tags_arr;
+      for (const std::string& t : st.tags) {
+        tags_arr.push_back(knot::value(t));
+      }
+      st_obj.emplace("tags", knot::value(std::move(tags_arr)));
+      root.emplace("current_station", knot::value(std::move(st_obj)));
+    } else {
+      root.emplace("current_station", knot::value());
+    }
+
+    {
+      knot::value::object trk_obj;
+      trk_obj.emplace("raw_title", knot::value(current_track_.raw_title));
+      trk_obj.emplace("artist", knot::value(current_track_.artist));
+      trk_obj.emplace("title", knot::value(current_track_.title));
+      root.emplace("current_track", knot::value(std::move(trk_obj)));
+    }
+
+    root.emplace("track_pinned", knot::value(track_pinned_));
+    root.emplace("track_marked_heard", knot::value(current_track_marked_heard_));
+    root.emplace("novelty_score", knot::value(acoustic_.novelty_score));
+    root.emplace("heuristic_type",
+                 knot::value(std::string(to_string(acoustic_.heuristic_type))));
+
+    knot::value::array bars_arr;
+    bars_arr.reserve(acoustic_.spectrum_bars.size());
+    for (float bar : acoustic_.spectrum_bars) {
+      bars_arr.push_back(knot::value(static_cast<double>(bar)));
+    }
+    root.emplace("spectrum_bars", knot::value(std::move(bars_arr)));
+
+    root.emplace("last_decision", decision_to_knot(last_decision_));
+
+    knot::value::array recent_arr;
+    recent_arr.reserve(recent_decisions_.size());
+    for (const UniquenessDecision& d : recent_decisions_) {
+      recent_arr.push_back(decision_to_knot(d));
+    }
+    root.emplace("recent_decisions", knot::value(std::move(recent_arr)));
+
+    knot::value::array probes_arr;
+    const auto probes = initialized_ ? prober_.latest_results() : std::vector<ProbeResult>{};
+    probes_arr.reserve(probes.size());
+    for (const ProbeResult& pr : probes) {
+      knot::value::object p_obj;
+      p_obj.emplace("station_id", knot::value(pr.station_id));
+      p_obj.emplace("station_name", knot::value(pr.station_name));
+      p_obj.emplace("icy_title", knot::value(pr.icy_title));
+      p_obj.emplace("novelty_score", knot::value(pr.novelty_score));
+      p_obj.emplace("hamming_similarity_max", knot::value(pr.hamming_similarity_max));
+      p_obj.emplace("heuristic_type",
+                    knot::value(std::string(to_string(pr.heuristic_type))));
+      p_obj.emplace("reachable", knot::value(pr.reachable));
+      p_obj.emplace("probed_seconds", knot::value(pr.probed_seconds));
+      p_obj.emplace("error", knot::value(pr.error));
+      probes_arr.push_back(knot::value(std::move(p_obj)));
+    }
+    root.emplace("probe_results", knot::value(std::move(probes_arr)));
+
+    root.emplace("vault_blocks",
+                 knot::value(static_cast<std::int64_t>(vault_.block_count())));
+    root.emplace("vault_landmarks",
+                 knot::value(static_cast<std::int64_t>(vault_.landmark_count())));
+    root.emplace("audio_id_in_flight", knot::value(audio_id_in_flight_));
+
+    if (last_audio_id_) {
+      const AudioIdResult& r = *last_audio_id_;
+      knot::value::object a_obj;
+      a_obj.emplace("matched", knot::value(r.matched));
+      a_obj.emplace("artist", knot::value(r.artist));
+      a_obj.emplace("title", knot::value(r.title));
+      a_obj.emplace("album", knot::value(r.album));
+      a_obj.emplace("provider_name", knot::value(r.provider_name));
+      a_obj.emplace("error", knot::value(r.error));
+      a_obj.emplace("identified_epoch_ms", knot::value(r.identified_epoch_ms));
+      root.emplace("last_audio_id", knot::value(std::move(a_obj)));
+    } else {
+      root.emplace("last_audio_id", knot::value());
+    }
+
+    root.emplace("directory_loading", knot::value(directory_loading_));
+    root.emplace("directory_error", knot::value(directory_error_));
+
+    knot::value::array dir_arr;
+    dir_arr.reserve(directory_results_.size());
+    for (const Station& st : directory_results_) {
+      dir_arr.push_back(station_to_knot(st));
+    }
+    root.emplace("directory_results", knot::value(std::move(dir_arr)));
+
+    knot::value::array folders_arr;
+    folders_arr.reserve(library_.folders.size());
+    for (const FavoriteFolder& f : library_.folders) {
+      knot::value::object f_obj;
+      f_obj.emplace("id", knot::value(f.id));
+      f_obj.emplace("name", knot::value(f.name));
+      knot::value::array sids;
+      sids.reserve(f.station_ids.size());
+      for (const std::string& sid : f.station_ids) {
+        sids.push_back(knot::value(sid));
+      }
+      f_obj.emplace("station_ids", knot::value(std::move(sids)));
+      f_obj.emplace("station_count",
+                    knot::value(static_cast<std::int64_t>(f.station_ids.size())));
+      folders_arr.push_back(knot::value(std::move(f_obj)));
+    }
+    root.emplace("folders", knot::value(std::move(folders_arr)));
+
+    knot::value::array saved_arr;
+    saved_arr.reserve(library_.saved_stations.size());
+    for (const Station& st : library_.saved_stations) {
+      saved_arr.push_back(station_to_knot(st));
+    }
+    root.emplace("saved_stations", knot::value(std::move(saved_arr)));
+
+    root.emplace("selected_folder_id", knot::value(selected_folder_id_));
+    root.emplace("toast_message", knot::value(toast_message_));
+    root.emplace("settings", settings_to_knot(settings_));
+
+    return knot::to_json_string(knot::value(std::move(root)));
+  }
+
+  char* take_announcement() {
+    std::scoped_lock lock(mu_);
+    if (pending_announcements_.empty()) {
+      return nullptr;
+    }
+    std::string msg = std::move(pending_announcements_.front());
+    pending_announcements_.erase(pending_announcements_.begin());
+    return dup_c_string(msg);
+  }
+
+  void play_station_id(const char* station_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (const auto* st = find_station(safe_cstr(station_id))) {
+      start_station(*st, true, now_epoch_ms());
+    } else if (!library_.saved_stations.empty()) {
+      start_station(library_.saved_stations.front(), true, now_epoch_ms());
+    }
+  }
+
+  void play_stream(const char* name, const char* url, const char* country) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string stream_url = trim(safe_cstr(url));
+    if (stream_url.empty()) {
+      show_toast("Enter a stream URL first");
+      return;
+    }
+    const std::string clean_name =
+        trim(safe_cstr(name)).empty() ? stream_url : trim(safe_cstr(name));
+    Station st;
+    st.id = make_station_id(stream_url);
+    st.name = clean_name;
+    st.stream_url = stream_url;
+    st.country = trim(safe_cstr(country));
+    st.is_custom = true;
+    start_station(st, true, now_epoch_ms());
+  }
+
+  void toggle_play_stop() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const PlaybackState state = engine_.state();
+    const bool active = (state == PlaybackState::playing ||
+                         state == PlaybackState::connecting ||
+                         state == PlaybackState::buffering);
+    if (active) {
+      stop_locked();
+    } else {
+      const Station* target = nullptr;
+      if (current_station_) {
+        target = find_station(current_station_->id);
+      }
+      if (target == nullptr && !library_.saved_stations.empty()) {
+        target = &library_.saved_stations.front();
+      }
+      if (target != nullptr) {
+        start_station(*target, true, now_epoch_ms());
+      } else if (current_station_) {
+        start_station(*current_station_, true, now_epoch_ms());
+      }
+    }
+  }
+
+  void stop() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    stop_locked();
+  }
+
+  void set_volume(double volume) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const double vol = std::clamp(volume, 0.0, 1.0);
+    settings_.audio.muted = false;
+    engine_.set_muted(false);
+    settings_.audio.volume = vol;
+    apply_engine_volume();
+    settings_save_due_ms_ = now_epoch_ms() + 300;
+  }
+
+  void toggle_mute() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    settings_.audio.muted = !settings_.audio.muted;
+    engine_.set_muted(settings_.audio.muted);
+    (void)config::save_settings(settings_);
+  }
+
+  void next_unique() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    switch_to_best_unique(now_epoch_ms());
+  }
+
+  void mark_heard() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string sid = current_station_ ? current_station_->id : std::string{};
+    const std::string title =
+        !current_track_.raw_title.empty()
+            ? current_track_.raw_title
+            : (current_station_ ? current_station_->name : std::string{});
+    bool recorded_audio = false;
+    {
+      std::scoped_lock dlock(dsp_mu_);
+      if (latest_window_) {
+        (void)vault_.record(*latest_window_, sid, title, true);
+        recorded_audio = true;
+      }
+    }
+    if (!recorded_audio && !title.empty()) {
+      vault_.record_title(sid, title);
+    }
+    if (!recorded_audio && title.empty()) {
+      show_toast("Play a station before marking as heard");
+      return;
+    }
+    current_track_marked_heard_ = true;
+    if (settings_.uniqueness.persist_fingerprints) {
+      (void)vault_.save_binary(vault_path());
+    }
+    show_toast(recorded_audio
+                   ? "Marked track and acoustic fingerprint as heard"
+                   : "Marked current track title as heard");
+  }
+
+  void toggle_pin() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_ || !current_station_) return;
+    const std::int64_t now_ms = now_epoch_ms();
+    if (track_pinned_) {
+      policy_.unpin_track();
+      track_pinned_ = false;
+      show_toast("Unpinned current track");
+    } else {
+      const std::string norm = fingerprint::normalize_track_title(current_track_.raw_title);
+      policy_.pin_current_track(current_station_->id, norm, now_ms);
+      track_pinned_ = true;
+      show_toast("Pinned current track against auto-switch");
+    }
+  }
+
+  void announce_now() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (!current_station_) {
+      show_toast("Select a station first to announce");
+      return;
+    }
+    const std::string txt = tts::format_announcement(
+        current_track_.raw_title.empty() ? settings_.tts.station_template
+                                         : settings_.tts.track_template,
+        *current_station_, current_track_,
+        folder_name(settings_.uniqueness.active_folder_id));
+    if (!txt.empty()) {
+      pending_announcements_.push_back(txt);
+      show_toast("Speaking: " + txt);
+    }
+  }
+
+  void identify_track() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (audio_id_in_flight_) {
+      show_toast("Audio identification already running...");
+      return;
+    }
+    if (settings_.audio_id.provider == AudioIdProviderKind::off) {
+      show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
+      return;
+    }
+    std::int32_t sr = 16000;
+    std::vector<float> pcm =
+        engine_.capture_recent_mono_pcm(settings_.audio_id.sample_seconds, sr);
+    if (pcm.empty()) {
+      show_toast("Play audio for a few seconds before identifying");
+      return;
+    }
+    audio_id_in_flight_ = true;
+    const AudioIdConfig cfg = settings_.audio_id;
+    const std::string station_name =
+        current_station_ ? current_station_->name : std::string{};
+    const std::string icy_title = current_track_.raw_title;
+    if (audio_id_worker_.joinable()) {
+      audio_id_worker_.request_stop();
+      audio_id_worker_.join();
+    }
+    audio_id_worker_ = std::jthread(
+        [this, cfg, pcm = std::move(pcm), sr, station_name, icy_title](
+            std::stop_token stop) {
+          AudioIdResult res =
+              audio_id::identify_audio(cfg, pcm, sr, station_name, icy_title, stop);
+          std::scoped_lock alock(async_mu_);
+          pending_audio_id_ = std::move(res);
+        });
+  }
+
+  void check_uniqueness_now() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    trigger_uniqueness_check(now_epoch_ms(), true);
+  }
+
+  void set_sleep_timer_minutes(int minutes) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    apply_sleep_minutes(minutes, now_epoch_ms());
+  }
+
+  void select_folder(const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string fid = safe_cstr(folder_id);
+    if (!fid.empty()) {
+      selected_folder_id_ = fid;
+    }
+  }
+
+  void set_active_switch_folder(const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string fid = safe_cstr(folder_id);
+    if (fid.empty()) return;
+    settings_.uniqueness.active_folder_id = fid;
+    (void)config::save_settings(settings_);
+    restart_prober();
+    show_toast("Smart Switch folder: " + folder_name(fid));
+  }
+
+  void create_folder(const char* name) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string clean = trim(safe_cstr(name));
+    if (clean.empty()) {
+      show_toast("Enter a folder name first");
+      return;
+    }
+    const std::string id = make_station_id("folder:" + clean);
+    library_.folders.push_back(FavoriteFolder{.id = id, .name = clean});
+    selected_folder_id_ = id;
+    (void)config::save_library(library_);
+    show_toast("Created folder " + clean);
+  }
+
+  void add_custom_station(const char* name, const char* url, const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string stream_url = trim(safe_cstr(url));
+    if (stream_url.empty()) {
+      show_toast("Enter a stream URL first");
+      return;
+    }
+    const std::string clean_name =
+        trim(safe_cstr(name)).empty() ? stream_url : trim(safe_cstr(name));
+    const std::string fid =
+        safe_cstr(folder_id).empty() ? selected_folder_id_ : safe_cstr(folder_id);
+    Station st;
+    st.id = make_station_id(stream_url);
+    st.name = clean_name;
+    st.stream_url = stream_url;
+    st.is_custom = true;
+    add_station_to_folder(st, fid);
+    (void)config::save_library(library_);
+    show_toast("Added custom station " + clean_name);
+  }
+
+  void save_directory_station(int result_index, const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (result_index < 0 ||
+        static_cast<std::size_t>(result_index) >= directory_results_.size()) {
+      return;
+    }
+    const Station& st = directory_results_[static_cast<std::size_t>(result_index)];
+    const std::string fid =
+        safe_cstr(folder_id).empty() ? selected_folder_id_ : safe_cstr(folder_id);
+    add_station_to_folder(st, fid);
+    (void)config::save_library(library_);
+    show_toast("Saved " + st.name + " to " + folder_name(fid));
+  }
+
+  void remove_station_from_folder(const char* station_id, const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string sid = safe_cstr(station_id);
+    const std::string fid =
+        safe_cstr(folder_id).empty() ? selected_folder_id_ : safe_cstr(folder_id);
+    for (auto& f : library_.folders) {
+      if (f.id == fid) {
+        std::erase(f.station_ids, sid);
+        break;
+      }
+    }
+    (void)config::save_library(library_);
+  }
+
+  void search_directory(const char* query, const char* tag, const char* country) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string q = safe_cstr(query);
+    const std::string t = safe_cstr(tag);
+    const std::string c = safe_cstr(country);
+    directory_loading_ = true;
+    directory_error_.clear();
+    const std::string mirror = settings_.directory_mirror;
+    if (directory_worker_.joinable()) {
+      directory_worker_.request_stop();
+      directory_worker_.join();
+    }
+    directory_worker_ = std::jthread(
+        [this, q, t, c, mirror](std::stop_token stop) {
+          directory::SearchFilter f;
+          f.query = q;
+          f.tag = t;
+          f.country = c;
+          f.limit = 40;
+          auto res = directory::search_stations(f, mirror, stop);
+          std::scoped_lock dlock(async_mu_);
+          pending_directory_ = std::move(res);
+        });
+  }
+
+  void fetch_top_directory(int by_votes) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    directory_loading_ = true;
+    directory_error_.clear();
+    const std::string mirror = settings_.directory_mirror;
+    if (directory_worker_.joinable()) {
+      directory_worker_.request_stop();
+      directory_worker_.join();
+    }
+    directory_worker_ = std::jthread(
+        [this, by_votes, mirror](std::stop_token stop) {
+          auto res = by_votes ? directory::fetch_top_voted(40, mirror, stop)
+                              : directory::fetch_top_clicked(40, mirror, stop);
+          std::scoped_lock dlock(async_mu_);
+          pending_directory_ = std::move(res);
+        });
+  }
+
+  void update_settings_json(const char* settings_json) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (settings_json == nullptr) return;
+    const std::string raw = settings_json;
+    if (raw.empty()) return;
+    auto parsed = json::parse_settings(raw);
+    if (!parsed) {
+      show_toast("Settings update failed: " + parsed.error(), 4500);
+      return;
+    }
+    const AppSettings next = std::move(*parsed);
+    const bool bg_changed =
+        next.audio.background_playback != settings_.audio.background_playback;
+    settings_ = next;
+    engine_.set_buffer_ms(settings_.audio.buffer_ms);
+    engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
+    apply_engine_volume();
+    engine_.set_muted(settings_.audio.muted);
+    vault_.set_max_blocks(static_cast<std::size_t>(
+        std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
+    restart_prober();
+    (void)config::save_settings(settings_);
+    if (bg_changed) {
+      show_toast(settings_.audio.background_playback
+                     ? "Background playback enabled"
+                     : "Background playback disabled");
+    }
+  }
+
+  void reset_settings() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    settings_ = config::default_settings();
+    engine_.set_buffer_ms(settings_.audio.buffer_ms);
+    engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
+    apply_engine_volume();
+    engine_.set_muted(settings_.audio.muted);
+    vault_.set_max_blocks(static_cast<std::size_t>(
+        std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
+    restart_prober();
+    (void)config::save_settings(settings_);
+    show_toast("Reset all settings to defaults");
+  }
+
+  void clear_vault() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    vault_.clear();
+    current_track_marked_heard_ = false;
+    if (settings_.uniqueness.persist_fingerprints) {
+      (void)vault_.save_binary(vault_path());
+    }
+    show_toast("Cleared fingerprint vault");
+  }
+
+ private:
+  static knot::value decision_to_knot(const UniquenessDecision& d) {
+    knot::value::object obj;
+    obj.emplace("is_unique", knot::value(d.is_unique));
+    obj.emplace("confidence", knot::value(d.confidence));
+    obj.emplace("content_type", knot::value(std::string(to_string(d.content_type))));
+    obj.emplace("reason", knot::value(d.reason));
+    if (d.recommended_station_id) {
+      obj.emplace("recommended_station_id", knot::value(*d.recommended_station_id));
+    } else {
+      obj.emplace("recommended_station_id", knot::value());
+    }
+    obj.emplace("source", knot::value(d.source));
+    obj.emplace("decided_epoch_ms", knot::value(d.decided_epoch_ms));
+    return knot::value(std::move(obj));
+  }
+
+  static knot::value station_to_knot(const Station& st) {
+    knot::value::object obj;
+    obj.emplace("id", knot::value(st.id));
+    obj.emplace("name", knot::value(st.name));
+    obj.emplace("stream_url", knot::value(st.stream_url));
+    obj.emplace("homepage", knot::value(st.homepage));
+    obj.emplace("favicon_url", knot::value(st.favicon_url));
+    obj.emplace("country", knot::value(st.country));
+    obj.emplace("language", knot::value(st.language));
+    knot::value::array tags_arr;
+    tags_arr.reserve(st.tags.size());
+    for (const std::string& t : st.tags) {
+      tags_arr.push_back(knot::value(t));
+    }
+    obj.emplace("tags", knot::value(std::move(tags_arr)));
+    obj.emplace("codec", knot::value(st.codec));
+    obj.emplace("bitrate", knot::value(st.bitrate));
+    obj.emplace("votes", knot::value(st.votes));
+    obj.emplace("is_custom", knot::value(st.is_custom));
+    return knot::value(std::move(obj));
+  }
+
+  static knot::value settings_to_knot(const AppSettings& s) {
+    knot::value::object root;
+
+    {
+      knot::value::object audio;
+      audio.emplace("volume", knot::value(s.audio.volume));
+      audio.emplace("muted", knot::value(s.audio.muted));
+      audio.emplace("volume_mode", knot::value(std::string(to_string(s.audio.volume_mode))));
+      audio.emplace("buffer_ms", knot::value(s.audio.buffer_ms));
+      audio.emplace("sleep_timer_minutes", knot::value(s.audio.sleep_timer_minutes));
+      audio.emplace("sleep_fade_out", knot::value(s.audio.sleep_fade_out));
+      audio.emplace("auto_reconnect", knot::value(s.audio.auto_reconnect));
+      audio.emplace("keep_screen_on", knot::value(s.audio.keep_screen_on));
+      audio.emplace("background_playback", knot::value(s.audio.background_playback));
+      root.emplace("audio", knot::value(std::move(audio)));
+    }
+
+    {
+      knot::value::object u;
+      u.emplace("mode", knot::value(std::string(to_string(s.uniqueness.mode))));
+      u.emplace("auto_switch_enabled", knot::value(s.uniqueness.auto_switch_enabled));
+      u.emplace("active_folder_id", knot::value(s.uniqueness.active_folder_id));
+      u.emplace("check_interval_sec", knot::value(s.uniqueness.check_interval_sec));
+      u.emplace("novelty_threshold", knot::value(s.uniqueness.novelty_threshold));
+      u.emplace("hysteresis_margin", knot::value(s.uniqueness.hysteresis_margin));
+      u.emplace("min_listen_sec", knot::value(s.uniqueness.min_listen_sec));
+      u.emplace("switch_cooldown_sec", knot::value(s.uniqueness.switch_cooldown_sec));
+      u.emplace("recent_ban_sec", knot::value(s.uniqueness.recent_ban_sec));
+      u.emplace("confirm_checks", knot::value(s.uniqueness.confirm_checks));
+      u.emplace("background_probe_enabled",
+                knot::value(s.uniqueness.background_probe_enabled));
+      u.emplace("probe_audio_sec", knot::value(s.uniqueness.probe_audio_sec));
+      u.emplace("probe_interval_sec", knot::value(s.uniqueness.probe_interval_sec));
+      u.emplace("data_saver_mode", knot::value(s.uniqueness.data_saver_mode));
+      u.emplace("max_fingerprint_blocks",
+                knot::value(s.uniqueness.max_fingerprint_blocks));
+      u.emplace("persist_fingerprints",
+                knot::value(s.uniqueness.persist_fingerprints));
+      u.emplace("silence_skip_enabled",
+                knot::value(s.uniqueness.silence_skip_enabled));
+      knot::value::array kws;
+      kws.reserve(s.uniqueness.ad_keywords.size());
+      for (const std::string& kw : s.uniqueness.ad_keywords) {
+        kws.push_back(knot::value(kw));
+      }
+      u.emplace("ad_keywords", knot::value(std::move(kws)));
+      root.emplace("uniqueness", knot::value(std::move(u)));
+    }
+
+    {
+      knot::value::object l;
+      l.emplace("provider", knot::value(std::string(to_string(s.llm.provider))));
+      l.emplace("base_url", knot::value(s.llm.base_url));
+      l.emplace("api_key", knot::value(s.llm.api_key));
+      l.emplace("model", knot::value(s.llm.model));
+      l.emplace("system_prompt_override", knot::value(s.llm.system_prompt_override));
+      {
+        knot::value::object headers;
+        for (const auto& [k, v] : s.llm.custom_headers) {
+          headers.emplace(k, knot::value(v));
+        }
+        l.emplace("custom_headers", knot::value(std::move(headers)));
+      }
+      l.emplace("temperature", knot::value(s.llm.temperature));
+      l.emplace("max_tokens", knot::value(s.llm.max_tokens));
+      l.emplace("timeout_ms", knot::value(s.llm.timeout_ms));
+      l.emplace("min_interval_sec", knot::value(s.llm.min_interval_sec));
+      l.emplace("max_requests_per_hour", knot::value(s.llm.max_requests_per_hour));
+      l.emplace("max_requests_per_day", knot::value(s.llm.max_requests_per_day));
+      l.emplace("local_ai_profile",
+                knot::value(std::string(to_string(s.llm.local_ai_profile))));
+      l.emplace("local_model_path", knot::value(s.llm.local_model_path));
+      l.emplace("local_threads", knot::value(s.llm.local_threads));
+      l.emplace("local_context_tokens", knot::value(s.llm.local_context_tokens));
+      root.emplace("llm", knot::value(std::move(l)));
+    }
+
+    {
+      knot::value::object aid;
+      aid.emplace("provider", knot::value(std::string(to_string(s.audio_id.provider))));
+      aid.emplace("endpoint_url", knot::value(s.audio_id.endpoint_url));
+      aid.emplace("api_key", knot::value(s.audio_id.api_key));
+      aid.emplace("auto_identify_on_unknown",
+                  knot::value(s.audio_id.auto_identify_on_unknown));
+      aid.emplace("sample_seconds", knot::value(s.audio_id.sample_seconds));
+      root.emplace("audio_id", knot::value(std::move(aid)));
+    }
+
+    {
+      knot::value::object tts;
+      tts.emplace("enabled", knot::value(s.tts.enabled));
+      tts.emplace("backend", knot::value(std::string(to_string(s.tts.backend))));
+      tts.emplace("announce_station", knot::value(s.tts.announce_station));
+      tts.emplace("announce_track", knot::value(s.tts.announce_track));
+      tts.emplace("station_template", knot::value(s.tts.station_template));
+      tts.emplace("track_template", knot::value(s.tts.track_template));
+      tts.emplace("volume", knot::value(s.tts.volume));
+      tts.emplace("rate", knot::value(s.tts.rate));
+      tts.emplace("duck_ratio", knot::value(s.tts.duck_ratio));
+      tts.emplace("debounce_ms", knot::value(s.tts.debounce_ms));
+      tts.emplace("min_gap_ms", knot::value(s.tts.min_gap_ms));
+      tts.emplace("quiet_hours_enabled", knot::value(s.tts.quiet_hours_enabled));
+      tts.emplace("quiet_start", knot::value(s.tts.quiet_start));
+      tts.emplace("quiet_end", knot::value(s.tts.quiet_end));
+      tts.emplace("remote_base_url", knot::value(s.tts.remote_base_url));
+      tts.emplace("remote_api_key", knot::value(s.tts.remote_api_key));
+      tts.emplace("remote_model", knot::value(s.tts.remote_model));
+      tts.emplace("remote_voice", knot::value(s.tts.remote_voice));
+      root.emplace("tts", knot::value(std::move(tts)));
+    }
+
+    {
+      knot::value::object ap;
+      ap.emplace("theme_mode", knot::value(std::string(to_string(s.appearance.theme_mode))));
+      ap.emplace("palette_style",
+                 knot::value(std::string(to_string(s.appearance.palette_style))));
+      ap.emplace("seed_preset", knot::value(s.appearance.seed_preset));
+      ap.emplace("ui_scale_percent", knot::value(s.appearance.ui_scale_percent));
+      ap.emplace("reduced_motion", knot::value(s.appearance.reduced_motion));
+      ap.emplace("show_visualizer", knot::value(s.appearance.show_visualizer));
+      root.emplace("appearance", knot::value(std::move(ap)));
+    }
+
+    root.emplace("last_station_id", knot::value(s.last_station_id));
+    root.emplace("directory_mirror", knot::value(s.directory_mirror));
+    return knot::value(std::move(root));
+  }
+
+  [[nodiscard]] static std::filesystem::path vault_path() {
+    return config::app_data_dir() / "fingerprints.bin";
+  }
+
+  void apply_engine_volume() {
+    // On iOS hardware buttons adjust system volume directly, while the app
+    // mixer applies settings_.audio.volume continuously with zero stepping.
+    engine_.set_volume(static_cast<float>(settings_.audio.volume));
+  }
+
+  void show_toast(std::string msg, std::int64_t duration_ms = 3500) {
+    toast_message_ = std::move(msg);
+    toast_expires_ms_ = now_epoch_ms() + duration_ms;
+  }
+
+  [[nodiscard]] const Station* find_station(std::string_view id) const {
+    for (const auto& s : library_.saved_stations) {
+      if (s.id == id) return &s;
+    }
+    return nullptr;
+  }
+
+  [[nodiscard]] std::string folder_name(std::string_view folder_id) const {
+    for (const auto& f : library_.folders) {
+      if (f.id == folder_id) return f.name;
+    }
+    return "Favorites";
+  }
+
+  [[nodiscard]] std::vector<Station> stations_in_folder(std::string_view folder_id) const {
+    std::vector<Station> out;
+    for (const auto& f : library_.folders) {
+      if (f.id == folder_id) {
+        for (const auto& sid : f.station_ids) {
+          if (const auto* st = find_station(sid)) out.push_back(*st);
+        }
+        break;
+      }
+    }
+    return out;
+  }
+
+  void add_station_to_folder(const Station& st, std::string_view folder_id) {
+    bool exists = false;
+    for (auto& s : library_.saved_stations) {
+      if (s.id == st.id) {
+        s = st;
+        exists = true;
+        break;
+      }
+    }
+    if (!exists) library_.saved_stations.push_back(st);
+
+    for (auto& f : library_.folders) {
+      if (f.id == folder_id) {
+        if (std::ranges::find(f.station_ids, st.id) == f.station_ids.end()) {
+          f.station_ids.push_back(st.id);
+        }
+        break;
+      }
+    }
+  }
+
+  void start_station(const Station& st, bool manual, std::int64_t now_ms) {
+    current_station_ = st;
+    current_track_ = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
+    settings_.last_station_id = st.id;
+    track_pinned_ = false;
+    current_track_marked_heard_ = false;
+    last_audio_id_.reset();
+    last_track_announced_.clear();
+
+    {
+      std::scoped_lock dlock(dsp_mu_);
+      analyzer_.reset();
+      latest_window_.reset();
+    }
+
+    policy_.on_station_started(st.id, manual, now_ms);
+    engine_.set_buffer_ms(settings_.audio.buffer_ms);
+    engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
+    apply_engine_volume();
+    engine_.play(st);
+    playback_state_ = PlaybackState::connecting;
+    playback_detail_ = "Connecting to " + st.name;
+
+    if (settings_.tts.enabled && settings_.tts.announce_station) {
+      const std::string txt = tts::format_announcement(
+          settings_.tts.station_template, st, TrackMeta{},
+          folder_name(settings_.uniqueness.active_folder_id));
+      if (!txt.empty()) {
+        pending_announcements_.push_back(txt);
+      }
+    }
+
+    restart_prober();
+    (void)config::save_settings(settings_);
+  }
+
+  void stop_locked() {
+    engine_.stop();
+    prober_.stop();
+    playback_state_ = PlaybackState::stopped;
+    playback_detail_ = "Stopped";
+  }
+
+  void restart_prober() {
+    if (!settings_.uniqueness.background_probe_enabled ||
+        settings_.uniqueness.mode == UniquenessMode::off) {
+      prober_.stop();
+      return;
+    }
+    const auto candidates = stations_in_folder(settings_.uniqueness.active_folder_id);
+    const std::string cur_id = current_station_ ? current_station_->id : std::string{};
+    if (candidates.size() <= 1) {
+      prober_.stop();
+      return;
+    }
+    prober_.start(candidates, cur_id, &vault_, settings_.uniqueness);
+  }
+
+  void apply_sleep_minutes(std::int32_t minutes, std::int64_t now_ms) {
+    const std::int32_t clamped = std::clamp<std::int32_t>(minutes, 0, 720);
+    settings_.audio.sleep_timer_minutes = clamped;
+    if (clamped <= 0) {
+      sleep_deadline_ms_ = 0;
+      sleep_remaining_sec_ = 0;
+      apply_engine_volume();
+      show_toast("Sleep timer off");
+    } else {
+      sleep_deadline_ms_ = now_ms + static_cast<std::int64_t>(clamped) * 60000LL;
+      sleep_remaining_sec_ = clamped * 60;
+      show_toast(std::format("Sleep timer set to {} min", clamped));
+    }
+  }
+
+  static void on_pcm_tap(std::span<const float> interleaved,
+                         std::int32_t sample_rate,
+                         std::int32_t channels,
+                         void* user) {
+    auto* self = static_cast<IosBridge*>(user);
+    std::scoped_lock lock(self->dsp_mu_);
+    self->analyzer_.push_pcm(interleaved, sample_rate, channels);
+  }
+
+  static void on_meta_update(const TrackMeta& meta, void* user) {
+    auto* self = static_cast<IosBridge*>(user);
+    std::scoped_lock lock(self->event_mu_);
+    self->pending_meta_ = meta;
+  }
+
+  static void on_state_update(PlaybackState st, std::string_view detail, void* user) {
+    auto* self = static_cast<IosBridge*>(user);
+    std::scoped_lock lock(self->event_mu_);
+    self->pending_state_ = st;
+    self->pending_detail_ = std::string(detail);
+  }
+
+  void poll_audio_and_dsp(std::int64_t now_ms) {
+    {
+      std::scoped_lock lock(event_mu_);
+      if (pending_state_) {
+        const PlaybackState next_state = *pending_state_;
+        const std::string next_detail = pending_detail_;
+        pending_state_.reset();
+        const AudioCodec next_codec = engine_.active_codec();
+        if (playback_state_ != next_state ||
+            playback_detail_ != next_detail ||
+            active_codec_ != next_codec) {
+          playback_state_ = next_state;
+          playback_detail_ = next_detail;
+          active_codec_ = next_codec;
+        }
+      }
+      if (pending_meta_) {
+        const TrackMeta m = *pending_meta_;
+        pending_meta_.reset();
+        const bool title_changed =
+            !m.raw_title.empty() && m.raw_title != current_track_.raw_title;
+        current_track_ = m;
+        if (title_changed && current_station_) {
+          current_track_marked_heard_ = false;
+          recent_tracks_.push_back(m);
+          if (recent_tracks_.size() > 16) {
+            recent_tracks_.erase(recent_tracks_.begin());
+          }
+          if (m.raw_title != last_track_announced_) {
+            last_track_announced_ = m.raw_title;
+            if (settings_.tts.enabled && settings_.tts.announce_track) {
+              const std::string tmpl = settings_.tts.track_template.empty()
+                                           ? "{title}"
+                                           : settings_.tts.track_template;
+              const std::string txt = tts::format_announcement(
+                  tmpl, *current_station_, m,
+                  folder_name(settings_.uniqueness.active_folder_id));
+              if (!txt.empty()) {
+                pending_announcements_.push_back(txt);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Poll prober results asynchronously.
+    probe_results_ = prober_.latest_results();
+
+    std::optional<dsp::AnalysisWindow> ready;
+    {
+      std::scoped_lock lock(dsp_mu_);
+      acoustic_.spectrum_bars = analyzer_.latest_spectrum();
+      acoustic_.rms_db = analyzer_.latest_rms_db();
+      if (analyzer_.has_window()) {
+        ready = analyzer_.take_window(true);
+        latest_window_ = ready;
+      }
+    }
+
+    if (ready) {
+      const auto match = vault_.evaluate(*ready,
+                                         current_track_.raw_title,
+                                         settings_.uniqueness.ad_keywords);
+      acoustic_ = ready->features;
+      acoustic_.novelty_score = match.novelty_score;
+      acoustic_.hamming_similarity_max = match.hamming_similarity_max;
+      acoustic_.landmark_hit_ratio = match.landmark_hit_ratio;
+      acoustic_.heuristic_type = match.heuristic_type;
+      acoustic_.matched_station_id = match.matched_station_id;
+      acoustic_.matched_title = match.matched_title;
+
+      if (match.novelty_score >= settings_.uniqueness.novelty_threshold &&
+          match.heuristic_type != ContentType::silence &&
+          match.heuristic_type != ContentType::ad) {
+        const std::string sid = current_station_ ? current_station_->id : std::string{};
+        (void)vault_.record(*ready, sid, current_track_.raw_title, false);
+      }
+    }
+  }
+
+  void poll_async_workers(std::int64_t now_ms) {
+    std::optional<std::expected<std::vector<Station>, std::string>> dir_done;
+    std::optional<std::expected<UniquenessDecision, std::string>> llm_done;
+    std::optional<AudioIdResult> aid_done;
+    {
+      std::scoped_lock lock(async_mu_);
+      if (pending_directory_) {
+        dir_done = std::move(*pending_directory_);
+        pending_directory_.reset();
+      }
+      if (pending_llm_) {
+        llm_done = std::move(*pending_llm_);
+        pending_llm_.reset();
+      }
+      if (pending_audio_id_) {
+        aid_done = std::move(*pending_audio_id_);
+        pending_audio_id_.reset();
+      }
+    }
+    if (dir_done) {
+      directory_loading_ = false;
+      if (*dir_done) {
+        directory_results_ = std::move(**dir_done);
+        directory_error_.clear();
+      } else {
+        directory_error_ = dir_done->error();
+      }
+    }
+    if (llm_done) {
+      llm_check_in_flight_ = false;
+      if (*llm_done) {
+        apply_decision(**llm_done, now_ms);
+      } else {
+        show_toast("AI check fallback: " + llm_done->error(), 4500);
+      }
+    }
+    if (aid_done) {
+      audio_id_in_flight_ = false;
+      last_audio_id_ = *aid_done;
+      if (aid_done->matched) {
+        const std::string label =
+            aid_done->artist.empty() ? aid_done->title
+                                     : (aid_done->artist + " - " + aid_done->title);
+        if (current_track_.raw_title.empty()) {
+          current_track_.raw_title = label;
+          current_track_.artist = aid_done->artist;
+          current_track_.title = aid_done->title;
+          current_track_.updated_epoch_ms = now_ms;
+        }
+        show_toast("Identified: " + label, 4500);
+      } else if (!aid_done->error.empty()) {
+        show_toast("Audio ID error: " + aid_done->error, 4500);
+      } else {
+        show_toast("No matching song found");
+      }
+    }
+  }
+
+  void tick_sleep_timer(std::int64_t now_ms) {
+    if (sleep_deadline_ms_ <= 0) return;
+    const std::int64_t rem_ms = sleep_deadline_ms_ - now_ms;
+    if (rem_ms <= 0) {
+      sleep_deadline_ms_ = 0;
+      sleep_remaining_sec_ = 0;
+      engine_.stop();
+      playback_state_ = PlaybackState::stopped;
+      playback_detail_ = "Stopped by sleep timer";
+      apply_engine_volume();
+      show_toast("Sleep timer stopped playback");
+      return;
+    }
+    const std::int32_t rem_sec = static_cast<std::int32_t>((rem_ms + 999) / 1000);
+    if (rem_sec != sleep_remaining_sec_) {
+      sleep_remaining_sec_ = rem_sec;
+      if (settings_.audio.sleep_fade_out && rem_sec <= 30) {
+        const double factor = static_cast<double>(rem_sec) / 30.0;
+        const double base = settings_.audio.volume;
+        engine_.set_volume(static_cast<float>(base * factor));
+      }
+    }
+  }
+
+  void tick_uniqueness_scheduler(std::int64_t now_ms) {
+    if (settings_.uniqueness.mode == UniquenessMode::off) return;
+    if (engine_.state() != PlaybackState::playing || !current_station_) return;
+    const std::int64_t interval_ms =
+        static_cast<std::int64_t>(
+            std::max<std::int32_t>(5, settings_.uniqueness.check_interval_sec)) *
+        1000LL;
+    if (now_ms - last_check_ms_ < interval_ms) return;
+    trigger_uniqueness_check(now_ms, false);
+  }
+
+  void trigger_uniqueness_check(std::int64_t now_ms, bool forced) {
+    if (!current_station_) return;
+    last_check_ms_ = now_ms;
+
+    const auto& ucfg = settings_.uniqueness;
+    const double nov = acoustic_.novelty_score;
+    const bool algo_unique =
+        (nov >= ucfg.novelty_threshold) &&
+        acoustic_.heuristic_type != ContentType::ad &&
+        acoustic_.heuristic_type != ContentType::jingle &&
+        acoustic_.heuristic_type != ContentType::repeat;
+
+    UniquenessDecision algo_dec;
+    algo_dec.is_unique = algo_unique;
+    algo_dec.confidence = algo_unique ? nov : (1.0 - nov);
+    algo_dec.content_type = acoustic_.heuristic_type;
+    algo_dec.reason =
+        algo_unique
+            ? "Acoustic novelty above threshold"
+            : std::format("Low novelty ({:.0f}%) or {}", nov * 100.0,
+                          to_string(acoustic_.heuristic_type));
+    algo_dec.source = "algorithmic";
+    algo_dec.decided_epoch_ms = now_ms;
+
+    const bool want_llm =
+        (ucfg.mode == UniquenessMode::llm) ||
+        (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80));
+    const bool local_no_url_needed =
+        settings_.llm.local_ai_profile == LocalAiProfile::embedded_llama ||
+        settings_.llm.local_ai_profile == LocalAiProfile::low_ram_compat;
+    const bool llm_ready =
+        local_no_url_needed ||
+        (!settings_.llm.base_url.empty() &&
+         llm_analyzer_.can_request(settings_.llm, now_ms));
+
+    if (want_llm && !llm_check_in_flight_ && llm_ready) {
+      agent::EvaluationContext ctx;
+      ctx.current_station = *current_station_;
+      ctx.recent_tracks = recent_tracks_;
+      ctx.acoustic = acoustic_;
+      ctx.candidates = probe_results_;
+      ctx.active_folder_name = folder_name(ucfg.active_folder_id);
+      const LlmConfig cfg = settings_.llm;
+      llm_check_in_flight_ = true;
+      if (llm_worker_.joinable()) {
+        llm_worker_.request_stop();
+        llm_worker_.join();
+      }
+      llm_worker_ = std::jthread([this, cfg, ctx = std::move(ctx)](std::stop_token stop) {
+        auto res = llm_analyzer_.evaluate(cfg, ctx, stop);
+        std::scoped_lock lock(async_mu_);
+        pending_llm_ = std::move(res);
+      });
+      return;
+    }
+
+    apply_decision(algo_dec, now_ms);
+  }
+
+  void apply_decision(const UniquenessDecision& dec, std::int64_t now_ms) {
+    last_decision_ = dec;
+    recent_decisions_.push_back(dec);
+    if (recent_decisions_.size() > 12) {
+      recent_decisions_.erase(recent_decisions_.begin());
+    }
+    if (current_station_) {
+      const auto sw = policy_.evaluate(settings_.uniqueness,
+                                       current_station_->id,
+                                       current_track_.raw_title,
+                                       dec,
+                                       probe_results_,
+                                       now_ms);
+      if (sw.should_switch && sw.target_station_id) {
+        if (const auto* next = find_station(*sw.target_station_id)) {
+          const std::string from_id = current_station_->id;
+          policy_.record_switch(from_id, next->id, now_ms);
+          show_toast("Auto-switched to " + next->name + " (" + sw.reason + ")");
+          start_station(*next, false, now_ms);
+        }
+      }
+    }
+  }
+
+  void switch_to_best_unique(std::int64_t now_ms) {
+    const auto candidates = probe_results_;
+    const std::string cur_id = current_station_ ? current_station_->id : std::string{};
+    const ProbeResult* best = nullptr;
+    for (const auto& c : candidates) {
+      if (!c.reachable || c.station_id == cur_id) continue;
+      if (best == nullptr || c.novelty_score > best->novelty_score) best = &c;
+    }
+    if (best != nullptr) {
+      if (const auto* st = find_station(best->station_id)) {
+        if (!cur_id.empty()) policy_.record_switch(cur_id, st->id, now_ms);
+        start_station(*st, true, now_ms);
+        show_toast("Switched to " + st->name);
+        return;
+      }
+    }
+    const auto folder_list = stations_in_folder(settings_.uniqueness.active_folder_id);
+    if (folder_list.size() > 1) {
+      for (std::size_t i = 0; i < folder_list.size(); ++i) {
+        if (folder_list[i].id == cur_id) {
+          const Station& next = folder_list[(i + 1) % folder_list.size()];
+          start_station(next, true, now_ms);
+          show_toast("Switched to " + next.name);
+          return;
+        }
+      }
+      start_station(folder_list.front(), true, now_ms);
+      show_toast("Switched to " + folder_list.front().name);
+    } else {
+      show_toast("Add more stations to your active folder to switch");
+    }
+  }
+
+  void tick_toast(std::int64_t now_ms) {
+    if (toast_expires_ms_ > 0 && now_ms >= toast_expires_ms_) {
+      toast_expires_ms_ = 0;
+      toast_message_.clear();
+    }
+  }
+
+  std::mutex mu_;
+  bool initialized_ = false;
+  std::string app_version_;
+
+  AppSettings settings_{};
+  LibraryState library_{};
+  std::string selected_folder_id_;
+
+  audio::RadioEngine engine_;
+  dsp::AcousticAnalyzer analyzer_;
+  std::optional<dsp::AnalysisWindow> latest_window_;
+  fingerprint::FingerprintVault vault_;
+  agent::LlmAnalyzer llm_analyzer_;
+  probe::BackgroundProber prober_;
+  autoswitch::AutoSwitchPolicy policy_;
+
+  std::mutex dsp_mu_;
+  std::mutex event_mu_;
+  std::optional<PlaybackState> pending_state_;
+  std::string pending_detail_;
+  std::optional<TrackMeta> pending_meta_;
+
+  std::mutex async_mu_;
+  std::jthread directory_worker_;
+  std::jthread llm_worker_;
+  std::jthread audio_id_worker_;
+  std::optional<std::expected<std::vector<Station>, std::string>> pending_directory_;
+  std::optional<std::expected<UniquenessDecision, std::string>> pending_llm_;
+  std::optional<AudioIdResult> pending_audio_id_;
+
+  std::optional<Station> current_station_;
+  TrackMeta current_track_{};
+  PlaybackState playback_state_ = PlaybackState::stopped;
+  std::string playback_detail_ = "Idle";
+  AudioCodec active_codec_ = AudioCodec::unknown;
+  AcousticFeatures acoustic_{};
+  bool track_pinned_ = false;
+  bool current_track_marked_heard_ = false;
+
+  UniquenessDecision last_decision_{};
+  std::vector<UniquenessDecision> recent_decisions_;
+  std::vector<TrackMeta> recent_tracks_;
+  std::vector<ProbeResult> probe_results_;
+  std::string last_track_announced_;
+  std::vector<std::string> pending_announcements_;
+
+  bool directory_loading_ = false;
+  std::string directory_error_;
+  std::vector<Station> directory_results_;
+
+  bool audio_id_in_flight_ = false;
+  std::optional<AudioIdResult> last_audio_id_;
+
+  bool llm_check_in_flight_ = false;
+  std::int64_t last_check_ms_ = 0;
+  std::int64_t sleep_deadline_ms_ = 0;
+  std::int32_t sleep_remaining_sec_ = 0;
+  std::int64_t toast_expires_ms_ = 0;
+  std::int64_t settings_save_due_ms_ = 0;
+  std::string toast_message_;
+};
+
+IosBridge& bridge() {
+  static IosBridge instance;
+  return instance;
+}
+
+}  // namespace
+
+extern "C" {
+
+void pradio_ios_init(const char* docs_dir, const char* cache_dir) {
+  bridge().init(docs_dir, cache_dir);
+}
+
+void pradio_ios_shutdown(void) {
+  bridge().shutdown();
+}
+
+void pradio_ios_tick(void) {
+  bridge().tick();
+}
+
+void pradio_ios_on_backgrounded(void) {
+  bridge().on_backgrounded();
+}
+
+size_t pradio_ios_pull_pcm(float* interleaved_48k_stereo, size_t max_floats) {
+  return bridge().pull_pcm(interleaved_48k_stereo, max_floats);
+}
+
+char* pradio_ios_copy_state_json(void) {
+  return dup_c_string(bridge().copy_state_json());
+}
+
+void pradio_ios_free_string(char* s) {
+  std::free(s);
+}
+
+char* pradio_ios_take_announcement(void) {
+  return bridge().take_announcement();
+}
+
+void pradio_ios_play_station_id(const char* station_id) {
+  bridge().play_station_id(station_id);
+}
+
+void pradio_ios_play_stream(const char* name, const char* url, const char* country) {
+  bridge().play_stream(name, url, country);
+}
+
+void pradio_ios_toggle_play_stop(void) {
+  bridge().toggle_play_stop();
+}
+
+void pradio_ios_stop(void) {
+  bridge().stop();
+}
+
+void pradio_ios_set_volume(double volume) {
+  bridge().set_volume(volume);
+}
+
+void pradio_ios_toggle_mute(void) {
+  bridge().toggle_mute();
+}
+
+void pradio_ios_next_unique(void) {
+  bridge().next_unique();
+}
+
+void pradio_ios_mark_heard(void) {
+  bridge().mark_heard();
+}
+
+void pradio_ios_toggle_pin(void) {
+  bridge().toggle_pin();
+}
+
+void pradio_ios_announce_now(void) {
+  bridge().announce_now();
+}
+
+void pradio_ios_identify_track(void) {
+  bridge().identify_track();
+}
+
+void pradio_ios_check_uniqueness_now(void) {
+  bridge().check_uniqueness_now();
+}
+
+void pradio_ios_set_sleep_timer_minutes(int minutes) {
+  bridge().set_sleep_timer_minutes(minutes);
+}
+
+void pradio_ios_select_folder(const char* folder_id) {
+  bridge().select_folder(folder_id);
+}
+
+void pradio_ios_set_active_switch_folder(const char* folder_id) {
+  bridge().set_active_switch_folder(folder_id);
+}
+
+void pradio_ios_create_folder(const char* name) {
+  bridge().create_folder(name);
+}
+
+void pradio_ios_add_custom_station(const char* name, const char* url, const char* folder_id) {
+  bridge().add_custom_station(name, url, folder_id);
+}
+
+void pradio_ios_save_directory_station(int result_index, const char* folder_id) {
+  bridge().save_directory_station(result_index, folder_id);
+}
+
+void pradio_ios_remove_station_from_folder(const char* station_id, const char* folder_id) {
+  bridge().remove_station_from_folder(station_id, folder_id);
+}
+
+void pradio_ios_search_directory(const char* query, const char* tag, const char* country) {
+  bridge().search_directory(query, tag, country);
+}
+
+void pradio_ios_fetch_top_directory(int by_votes) {
+  bridge().fetch_top_directory(by_votes);
+}
+
+void pradio_ios_update_settings_json(const char* settings_json) {
+  bridge().update_settings_json(settings_json);
+}
+
+void pradio_ios_reset_settings(void) {
+  bridge().reset_settings();
+}
+
+void pradio_ios_clear_vault(void) {
+  bridge().clear_vault();
+}
+
+}  // extern "C"

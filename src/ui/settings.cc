@@ -198,9 +198,9 @@ private:
         }
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kBuffers = {{
             {300, "Buffer 300 ms"},
-            {450, "Buffer 450 ms (default)"},
-            {800, "Buffer 800 ms"},
-            {1200, "Buffer 1200 ms"},
+            {600, "Buffer 600 ms (default)"},
+            {900, "Buffer 900 ms"},
+            {1500, "Buffer 1500 ms"},
         }};
         for (const auto& [ms, label] : kBuffers) {
           AudioConfig next = a;
@@ -227,6 +227,14 @@ private:
                   u.background_probe_enabled ? "Background Prober: ON (default)"
                                              : "Background Prober: OFF",
                   u.background_probe_enabled);
+        }
+        {
+          UniquenessConfig next = u;
+          next.silence_skip_enabled = !u.silence_skip_enabled;
+          add_btn(app::req::UpdateUniquenessConfig{next},
+                  u.silence_skip_enabled ? "Silence Auto-Skip: ON"
+                                         : "Silence Auto-Skip: OFF (default)",
+                  u.silence_skip_enabled);
         }
         {
           UniquenessConfig next = u;

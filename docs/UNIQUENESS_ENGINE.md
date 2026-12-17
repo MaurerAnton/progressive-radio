@@ -9,7 +9,7 @@ Progressive Radio detects whether a live stream is playing genuinely **unique** 
 2. **Short-Time Spectral Analysis**: 1024-sample Hann-windowed frames (128 ms) stepped every 256 samples (32 ms hop) are transformed via a pure-C++26 iterative radix-2 FFT.
 3. **Dense Differential Sub-Fingerprints (Haitsma-Kalker)**: Spectral energy is integrated across 33 log-spaced Bark bands (120–3600 Hz). Each frame yields a 32-bit sub-fingerprint encoding the sign of the 2D time-frequency energy difference, invariant to overall gain and mild EQ/codec distortion.
 4. **Sparse Constellation Landmarks (Wang/Shazam)**: Local 3×3 time-frequency spectral peaks (up to 6 per frame) are paired with anchor-target neighbors to form 32-bit landmark hashes indexed in an inverted hash table. During evaluation, a time-delta histogram `(query_frame - stored_frame)` identifies aligned repeats even when offset in time.
-5. **Acoustic Descriptors & Loop Detection**: Each analysis window (~5.1 s, 50% overlap) computes RMS dBFS, silence ratio, zero-crossing rate, spectral flatness, spectral flux, and sub-fingerprint autocorrelation across lags 0.8–3.8 s (`loop_periodicity`) to catch repetitive jingles or looped bumpers without metadata.
+5. **Acoustic Descriptors & Loop Detection**: Each analysis window (~5.1 s, 50% overlap) computes RMS dBFS, silence ratio, zero-crossing rate, spectral flatness, spectral flux, and sub-fingerprint autocorrelation across lags 0.8–3.8 s (`loop_periodicity`) to catch repetitive jingles or looped bumpers without metadata. Quiet musical audio (e.g., a -35 dBFS tone) is not classified as silence; only genuine near-zero dead-air frames (`rms_db < -45 dB`) are flagged silent, so intentional quiet passages in tracks are preserved.
 6. **ICY Metadata Normalization & Fuzzy Matching**: `StreamTitle` values are normalized (stripping parentheticals like `(Radio Edit)` or `[Live]`), compared against a rolling 128-track history via a Levenshtein + trigram Jaccard blend, and checked against customizable ad/promo keyword rules.
 7. **Persistent Vault**: Heard fingerprint blocks are stored in a compact versioned binary file (`fingerprints.bin`, `PRFP` magic v1, atomic write) with configurable LRU capacity.
 
@@ -42,6 +42,7 @@ When `UniquenessMode::llm` or `UniquenessMode::hybrid` is selected:
   - `min_listen_sec` prevents leaving a newly tuned station too quickly.
   - `switch_cooldown_sec` rate-limits automatic switches.
   - `confirm_checks` requires consecutive non-unique checks (bypassed immediately for high-confidence explicit ads/repeats).
+  - `silence_skip_enabled` defaults to `false` in v0.3.0 so `ContentType::silence` decisions never trigger auto-switch and intentional artistic pauses in tracks are preserved. When `silence_skip_enabled` is explicitly set to `true`, sustained dead-air `ContentType::silence` becomes eligible to switch only after `confirm_checks` confirmation checks complete.
   - `hysteresis_margin` requires a candidate to beat the threshold by a clear margin.
   - `recent_ban_sec` prevents flip-flopping back to recently left stations.
   - **Manual Overrides**: *Mark as Heard* records the current window immediately into the vault; *Pin Track* locks the player onto the current station/track until unpinned or expired.

@@ -418,6 +418,7 @@ struct UniquenessConfig {
   bool data_saver_mode = false;
   std::int32_t max_fingerprint_blocks = 8000;
   bool persist_fingerprints = true;
+  bool silence_skip_enabled = false;
   std::vector<std::string> ad_keywords = {
       "advertisement", "commercial", "sponsor", "promo",
       "jingle", "traffic", "weather"};
@@ -452,7 +453,7 @@ struct AudioConfig {
   double volume = 0.85;
   bool muted = false;
   VolumeControlMode volume_mode = VolumeControlMode::system;
-  std::int32_t buffer_ms = 450;
+  std::int32_t buffer_ms = 600;
   std::int32_t sleep_timer_minutes = 0;
   bool sleep_fade_out = true;
   bool auto_reconnect = true;

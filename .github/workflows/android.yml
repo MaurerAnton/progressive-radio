@@ -107,6 +107,9 @@ jobs:
             readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -E '\biconv(_open|_close)?(@|[[:space:]]|$)' >&2
             exit 1
           fi
+          # Verify foreground PlaybackService JNI export and DEX class entry.
+          readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -q 'Java_org_progressiveradio_app_PlaybackService_onStartCommand'
+          python3 -c "import zipfile, sys; data = zipfile.ZipFile(sys.argv[1]).read('classes.dex'); assert b'PlaybackService' in data, 'PlaybackService missing from classes.dex'" "$signed"
           python3 test/android_apk_test.py
       - name: Upload signed stripped APK
         uses: actions/upload-artifact@v4
@@ -203,6 +206,9 @@ jobs:
             readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -E '\biconv(_open|_close)?(@|[[:space:]]|$)' >&2
             exit 1
           fi
+          # Verify foreground PlaybackService JNI export and DEX class entry.
+          readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -q 'Java_org_progressiveradio_app_PlaybackService_onStartCommand'
+          python3 -c "import zipfile, sys; data = zipfile.ZipFile(sys.argv[1]).read('classes.dex'); assert b'PlaybackService' in data, 'PlaybackService missing from classes.dex'" "$signed"
           python3 test/android_apk_test.py
       - name: Upload signed stripped APK (llama flavor)
         uses: actions/upload-artifact@v4

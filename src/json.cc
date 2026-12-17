@@ -28,7 +28,7 @@ struct audio_doc {
   double volume = 0.85;
   bool muted = false;
   std::string volume_mode = "system";
-  std::int32_t buffer_ms = 450;
+  std::int32_t buffer_ms = 600;
   std::int32_t sleep_timer_minutes = 0;
   bool sleep_fade_out = true;
   bool auto_reconnect = true;
@@ -54,6 +54,7 @@ struct uniqueness_doc {
   bool data_saver_mode = false;
   std::int32_t max_fingerprint_blocks = 8000;
   bool persist_fingerprints = true;
+  bool silence_skip_enabled = false;
   std::vector<std::string> ad_keywords;
 };
 consteval auto json_schema(knot::type<uniqueness_doc>) { return knot::schema<uniqueness_doc>(); }
@@ -161,6 +162,7 @@ struct uniqueness_read_doc {
   std::optional<bool> data_saver_mode;
   std::optional<std::int32_t> max_fingerprint_blocks;
   std::optional<bool> persist_fingerprints;
+  std::optional<bool> silence_skip_enabled;
   std::optional<std::vector<std::string>> ad_keywords;
 };
 consteval auto json_schema(knot::type<uniqueness_read_doc>) { return knot::schema<uniqueness_read_doc>(); }
@@ -561,6 +563,7 @@ std::string serialize_settings(const AppSettings& settings) {
       .data_saver_mode = settings.uniqueness.data_saver_mode,
       .max_fingerprint_blocks = settings.uniqueness.max_fingerprint_blocks,
       .persist_fingerprints = settings.uniqueness.persist_fingerprints,
+      .silence_skip_enabled = settings.uniqueness.silence_skip_enabled,
       .ad_keywords = settings.uniqueness.ad_keywords,
   };
   doc.llm = llm_doc{
@@ -662,6 +665,7 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
       out.uniqueness.max_fingerprint_blocks = std::max<std::int32_t>(100, *u.max_fingerprint_blocks);
     }
     if (u.persist_fingerprints) out.uniqueness.persist_fingerprints = *u.persist_fingerprints;
+    if (u.silence_skip_enabled) out.uniqueness.silence_skip_enabled = *u.silence_skip_enabled;
     if (u.ad_keywords) out.uniqueness.ad_keywords = *u.ad_keywords;
   }
   if (doc.llm) {

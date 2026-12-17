@@ -53,6 +53,7 @@ if(PRADIO_ANDROID_SDL_SOURCE_DIR)
 endif()
 cme_declare_port(NAME sdl3 PROVIDES SDL3 sdl3 VERSION 3.5.0
   GITHUB_REPOSITORY j4niwzis/SDL GIT_TAG 91c08de87b43fdecc824464fcce15499ccbc7101
+  PATCHES "${CMAKE_CURRENT_LIST_DIR}/patches/sdl-android-volume-keys.patch"
   ${pradio_sdl_source} LICENSE Zlib TARGETS SDL3::SDL3)
 # Static, in libprogressive-radio.so: the DEX loads libprogressive-radio.so
 # (sdl-native-dex --library), whose JNI_OnLoad is SDL's

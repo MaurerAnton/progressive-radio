@@ -151,6 +151,75 @@ PRADIO_TEST(json, settings_backward_compatible_v011) {
   EXPECT_EQ(parsed->audio_id.provider, AudioIdProviderKind::off);
   EXPECT_EQ(parsed->audio_id.endpoint_url, "https://api.audd.io/");
   EXPECT_EQ(parsed->audio_id.sample_seconds, 6);
+  EXPECT_EQ(parsed->audio.buffer_ms, 600);
+  EXPECT_EQ(parsed->uniqueness.silence_skip_enabled, false);
+}
+
+PRADIO_TEST(json, v030_silence_skip_and_buffer_defaults) {
+  // v0.3.0 defaults: silence skipping is disabled, 600 ms audio buffer.
+  const UniquenessConfig uniqueness_defaults{};
+  const AudioConfig audio_defaults{};
+  EXPECT_EQ(uniqueness_defaults.silence_skip_enabled, false);
+  EXPECT_EQ(audio_defaults.buffer_ms, 600);
+
+  // Round-trip silence_skip_enabled = true.
+  AppSettings enabled;
+  enabled.uniqueness.silence_skip_enabled = true;
+  const std::string enabled_raw = json::serialize_settings(enabled);
+  const auto parsed_enabled = json::parse_settings(enabled_raw);
+  EXPECT_TRUE(parsed_enabled.has_value());
+  if (parsed_enabled) {
+    EXPECT_EQ(parsed_enabled->uniqueness.silence_skip_enabled, true);
+    EXPECT_EQ(parsed_enabled->audio.buffer_ms, 600);
+  }
+
+  // Round-trip silence_skip_enabled = false.
+  AppSettings disabled;
+  disabled.uniqueness.silence_skip_enabled = false;
+  const std::string disabled_raw = json::serialize_settings(disabled);
+  const auto parsed_disabled = json::parse_settings(disabled_raw);
+  EXPECT_TRUE(parsed_disabled.has_value());
+  if (parsed_disabled) {
+    EXPECT_EQ(parsed_disabled->uniqueness.silence_skip_enabled, false);
+    EXPECT_EQ(parsed_disabled->audio.buffer_ms, 600);
+  }
+
+  // Legacy v0.1/v0.2 JSON lacking silence_skip_enabled defaults it to false,
+  // and defaults buffer_ms to 600 when absent.
+  const std::string legacy_v02_payload = R"({
+    "audio": {
+      "volume": 0.5,
+      "muted": false
+    },
+    "uniqueness": {
+      "mode": "hybrid",
+      "auto_switch_enabled": true,
+      "novelty_threshold": 0.7
+    }
+  })";
+  const auto parsed_v02 = json::parse_settings(legacy_v02_payload);
+  EXPECT_TRUE(parsed_v02.has_value());
+  if (parsed_v02) {
+    EXPECT_EQ(parsed_v02->uniqueness.silence_skip_enabled, false);
+    EXPECT_EQ(parsed_v02->audio.buffer_ms, 600);
+  }
+
+  // Legacy JSON with an explicit buffer_ms override is preserved cleanly.
+  const std::string legacy_buffer_override = R"({
+    "audio": {
+      "volume": 0.5,
+      "buffer_ms": 450
+    },
+    "uniqueness": {
+      "mode": "algorithmic"
+    }
+  })";
+  const auto parsed_override = json::parse_settings(legacy_buffer_override);
+  EXPECT_TRUE(parsed_override.has_value());
+  if (parsed_override) {
+    EXPECT_EQ(parsed_override->audio.buffer_ms, 450);
+    EXPECT_EQ(parsed_override->uniqueness.silence_skip_enabled, false);
+  }
 }
 
 PRADIO_TEST(json, v020_enum_string_conversions) {

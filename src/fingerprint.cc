@@ -600,7 +600,7 @@ class FingerprintVault {
 
     // 4. Heuristic content type classification.
     const AcousticFeatures& af = win.features;
-    if (af.silence_ratio > 0.8) {
+    if (af.silence_ratio > 0.90) {
       result.heuristic_type = ContentType::silence;
     } else if (matches_ad_keywords(track_title, ad_keywords)) {
       result.heuristic_type = ContentType::ad;

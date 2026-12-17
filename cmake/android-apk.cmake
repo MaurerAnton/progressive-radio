@@ -48,7 +48,7 @@ function(pradio_add_android_apk target)
   # and uses RELR relocations (API 28), so an older Android cannot load it.
   set(PRADIO_ANDROID_TARGET_API 35 CACHE STRING "APK target API")
   set(PRADIO_ANDROID_MIN_API 28 CACHE STRING "APK minimum API")
-  set(PRADIO_ANDROID_VERSION_CODE 3 CACHE STRING "Monotonic APK version code")
+  set(PRADIO_ANDROID_VERSION_CODE 4 CACHE STRING "Monotonic APK version code")
   set(PRADIO_ANDROID_APK_FLAVOR "" CACHE STRING
       "Optional APK flavor suffix (for example llama)")
   set(PRADIO_ANDROID_SDL_DEX_DIR "" CACHE PATH

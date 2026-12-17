@@ -73,4 +73,35 @@ PRADIO_TEST(dsp, analyzer_silence_vs_rich_audio_and_determinism) {
   EXPECT_FALSE(w1.landmarks.empty());
 }
 
+PRADIO_TEST(dsp, quiet_musical_tone_not_classified_as_silence) {
+  // Low-level quiet musical audio (-35 dBFS RMS tone) must not be classified
+  // as dead-air silence, while digital zero silence still is.
+  AcousticAnalyzer quiet_an;
+  constexpr std::int32_t sr = 48000;
+  const std::size_t samples = static_cast<std::size_t>(sr) * 6u;
+  std::vector<float> quiet_pcm(samples);
+  constexpr float two_pi = 2.0f * std::numbers::pi_v<float>;
+  // -35 dBFS RMS implies peak amplitude = sqrt(2) * 10^(-35/20).
+  const float amp = std::sqrt(2.0f) * std::pow(10.0f, -35.0f / 20.0f);
+  for (std::size_t i = 0; i < samples; ++i) {
+    const float t = static_cast<float>(i) / static_cast<float>(sr);
+    quiet_pcm[i] = amp * std::sin(two_pi * 440.0f * t);
+  }
+  quiet_an.push_pcm(quiet_pcm, sr, 1);
+  EXPECT_TRUE(quiet_an.has_window());
+  const auto qwin = quiet_an.take_window(false);
+  EXPECT_NEAR(qwin.features.rms_db, -35.0, 1.0);
+  EXPECT_LT(qwin.features.silence_ratio, 0.2);
+  EXPECT_NE(qwin.features.heuristic_type, ContentType::silence);
+
+  AcousticAnalyzer zero_an;
+  std::vector<float> zero_pcm(samples, 0.0f);
+  zero_an.push_pcm(zero_pcm, sr, 1);
+  EXPECT_TRUE(zero_an.has_window());
+  const auto zwin = zero_an.take_window(false);
+  EXPECT_LT(zwin.features.rms_db, -50.0);
+  EXPECT_GT(zwin.features.silence_ratio, 0.9);
+  EXPECT_EQ(zwin.features.heuristic_type, ContentType::silence);
+}
+
 int main() { return pradio::tests::run(); }

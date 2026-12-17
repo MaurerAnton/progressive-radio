@@ -1,0 +1,2822 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Progressive Radio native iPadOS 15.0+ / iOS 15.0+ UIKit application shell.
+// Pure Objective-C (-fobjc-arc, zero C++ STL). Communicates with the C++26
+// core/network/audio modules exclusively through the C ABI in ios_bridge.h.
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+#import <AVFoundation/AVFoundation.h>
+#import <MediaPlayer/MediaPlayer.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+#import "ios_bridge.h"
+
+#pragma mark - Design Helpers
+
+static UIColor *PRAccentColor(void) {
+  return [UIColor colorWithRed:0.32 green:0.56 blue:1.0 alpha:1.0];
+}
+
+static UIColor *PRCardBackgroundColor(void) {
+  if (@available(iOS 13.0, *)) {
+    return [UIColor secondarySystemGroupedBackgroundColor];
+  }
+  return [UIColor whiteColor];
+}
+
+static UIColor *PRGroupedBackgroundColor(void) {
+  if (@available(iOS 13.0, *)) {
+    return [UIColor systemGroupedBackgroundColor];
+  }
+  return [UIColor groupTableViewBackgroundColor];
+}
+
+static UIColor *PRUniqueColor(void) {
+  return [UIColor colorWithRed:0.18 green:0.72 blue:0.42 alpha:1.0];
+}
+
+static UIColor *PRWarningColor(void) {
+  return [UIColor colorWithRed:0.95 green:0.56 blue:0.18 alpha:1.0];
+}
+
+static UILabel *PRMakeLabel(UIFont *font, UIColor *color) {
+  UILabel *label = [[UILabel alloc] init];
+  label.translatesAutoresizingMaskIntoConstraints = NO;
+  label.font = font;
+  label.textColor = color;
+  label.numberOfLines = 0;
+  return label;
+}
+
+static UIButton *PRMakePillButton(NSString *title, UIColor *bg, UIColor *fg) {
+  UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+  btn.translatesAutoresizingMaskIntoConstraints = NO;
+  [btn setTitle:title forState:UIControlStateNormal];
+  [btn setTitleColor:fg forState:UIControlStateNormal];
+  btn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+  btn.backgroundColor = bg;
+  btn.layer.cornerRadius = 12.0;
+  btn.contentEdgeInsets = UIEdgeInsetsMake(10.0, 14.0, 10.0, 14.0);
+  btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+  btn.titleLabel.minimumScaleFactor = 0.8;
+  return btn;
+}
+
+static UIView *PRMakeCardView(void) {
+  UIView *card = [[UIView alloc] init];
+  card.translatesAutoresizingMaskIntoConstraints = NO;
+  card.backgroundColor = PRCardBackgroundColor();
+  card.layer.cornerRadius = 18.0;
+  card.layer.borderWidth = 1.0;
+  card.layer.borderColor = [UIColor separatorColor].CGColor;
+  return card;
+}
+
+#pragma mark - Spectrum Visualizer View
+
+@interface PRSpectrumView : UIView
+@property(nonatomic, copy) NSArray<NSNumber *> *bars;
+@property(nonatomic, assign) BOOL active;
+@property(nonatomic, strong) UIColor *barColor;
+- (void)setBarsArray:(NSArray<NSNumber *> *)bars active:(BOOL)active;
+@end
+
+@implementation PRSpectrumView {
+  float _values[24];
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+  self = [super initWithFrame:frame];
+  if (self) {
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+    self.layer.cornerRadius = 12.0;
+    self.layer.masksToBounds = YES;
+    self.opaque = YES;
+    _barColor = PRAccentColor();
+    memset(_values, 0, sizeof(_values));
+  }
+  return self;
+}
+
+- (void)setBarsArray:(NSArray<NSNumber *> *)bars active:(BOOL)active {
+  _active = active;
+  NSUInteger count = MIN(bars.count, (NSUInteger)24);
+  for (NSUInteger i = 0; i < 24; i++) {
+    if (i < count) {
+      _values[i] = MAX(0.02f, MIN(1.0f, bars[i].floatValue));
+    } else {
+      _values[i] = 0.02f;
+    }
+  }
+  [self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect {
+  [super drawRect:rect];
+  CGContextRef ctx = UIGraphicsGetCurrentContext();
+  if (!ctx) return;
+
+  CGFloat w = CGRectGetWidth(rect);
+  CGFloat h = CGRectGetHeight(rect);
+  const int count = 24;
+  CGFloat gap = 3.0;
+  CGFloat padX = 8.0;
+  CGFloat padY = 6.0;
+  CGFloat usableW = MAX(1.0, w - padX * 2.0 - gap * (count - 1));
+  CGFloat barW = usableW / (CGFloat)count;
+  CGFloat maxBarH = MAX(2.0, h - padY * 2.0);
+
+  CGContextSetFillColorWithColor(ctx, _barColor.CGColor);
+  for (int i = 0; i < count; i++) {
+    CGFloat v = _active ? (CGFloat)_values[i] : 0.05;
+    v = MAX(0.05, MIN(1.0, v));
+    CGFloat barH = MAX(3.0, v * maxBarH);
+    CGFloat x = padX + (CGFloat)i * (barW + gap);
+    CGFloat y = h - padY - barH;
+    CGRect barRect = CGRectMake(x, y, MAX(2.0, barW), barH);
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:barRect cornerRadius:MIN(barW * 0.5, 3.0)];
+    CGContextAddPath(ctx, path.CGPath);
+    CGContextFillPath(ctx);
+  }
+}
+
+@end
+
+#pragma mark - Base Tab View Controller
+
+@interface PRStateViewController : UIViewController
+- (void)applyState:(NSDictionary *)state;
+@end
+
+@implementation PRStateViewController
+- (void)applyState:(NSDictionary *)state {
+  (void)state;
+}
+@end
+
+#pragma mark - Now Playing View Controller
+
+@interface PRNowPlayingViewController : PRStateViewController <UITextFieldDelegate>
+@property(nonatomic, strong) UIScrollView *scrollView;
+@property(nonatomic, strong) UIStackView *contentStack;
+@property(nonatomic, strong) UILabel *statusPill;
+@property(nonatomic, strong) UILabel *stationLabel;
+@property(nonatomic, strong) UILabel *trackLabel;
+@property(nonatomic, strong) UILabel *codecPill;
+@property(nonatomic, strong) UILabel *noveltyPill;
+@property(nonatomic, strong) PRSpectrumView *spectrumView;
+@property(nonatomic, strong) UIProgressView *noveltyBar;
+@property(nonatomic, strong) UILabel *noveltyCaption;
+@property(nonatomic, strong) UIButton *playStopButton;
+@property(nonatomic, strong) UIButton *nextUniqueButton;
+@property(nonatomic, strong) UIButton *muteButton;
+@property(nonatomic, strong) UIButton *markHeardButton;
+@property(nonatomic, strong) UIButton *pinButton;
+@property(nonatomic, strong) UIButton *speakButton;
+@property(nonatomic, strong) UIButton *identifyButton;
+@property(nonatomic, strong) UIButton *checkButton;
+@property(nonatomic, strong) UILabel *audioIdNote;
+@property(nonatomic, strong) UILabel *volumeLabel;
+@property(nonatomic, strong) UISlider *volumeSlider;
+@property(nonatomic, strong) UIButton *sleepOffButton;
+@property(nonatomic, strong) UIButton *sleep15Button;
+@property(nonatomic, strong) UIButton *sleep30Button;
+@property(nonatomic, strong) UIButton *sleep60Button;
+@property(nonatomic, strong) UIButton *sleepCustomButton;
+@property(nonatomic, strong) UILabel *toastLabel;
+@property(nonatomic, copy) NSString *lastToast;
+@property(nonatomic, assign) BOOL sliderDragging;
+@end
+
+@implementation PRNowPlayingViewController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Now Playing";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+
+  self.scrollView = [[UIScrollView alloc] init];
+  self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.scrollView.alwaysBounceVertical = YES;
+  self.scrollView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+  [self.view addSubview:self.scrollView];
+
+  self.contentStack = [[UIStackView alloc] init];
+  self.contentStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.contentStack.axis = UILayoutConstraintAxisVertical;
+  self.contentStack.spacing = 16.0;
+  self.contentStack.alignment = UIStackViewAlignmentFill;
+  [self.scrollView addSubview:self.contentStack];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+    [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.contentStack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:16.0],
+    [self.contentStack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-24.0],
+    [self.contentStack.centerXAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.centerXAnchor],
+    [self.contentStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16.0],
+    [self.contentStack.trailingAnchor constraintLessThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16.0],
+    [self.contentStack.widthAnchor constraintLessThanOrEqualToConstant:720.0],
+  ]];
+
+  NSLayoutConstraint *fillWidth = [self.contentStack.widthAnchor
+      constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor
+                     constant:-32.0];
+  fillWidth.priority = UILayoutPriorityDefaultHigh - 1;
+  fillWidth.active = YES;
+
+  [self buildHeader];
+  [self buildHeroCard];
+  [self buildUtilityCard];
+  [self buildToastBanner];
+}
+
+- (void)buildHeader {
+  UIStackView *headerRow = [[UIStackView alloc] init];
+  headerRow.axis = UILayoutConstraintAxisHorizontal;
+  headerRow.alignment = UIStackViewAlignmentCenter;
+  headerRow.spacing = 10.0;
+
+  UILabel *title = PRMakeLabel([UIFont systemFontOfSize:24.0 weight:UIFontWeightBold],
+                               [UIColor labelColor]);
+  title.text = @"Progressive Radio";
+  [title setContentHuggingPriority:UILayoutPriorityDefaultLow - 10
+                    forAxis:UILayoutConstraintAxisHorizontal];
+
+  self.statusPill = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+                                [UIColor secondaryLabelColor]);
+  self.statusPill.text = @"  Idle  ";
+  self.statusPill.textAlignment = NSTextAlignmentCenter;
+  self.statusPill.backgroundColor = PRCardBackgroundColor();
+  self.statusPill.layer.cornerRadius = 11.0;
+  self.statusPill.layer.masksToBounds = YES;
+  self.statusPill.numberOfLines = 1;
+  [self.statusPill setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                    forAxis:UILayoutConstraintAxisHorizontal];
+
+  [headerRow addArrangedSubview:title];
+  [headerRow addArrangedSubview:self.statusPill];
+  [self.contentStack addArrangedSubview:headerRow];
+}
+
+- (void)buildHeroCard {
+  UIView *card = PRMakeCardView();
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 12.0;
+  stack.alignment = UIStackViewAlignmentFill;
+  [card addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:16.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+
+  self.stationLabel = PRMakeLabel([UIFont systemFontOfSize:23.0 weight:UIFontWeightBold],
+                                  [UIColor labelColor]);
+  self.stationLabel.text = @"Select a station to listen";
+
+  self.trackLabel = PRMakeLabel([UIFont systemFontOfSize:16.0 weight:UIFontWeightMedium],
+                                [UIColor secondaryLabelColor]);
+  self.trackLabel.text = @"Open Favorites or Explore to begin";
+
+  UIStackView *chipsRow = [[UIStackView alloc] init];
+  chipsRow.axis = UILayoutConstraintAxisHorizontal;
+  chipsRow.spacing = 8.0;
+  chipsRow.alignment = UIStackViewAlignmentCenter;
+
+  self.codecPill = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+                               [UIColor secondaryLabelColor]);
+  self.codecPill.text = @"  Idle  ";
+  self.codecPill.numberOfLines = 1;
+  self.codecPill.layer.cornerRadius = 10.0;
+  self.codecPill.layer.masksToBounds = YES;
+  self.codecPill.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+
+  self.noveltyPill = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+                                 [UIColor whiteColor]);
+  self.noveltyPill.text = @"  Unique  --%  ";
+  self.noveltyPill.numberOfLines = 1;
+  self.noveltyPill.textAlignment = NSTextAlignmentCenter;
+  self.noveltyPill.layer.cornerRadius = 10.0;
+  self.noveltyPill.layer.masksToBounds = YES;
+  self.noveltyPill.backgroundColor = PRUniqueColor();
+
+  [chipsRow addArrangedSubview:self.codecPill];
+  [chipsRow addArrangedSubview:self.noveltyPill];
+  UIView *spacer = [[UIView alloc] init];
+  [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow - 100
+                     forAxis:UILayoutConstraintAxisHorizontal];
+  [chipsRow addArrangedSubview:spacer];
+
+  self.spectrumView = [[PRSpectrumView alloc] initWithFrame:CGRectZero];
+  [self.spectrumView.heightAnchor constraintEqualToConstant:80.0].active = YES;
+
+  self.noveltyBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  self.noveltyBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.noveltyBar.progressTintColor = PRUniqueColor();
+  self.noveltyBar.trackTintColor = [UIColor tertiarySystemGroupedBackgroundColor];
+  self.noveltyBar.layer.cornerRadius = 3.0;
+  self.noveltyBar.clipsToBounds = YES;
+  [self.noveltyBar.heightAnchor constraintEqualToConstant:8.0].active = YES;
+
+  self.noveltyCaption = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                    [UIColor secondaryLabelColor]);
+  self.noveltyCaption.text = @"Acoustic Novelty: --% | Monitoring live audio";
+
+  UIStackView *transportRow = [[UIStackView alloc] init];
+  transportRow.axis = UILayoutConstraintAxisHorizontal;
+  transportRow.spacing = 10.0;
+  transportRow.distribution = UIStackViewDistributionFill;
+  transportRow.alignment = UIStackViewAlignmentFill;
+
+  self.playStopButton = PRMakePillButton(@"Play", PRAccentColor(), [UIColor whiteColor]);
+  self.playStopButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
+  [self.playStopButton.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
+  [self.playStopButton addTarget:self
+                          action:@selector(onPlayStopTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+
+  self.nextUniqueButton = PRMakePillButton(@"Next Unique",
+                                           [UIColor tertiarySystemFillColor],
+                                           [UIColor labelColor]);
+  [self.nextUniqueButton addTarget:self
+                             action:@selector(onNextUniqueTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+
+  self.muteButton = PRMakePillButton(@"Mute",
+                                     [UIColor tertiarySystemFillColor],
+                                     [UIColor labelColor]);
+  [self.muteButton addTarget:self
+                       action:@selector(onMuteTapped)
+             forControlEvents:UIControlEventTouchUpInside];
+
+  [transportRow addArrangedSubview:self.playStopButton];
+  [transportRow addArrangedSubview:self.nextUniqueButton];
+  [transportRow addArrangedSubview:self.muteButton];
+
+  UIStackView *actionsRow1 = [[UIStackView alloc] init];
+  actionsRow1.axis = UILayoutConstraintAxisHorizontal;
+  actionsRow1.spacing = 8.0;
+  actionsRow1.distribution = UIStackViewDistributionFillEqually;
+
+  self.markHeardButton = PRMakePillButton(@"Mark Heard",
+                                          [UIColor tertiarySystemFillColor],
+                                          [UIColor labelColor]);
+  [self.markHeardButton addTarget:self
+                            action:@selector(onMarkHeardTapped)
+                  forControlEvents:UIControlEventTouchUpInside];
+
+  self.pinButton = PRMakePillButton(@"Pin Track",
+                                    [UIColor tertiarySystemFillColor],
+                                    [UIColor labelColor]);
+  [self.pinButton addTarget:self
+                      action:@selector(onPinTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+
+  self.speakButton = PRMakePillButton(@"Speak",
+                                      [UIColor tertiarySystemFillColor],
+                                      [UIColor labelColor]);
+  [self.speakButton addTarget:self
+                        action:@selector(onSpeakTapped)
+              forControlEvents:UIControlEventTouchUpInside];
+
+  [actionsRow1 addArrangedSubview:self.markHeardButton];
+  [actionsRow1 addArrangedSubview:self.pinButton];
+  [actionsRow1 addArrangedSubview:self.speakButton];
+
+  UIStackView *actionsRow2 = [[UIStackView alloc] init];
+  actionsRow2.axis = UILayoutConstraintAxisHorizontal;
+  actionsRow2.spacing = 8.0;
+  actionsRow2.distribution = UIStackViewDistributionFillEqually;
+
+  self.identifyButton = PRMakePillButton(@"Identify Song",
+                                         PRAccentColor(),
+                                         [UIColor whiteColor]);
+  [self.identifyButton addTarget:self
+                           action:@selector(onIdentifyTapped)
+                 forControlEvents:UIControlEventTouchUpInside];
+
+  self.checkButton = PRMakePillButton(@"Check AI",
+                                      [UIColor tertiarySystemFillColor],
+                                      [UIColor labelColor]);
+  [self.checkButton addTarget:self
+                        action:@selector(onCheckTapped)
+              forControlEvents:UIControlEventTouchUpInside];
+
+  [actionsRow2 addArrangedSubview:self.identifyButton];
+  [actionsRow2 addArrangedSubview:self.checkButton];
+
+  self.audioIdNote = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular],
+                                 [UIColor tertiaryLabelColor]);
+  self.audioIdNote.text = @"Audio ID ready";
+
+  [stack addArrangedSubview:self.stationLabel];
+  [stack addArrangedSubview:self.trackLabel];
+  [stack addArrangedSubview:chipsRow];
+  [stack addArrangedSubview:self.spectrumView];
+  [stack addArrangedSubview:self.noveltyBar];
+  [stack addArrangedSubview:self.noveltyCaption];
+  [stack addArrangedSubview:transportRow];
+  [stack addArrangedSubview:actionsRow1];
+  [stack addArrangedSubview:actionsRow2];
+  [stack addArrangedSubview:self.audioIdNote];
+
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildUtilityCard {
+  UIView *card = PRMakeCardView();
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 12.0;
+  stack.alignment = UIStackViewAlignmentFill;
+  [card addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+
+  self.volumeLabel = PRMakeLabel([UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium],
+                                 [UIColor secondaryLabelColor]);
+  self.volumeLabel.text = @"Volume: 85%  |  Sleep Timer: Off";
+
+  self.volumeSlider = [[UISlider alloc] init];
+  self.volumeSlider.translatesAutoresizingMaskIntoConstraints = NO;
+  self.volumeSlider.minimumValue = 0.0;
+  self.volumeSlider.maximumValue = 1.0;
+  self.volumeSlider.value = 0.85;
+  self.volumeSlider.continuous = YES;
+  self.volumeSlider.minimumTrackTintColor = PRAccentColor();
+  [self.volumeSlider addTarget:self
+                        action:@selector(onVolumeChanged:)
+              forControlEvents:UIControlEventValueChanged];
+  [self.volumeSlider addTarget:self
+                        action:@selector(onVolumeTouchDown:)
+              forControlEvents:UIControlEventTouchDown];
+  [self.volumeSlider addTarget:self
+                        action:@selector(onVolumeTouchUp:)
+              forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside |
+                               UIControlEventTouchCancel)];
+
+  UILabel *sleepHeading = PRMakeLabel([UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium],
+                                      [UIColor secondaryLabelColor]);
+  sleepHeading.text = @"Sleep Timer";
+
+  UIStackView *sleepRow = [[UIStackView alloc] init];
+  sleepRow.axis = UILayoutConstraintAxisHorizontal;
+  sleepRow.spacing = 8.0;
+  sleepRow.distribution = UIStackViewDistributionFillEqually;
+
+  self.sleepOffButton = PRMakePillButton(@"Off", [UIColor tertiarySystemFillColor],
+                                         [UIColor labelColor]);
+  [self.sleepOffButton addTarget:self
+                          action:@selector(onSleepOffTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+
+  self.sleep15Button = PRMakePillButton(@"15m", [UIColor tertiarySystemFillColor],
+                                        [UIColor labelColor]);
+  [self.sleep15Button addTarget:self
+                         action:@selector(onSleep15Tapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
+  self.sleep30Button = PRMakePillButton(@"30m", [UIColor tertiarySystemFillColor],
+                                        [UIColor labelColor]);
+  [self.sleep30Button addTarget:self
+                         action:@selector(onSleep30Tapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
+  self.sleep60Button = PRMakePillButton(@"60m", [UIColor tertiarySystemFillColor],
+                                        [UIColor labelColor]);
+  [self.sleep60Button addTarget:self
+                         action:@selector(onSleep60Tapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
+  self.sleepCustomButton = PRMakePillButton(@"Custom", [UIColor tertiarySystemFillColor],
+                                            [UIColor labelColor]);
+  [self.sleepCustomButton addTarget:self
+                             action:@selector(onSleepCustomTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+
+  [sleepRow addArrangedSubview:self.sleepOffButton];
+  [sleepRow addArrangedSubview:self.sleep15Button];
+  [sleepRow addArrangedSubview:self.sleep30Button];
+  [sleepRow addArrangedSubview:self.sleep60Button];
+  [sleepRow addArrangedSubview:self.sleepCustomButton];
+
+  [stack addArrangedSubview:self.volumeLabel];
+  [stack addArrangedSubview:self.volumeSlider];
+  [stack addArrangedSubview:sleepHeading];
+  [stack addArrangedSubview:sleepRow];
+
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildToastBanner {
+  self.toastLabel = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold],
+                                [UIColor whiteColor]);
+  self.toastLabel.textAlignment = NSTextAlignmentCenter;
+  self.toastLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.82];
+  self.toastLabel.layer.cornerRadius = 14.0;
+  self.toastLabel.layer.masksToBounds = YES;
+  self.toastLabel.alpha = 0.0;
+  self.toastLabel.numberOfLines = 2;
+  [self.contentStack addArrangedSubview:self.toastLabel];
+}
+
+- (void)viewDidLayoutSubviews {
+  [super viewDidLayoutSubviews];
+  self.statusPill.layer.cornerRadius = MIN(14.0, CGRectGetHeight(self.statusPill.bounds) * 0.5);
+}
+
+- (void)applyState:(NSDictionary *)state {
+  NSString *playbackState = state[@"playback_state"] ?: @"stopped";
+  NSString *playbackDetail = state[@"playback_detail"] ?: @"";
+  NSString *codec = state[@"codec"] ?: @"unknown";
+  NSDictionary *station = [state[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? state[@"current_station"]
+                              : nil;
+  NSDictionary *track = [state[@"current_track"] isKindOfClass:[NSDictionary class]]
+                            ? state[@"current_track"]
+                            : nil;
+  NSDictionary *settings = [state[@"settings"] isKindOfClass:[NSDictionary class]]
+                               ? state[@"settings"]
+                               : nil;
+  NSDictionary *audioSettings = [settings[@"audio"] isKindOfClass:[NSDictionary class]]
+                                    ? settings[@"audio"]
+                                    : nil;
+
+  BOOL playing = [playbackState isEqualToString:@"playing"];
+  BOOL active = playing || [playbackState isEqualToString:@"connecting"] ||
+                [playbackState isEqualToString:@"buffering"];
+
+  NSString *pillText = [NSString stringWithFormat:@"%@", [playbackState uppercaseString]];
+  self.statusPill.text = [NSString stringWithFormat:@"  %@  ", pillText];
+  if ([playbackState isEqualToString:@"playing"]) {
+    self.statusPill.backgroundColor = PRUniqueColor();
+    self.statusPill.textColor = [UIColor whiteColor];
+  } else if ([playbackState isEqualToString:@"error"]) {
+    self.statusPill.backgroundColor = [UIColor systemRedColor];
+    self.statusPill.textColor = [UIColor whiteColor];
+  } else if (active) {
+    self.statusPill.backgroundColor = PRWarningColor();
+    self.statusPill.textColor = [UIColor whiteColor];
+  } else {
+    self.statusPill.backgroundColor = PRCardBackgroundColor();
+    self.statusPill.textColor = [UIColor secondaryLabelColor];
+  }
+
+  if (station) {
+    self.stationLabel.text = station[@"name"] ?: @"Unknown Station";
+    NSString *streamURL = station[@"stream_url"] ?: @"";
+    NSString *rawTitle = track[@"raw_title"] ?: @"";
+    if (rawTitle.length > 0) {
+      self.trackLabel.text = rawTitle;
+    } else if (playbackDetail.length > 0 && !playing) {
+      self.trackLabel.text = playbackDetail;
+    } else {
+      self.trackLabel.text = streamURL;
+    }
+    NSString *country = station[@"country"] ?: @"";
+    NSString *codecStr = station[@"codec"] ?: @"";
+    NSString *codecDisplay = codecStr.length > 0 ? codecStr : [codec uppercaseString];
+    NSNumber *bitrate = [station[@"bitrate"] isKindOfClass:[NSNumber class]] ? station[@"bitrate"] : @0;
+    NSString *codecLine = [NSString stringWithFormat:@" %@ %@ kbps%@ ",
+                                                     codecDisplay,
+                                                     bitrate,
+                                                     country.length > 0
+                                                         ? [NSString stringWithFormat:@" • %@", country]
+                                                         : @""];
+    self.codecPill.text = codecLine;
+  } else {
+    self.stationLabel.text = @"Select a station to listen";
+    self.trackLabel.text = playbackDetail.length > 0 ? playbackDetail : @"Open Favorites or Explore";
+    self.codecPill.text = @"  Idle  ";
+  }
+
+  double novelty = [state[@"novelty_score"] isKindOfClass:[NSNumber class]]
+                       ? [state[@"novelty_score"] doubleValue]
+                       : 0.0;
+  NSString *heuristic = state[@"heuristic_type"] ?: @"unknown";
+  int pct = (int)lround(novelty * 100.0);
+  self.noveltyBar.progress = (float)novelty;
+  BOOL isUnique = (novelty >= 0.68);
+  self.noveltyBar.progressTintColor = isUnique ? PRUniqueColor() : PRWarningColor();
+  self.noveltyPill.text = [NSString stringWithFormat:@"  %@ %d%%  ",
+                                                     isUnique ? @"Unique" : @"Repeat", pct];
+  self.noveltyPill.backgroundColor = isUnique ? PRUniqueColor() : PRWarningColor();
+  self.noveltyPill.textColor = [UIColor whiteColor];
+
+  NSDictionary *lastDecision = [state[@"last_decision"] isKindOfClass:[NSDictionary class]]
+                                   ? state[@"last_decision"]
+                                   : nil;
+  NSString *reason = [lastDecision[@"reason"] isKindOfClass:[NSString class]]
+                         ? lastDecision[@"reason"]
+                         : @"Monitoring live audio";
+  if (reason.length == 0) reason = @"Monitoring live audio";
+  self.noveltyCaption.text = [NSString stringWithFormat:@"Acoustic Novelty: %d%% • %@ • Decision: %@",
+                                                        pct, heuristic, reason];
+
+  NSArray<NSNumber *> *bars = [state[@"spectrum_bars"] isKindOfClass:[NSArray class]]
+                                  ? state[@"spectrum_bars"]
+                                  : @[];
+  BOOL showViz = YES;
+  if (settings && [settings[@"appearance"] isKindOfClass:[NSDictionary class]]) {
+    NSDictionary *app = settings[@"appearance"];
+    if ([app[@"show_visualizer"] isKindOfClass:[NSNumber class]]) {
+      showViz = [app[@"show_visualizer"] boolValue];
+    }
+  }
+  [self.spectrumView setBarsArray:bars active:(playing && showViz)];
+
+  [self.playStopButton setTitle:(active ? @"Stop" : @"Play") forState:UIControlStateNormal];
+
+  BOOL muted = [state[@"muted"] isKindOfClass:[NSNumber class]] &&
+               [state[@"muted"] boolValue];
+  [self.muteButton setTitle:(muted ? @"Unmute" : @"Mute") forState:UIControlStateNormal];
+  self.muteButton.backgroundColor =
+      muted ? [UIColor systemOrangeColor] : [UIColor tertiarySystemFillColor];
+  [self.muteButton setTitleColor:(muted ? [UIColor whiteColor] : [UIColor labelColor])
+                        forState:UIControlStateNormal];
+
+  BOOL pinned = [state[@"track_pinned"] isKindOfClass:[NSNumber class]] &&
+                [state[@"track_pinned"] boolValue];
+  [self.pinButton setTitle:(pinned ? @"Pinned" : @"Pin Track") forState:UIControlStateNormal];
+  self.pinButton.backgroundColor =
+      pinned ? [PRAccentColor() colorWithAlphaComponent:0.22] : [UIColor tertiarySystemFillColor];
+
+  BOOL marked = [state[@"track_marked_heard"] isKindOfClass:[NSNumber class]] &&
+                [state[@"track_marked_heard"] boolValue];
+  [self.markHeardButton setTitle:(marked ? @"Marked" : @"Mark Heard")
+                        forState:UIControlStateNormal];
+  self.markHeardButton.backgroundColor =
+      marked ? [PRAccentColor() colorWithAlphaComponent:0.22] : [UIColor tertiarySystemFillColor];
+
+  BOOL identifying = [state[@"audio_id_in_flight"] isKindOfClass:[NSNumber class]] &&
+                     [state[@"audio_id_in_flight"] boolValue];
+  [self.identifyButton setTitle:(identifying ? @"Identifying..." : @"Identify Song")
+                       forState:UIControlStateNormal];
+
+  NSDictionary *lastAudioId = [state[@"last_audio_id"] isKindOfClass:[NSDictionary class]]
+                                  ? state[@"last_audio_id"]
+                                  : nil;
+  if (identifying) {
+    self.audioIdNote.text = @"Audio identification in progress...";
+    self.audioIdNote.textColor = [UIColor secondaryLabelColor];
+  } else if (lastAudioId) {
+    BOOL matched = [lastAudioId[@"matched"] isKindOfClass:[NSNumber class]] &&
+                   [lastAudioId[@"matched"] boolValue];
+    NSString *artist = [lastAudioId[@"artist"] isKindOfClass:[NSString class]]
+                           ? lastAudioId[@"artist"]
+                           : @"";
+    NSString *title = [lastAudioId[@"title"] isKindOfClass:[NSString class]]
+                          ? lastAudioId[@"title"]
+                          : @"";
+    NSString *err = [lastAudioId[@"error"] isKindOfClass:[NSString class]]
+                        ? lastAudioId[@"error"]
+                        : @"";
+    if (matched) {
+      self.audioIdNote.text = artist.length > 0
+                                  ? [NSString stringWithFormat:@"Identified: %@ - %@", artist, title]
+                                  : [NSString stringWithFormat:@"Identified: %@", title];
+      self.audioIdNote.textColor = PRUniqueColor();
+    } else if (err.length > 0) {
+      self.audioIdNote.text = [NSString stringWithFormat:@"Audio ID error: %@", err];
+      self.audioIdNote.textColor = [UIColor systemRedColor];
+    } else {
+      self.audioIdNote.text = @"No matching track found";
+      self.audioIdNote.textColor = [UIColor tertiaryLabelColor];
+    }
+  } else {
+    self.audioIdNote.text = @"Audio ID ready (configure provider in Settings)";
+    self.audioIdNote.textColor = [UIColor tertiaryLabelColor];
+  }
+
+  double volume = [state[@"volume"] isKindOfClass:[NSNumber class]]
+                      ? [state[@"volume"] doubleValue]
+                      : 0.85;
+  NSInteger sleepSec = [state[@"sleep_remaining_sec"] isKindOfClass:[NSNumber class]]
+                           ? [state[@"sleep_remaining_sec"] integerValue]
+                           : 0;
+  NSString *sleepStr = sleepSec > 0
+                           ? [NSString stringWithFormat:@"%ldm %lds",
+                                                        (long)(sleepSec / 60),
+                                                        (long)(sleepSec % 60)]
+                           : @"Off";
+  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+                                                     (int)lround(volume * 100.0), sleepStr];
+
+  if (!self.sliderDragging) {
+    self.volumeSlider.value = (float)volume;
+  }
+
+  UIColor *activeSleepBg = [PRAccentColor() colorWithAlphaComponent:0.22];
+  UIColor *idleSleepBg = [UIColor tertiarySystemFillColor];
+  self.sleepOffButton.backgroundColor = (sleepSec == 0) ? activeSleepBg : idleSleepBg;
+  BOOL is15 = (sleepSec > 14 * 60 && sleepSec <= 15 * 60);
+  BOOL is30 = (sleepSec > 29 * 60 && sleepSec <= 30 * 60);
+  BOOL is60 = (sleepSec > 59 * 60 && sleepSec <= 60 * 60);
+  self.sleep15Button.backgroundColor = is15 ? activeSleepBg : idleSleepBg;
+  self.sleep30Button.backgroundColor = is30 ? activeSleepBg : idleSleepBg;
+  self.sleep60Button.backgroundColor = is60 ? activeSleepBg : idleSleepBg;
+  (void)audioSettings;
+
+  NSString *toast = [state[@"toast_message"] isKindOfClass:[NSString class]]
+                        ? state[@"toast_message"]
+                        : @"";
+  if (![toast isEqualToString:self.lastToast ?: @""]) {
+    self.lastToast = toast;
+    if (toast.length > 0) {
+      self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", toast];
+      [UIView animateWithDuration:0.2
+                       animations:^{
+                         self.toastLabel.alpha = 1.0;
+                       }];
+    } else {
+      [UIView animateWithDuration:0.3
+                       animations:^{
+                         self.toastLabel.alpha = 0.0;
+                       }];
+    }
+  }
+}
+
+- (void)onPlayStopTapped {
+  pradio_ios_toggle_play_stop();
+}
+
+- (void)onNextUniqueTapped {
+  pradio_ios_next_unique();
+}
+
+- (void)onMuteTapped {
+  pradio_ios_toggle_mute();
+}
+
+- (void)onMarkHeardTapped {
+  pradio_ios_mark_heard();
+}
+
+- (void)onPinTapped {
+  pradio_ios_toggle_pin();
+}
+
+- (void)onSpeakTapped {
+  pradio_ios_announce_now();
+}
+
+- (void)onIdentifyTapped {
+  pradio_ios_identify_track();
+}
+
+- (void)onCheckTapped {
+  pradio_ios_check_uniqueness_now();
+}
+
+- (void)onVolumeTouchDown:(UISlider *)sender {
+  (void)sender;
+  self.sliderDragging = YES;
+}
+
+- (void)onVolumeTouchUp:(UISlider *)sender {
+  (void)sender;
+  self.sliderDragging = NO;
+}
+
+- (void)onVolumeChanged:(UISlider *)sender {
+  pradio_ios_set_volume((double)sender.value);
+}
+
+- (void)onSleepOffTapped {
+  pradio_ios_set_sleep_timer_minutes(0);
+}
+
+- (void)onSleep15Tapped {
+  pradio_ios_set_sleep_timer_minutes(15);
+}
+
+- (void)onSleep30Tapped {
+  pradio_ios_set_sleep_timer_minutes(30);
+}
+
+- (void)onSleep60Tapped {
+  pradio_ios_set_sleep_timer_minutes(60);
+}
+
+- (void)onSleepCustomTapped {
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:@"Custom Sleep Timer"
+                                          message:@"Enter minutes (0 to disable, max 720)"
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+    textField.placeholder = @"Minutes";
+    textField.keyboardType = UIKeyboardTypeNumberPad;
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Set"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+    UITextField *tf = alert.textFields.firstObject;
+    int mins = tf.text.length > 0 ? tf.text.intValue : 0;
+    if (mins < 0) mins = 0;
+    if (mins > 720) mins = 720;
+    pradio_ios_set_sleep_timer_minutes(mins);
+  }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Favorites View Controller
+
+@interface PRFavoritesViewController : PRStateViewController <UITableViewDataSource, UITableViewDelegate>
+@property(nonatomic, strong) UILabel *subtitleLabel;
+@property(nonatomic, strong) UIScrollView *foldersScroll;
+@property(nonatomic, strong) UIStackView *foldersStack;
+@property(nonatomic, strong) UIButton *useSwitchFolderButton;
+@property(nonatomic, strong) UITableView *tableView;
+@property(nonatomic, strong) UILabel *emptyLabel;
+@property(nonatomic, strong) NSArray<NSDictionary *> *folders;
+@property(nonatomic, strong) NSArray<NSDictionary *> *savedStations;
+@property(nonatomic, copy) NSString *selectedFolderId;
+@property(nonatomic, copy) NSString *activeSwitchFolderId;
+@property(nonatomic, strong) NSArray<NSDictionary *> *displayStations;
+@property(nonatomic, copy) NSString *currentStationId;
+@property(nonatomic, copy) NSString *playbackState;
+@end
+
+@implementation PRFavoritesViewController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Favorites";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+
+  self.subtitleLabel = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                   [UIColor secondaryLabelColor]);
+  self.subtitleLabel.text = @"Smart Switch watches: Favorites";
+  [self.view addSubview:self.subtitleLabel];
+
+  self.foldersScroll = [[UIScrollView alloc] init];
+  self.foldersScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.foldersScroll.showsHorizontalScrollIndicator = NO;
+  [self.view addSubview:self.foldersScroll];
+
+  self.foldersStack = [[UIStackView alloc] init];
+  self.foldersStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.foldersStack.axis = UILayoutConstraintAxisHorizontal;
+  self.foldersStack.spacing = 8.0;
+  self.foldersStack.alignment = UIStackViewAlignmentCenter;
+  [self.foldersScroll addSubview:self.foldersStack];
+
+  UIStackView *actionsRow = [[UIStackView alloc] init];
+  actionsRow.translatesAutoresizingMaskIntoConstraints = NO;
+  actionsRow.axis = UILayoutConstraintAxisHorizontal;
+  actionsRow.spacing = 8.0;
+  actionsRow.distribution = UIStackViewDistributionFillEqually;
+
+  UIButton *newFolderBtn = PRMakePillButton(@"+ Folder", [UIColor tertiarySystemFillColor],
+                                            [UIColor labelColor]);
+  [newFolderBtn addTarget:self
+                   action:@selector(onNewFolderTapped)
+         forControlEvents:UIControlEventTouchUpInside];
+
+  UIButton *addStreamBtn = PRMakePillButton(@"+ Stream", [UIColor tertiarySystemFillColor],
+                                            [UIColor labelColor]);
+  [addStreamBtn addTarget:self
+                   action:@selector(onAddStreamTapped)
+         forControlEvents:UIControlEventTouchUpInside];
+
+  self.useSwitchFolderButton = PRMakePillButton(@"Use for Auto-Switch", PRAccentColor(),
+                                                [UIColor whiteColor]);
+  [self.useSwitchFolderButton addTarget:self
+                                 action:@selector(onUseSwitchFolderTapped)
+                       forControlEvents:UIControlEventTouchUpInside];
+
+  [actionsRow addArrangedSubview:newFolderBtn];
+  [actionsRow addArrangedSubview:addStreamBtn];
+  [actionsRow addArrangedSubview:self.useSwitchFolderButton];
+  [self.view addSubview:actionsRow];
+
+  self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+  self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tableView.dataSource = self;
+  self.tableView.delegate = self;
+  self.tableView.rowHeight = UITableViewAutomaticDimension;
+  self.tableView.estimatedRowHeight = 64.0;
+  [self.view addSubview:self.tableView];
+
+  self.emptyLabel = PRMakeLabel([UIFont systemFontOfSize:15.0 weight:UIFontWeightRegular],
+                                [UIColor secondaryLabelColor]);
+  self.emptyLabel.text = @"No stations in this folder yet.";
+  self.emptyLabel.textAlignment = NSTextAlignmentCenter;
+  self.emptyLabel.hidden = YES;
+  [self.view addSubview:self.emptyLabel];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.subtitleLabel.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10.0],
+    [self.subtitleLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+    [self.subtitleLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+
+    [self.foldersScroll.topAnchor constraintEqualToAnchor:self.subtitleLabel.bottomAnchor constant:10.0],
+    [self.foldersScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.foldersScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.foldersScroll.heightAnchor constraintEqualToConstant:44.0],
+
+    [self.foldersStack.topAnchor constraintEqualToAnchor:self.foldersScroll.contentLayoutGuide.topAnchor],
+    [self.foldersStack.bottomAnchor constraintEqualToAnchor:self.foldersScroll.contentLayoutGuide.bottomAnchor],
+    [self.foldersStack.leadingAnchor constraintEqualToAnchor:self.foldersScroll.contentLayoutGuide.leadingAnchor constant:16.0],
+    [self.foldersStack.trailingAnchor constraintEqualToAnchor:self.foldersScroll.contentLayoutGuide.trailingAnchor constant:-16.0],
+    [self.foldersStack.heightAnchor constraintEqualToAnchor:self.foldersScroll.frameLayoutGuide.heightAnchor],
+
+    [actionsRow.topAnchor constraintEqualToAnchor:self.foldersScroll.bottomAnchor constant:10.0],
+    [actionsRow.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
+    [actionsRow.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
+
+    [self.tableView.topAnchor constraintEqualToAnchor:actionsRow.bottomAnchor constant:8.0],
+    [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+    [self.emptyLabel.centerXAnchor constraintEqualToAnchor:self.tableView.centerXAnchor],
+    [self.emptyLabel.centerYAnchor constraintEqualToAnchor:self.tableView.centerYAnchor],
+    [self.emptyLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:24.0],
+    [self.emptyLabel.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-24.0],
+  ]];
+}
+
+- (void)applyState:(NSDictionary *)state {
+  NSArray *folders = [state[@"folders"] isKindOfClass:[NSArray class]] ? state[@"folders"] : @[];
+  NSArray *saved = [state[@"saved_stations"] isKindOfClass:[NSArray class]] ? state[@"saved_stations"] : @[];
+  NSString *selected = [state[@"selected_folder_id"] isKindOfClass:[NSString class]]
+                           ? state[@"selected_folder_id"]
+                           : @"default";
+  NSDictionary *settings = [state[@"settings"] isKindOfClass:[NSDictionary class]]
+                               ? state[@"settings"]
+                               : nil;
+  NSDictionary *uniq = [settings[@"uniqueness"] isKindOfClass:[NSDictionary class]]
+                           ? settings[@"uniqueness"]
+                           : nil;
+  NSString *activeSwitch = [uniq[@"active_folder_id"] isKindOfClass:[NSString class]]
+                               ? uniq[@"active_folder_id"]
+                               : @"default";
+
+  BOOL foldersChanged = ![self.selectedFolderId isEqualToString:selected] ||
+                        ![self.activeSwitchFolderId isEqualToString:activeSwitch] ||
+                        self.foldersStack.arrangedSubviews.count == 0 ||
+                        self.folders.count != folders.count ||
+                        !self.lastFoldersSnapshotEqual(folders);
+
+  self.folders = folders;
+  self.savedStations = saved;
+  self.selectedFolderId = selected;
+  self.activeSwitchFolderId = activeSwitch;
+
+  NSDictionary *curStation = [state[@"current_station"] isKindOfClass:[NSDictionary class]]
+                                 ? state[@"current_station"]
+                                 : nil;
+  NSString *curStationId = [curStation[@"id"] isKindOfClass:[NSString class]] ? curStation[@"id"] : @"";
+  NSString *prevState = self.playbackState ?: @"";
+  NSString *curState = [state[@"playback_state"] isKindOfClass:[NSString class]]
+                           ? state[@"playback_state"]
+                           : @"stopped";
+  self.currentStationId = curStationId;
+  self.playbackState = curState;
+
+  NSString *switchFolderName = activeSwitch;
+  for (NSDictionary *f in folders) {
+    if ([f[@"id"] isEqual:activeSwitch]) {
+      switchFolderName = f[@"name"] ?: activeSwitch;
+      break;
+    }
+  }
+  self.subtitleLabel.text = [NSString stringWithFormat:@"Smart Switch watches: %@", switchFolderName];
+
+  BOOL isCurrentActiveSwitch = [activeSwitch isEqualToString:selected];
+  [self.useSwitchFolderButton
+      setTitle:(isCurrentActiveSwitch ? @"Active Smart Switch Folder" : @"Use for Auto-Switch")
+      forState:UIControlStateNormal];
+  self.useSwitchFolderButton.backgroundColor =
+      isCurrentActiveSwitch ? PRUniqueColor() : PRAccentColor();
+
+  // Filter stations for selected folder.
+  NSMutableArray<NSDictionary *> *shown = [NSMutableArray array];
+  for (NSDictionary *f in folders) {
+    if ([f[@"id"] isEqual:selected]) {
+      NSArray *ids = [f[@"station_ids"] isKindOfClass:[NSArray class]] ? f[@"station_ids"] : @[];
+      for (NSString *sid in ids) {
+        for (NSDictionary *st in saved) {
+          if ([st[@"id"] isEqual:sid]) {
+            [shown addObject:st];
+            break;
+          }
+        }
+      }
+      break;
+    }
+  }
+  BOOL stationsChanged = (self.displayStations.count != shown.count) ||
+                         self.emptyLabel.hidden != (shown.count > 0);
+  if (!stationsChanged) {
+    for (NSUInteger i = 0; i < shown.count; i++) {
+      if (![shown[i][@"id"] isEqual:self.displayStations[i][@"id"]] ||
+          ![shown[i][@"name"] isEqual:self.displayStations[i][@"name"]]) {
+        stationsChanged = YES;
+        break;
+      }
+    }
+  }
+  BOOL highlightChanged = ![self.currentStationId isEqualToString:curStationId] ||
+                          ![self.playbackState isEqualToString:prevState];
+  self.displayStations = shown;
+  self.emptyLabel.hidden = (shown.count > 0);
+  if (stationsChanged || highlightChanged) {
+    [self.tableView reloadData];
+  }
+
+  if (foldersChanged) {
+    [self rebuildFolderChips];
+  }
+}
+
+- (BOOL)lastFoldersSnapshotEqual:(NSArray *)folders {
+  for (NSUInteger i = 0; i < folders.count; i++) {
+    NSDictionary *a = folders[i];
+    NSDictionary *b = self.folders[i];
+    if (![a[@"id"] isEqual:b[@"id"]] || ![a[@"name"] isEqual:b[@"name"]]) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
+- (void)rebuildFolderChips {
+  for (UIView *v in [self.foldersStack.arrangedSubviews copy]) {
+    [self.foldersStack removeArrangedSubview:v];
+    [v removeFromSuperview];
+  }
+  NSInteger idx = 0;
+  for (NSDictionary *f in self.folders) {
+    NSString *fid = f[@"id"] ?: @"";
+    NSString *fname = f[@"name"] ?: fid;
+    NSNumber *count = [f[@"station_count"] isKindOfClass:[NSNumber class]] ? f[@"station_count"] : @0;
+    BOOL selected = [fid isEqualToString:self.selectedFolderId];
+    BOOL activeSw = [fid isEqualToString:self.activeSwitchFolderId];
+    NSString *label = [NSString stringWithFormat:@"%@ (%@)%@", fname, count, activeSw ? @" ★" : @""];
+    UIButton *chip = PRMakePillButton(label,
+                                      selected ? PRAccentColor() : PRCardBackgroundColor(),
+                                      selected ? [UIColor whiteColor] : [UIColor labelColor]);
+    chip.tag = idx;
+    [chip addTarget:self action:@selector(onFolderChipTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.foldersStack addArrangedSubview:chip];
+    idx++;
+  }
+}
+
+- (void)onFolderChipTapped:(UIButton *)sender {
+  if (sender.tag >= 0 && (NSUInteger)sender.tag < self.folders.count) {
+    NSString *fid = self.folders[(NSUInteger)sender.tag][@"id"];
+    if (fid.length > 0) {
+      pradio_ios_select_folder(fid.UTF8String);
+    }
+  }
+}
+
+- (void)onUseSwitchFolderTapped {
+  if (self.selectedFolderId.length > 0) {
+    pradio_ios_set_active_switch_folder(self.selectedFolderId.UTF8String);
+  }
+}
+
+- (void)onNewFolderTapped {
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:@"New Folder"
+                                          message:@"Enter a name for the new favorites folder"
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Folder name";
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Create"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+    NSString *name = alert.textFields.firstObject.text;
+    if (name.length > 0) {
+      pradio_ios_create_folder(name.UTF8String);
+    }
+  }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)onAddStreamTapped {
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:@"Add Stream"
+                                          message:@"Add a custom internet radio stream to this folder"
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Station name";
+  }];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.placeholder = @"Stream URL (https://...)";
+    tf.keyboardType = UIKeyboardTypeURL;
+    tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo;
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Add"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+    NSString *name = alert.textFields[0].text ?: @"";
+    NSString *url = alert.textFields[1].text ?: @"";
+    if (url.length > 0) {
+      pradio_ios_add_custom_station(name.UTF8String, url.UTF8String,
+                                    self.selectedFolderId.UTF8String);
+    }
+  }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark UITableViewDataSource / Delegate
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  (void)section;
+  return (NSInteger)self.displayStations.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  static NSString *cellId = @"FavStationCell";
+  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellId];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+  }
+  NSDictionary *st = self.displayStations[(NSUInteger)indexPath.row];
+  NSString *sid = st[@"id"] ?: @"";
+  BOOL activePlayback = [self.playbackState isEqualToString:@"playing"] ||
+                        [self.playbackState isEqualToString:@"connecting"] ||
+                        [self.playbackState isEqualToString:@"buffering"];
+  BOOL isCurrent = activePlayback && sid.length > 0 && [sid isEqualToString:self.currentStationId];
+
+  cell.textLabel.text = st[@"name"] ?: @"Station";
+  cell.textLabel.textColor = isCurrent ? PRAccentColor() : [UIColor labelColor];
+
+  NSString *codec = st[@"codec"] ?: @"Stream";
+  NSNumber *bitrate = [st[@"bitrate"] isKindOfClass:[NSNumber class]] ? st[@"bitrate"] : @0;
+  NSString *country = st[@"country"] ?: @"";
+  NSString *meta = [NSString stringWithFormat:@"%@ %@ kbps%@%@",
+                                              codec, bitrate,
+                                              country.length > 0 ? @" • " : @"",
+                                              country];
+  cell.detailTextLabel.text = isCurrent ? [NSString stringWithFormat:@"▶ Playing • %@", meta] : meta;
+  cell.detailTextLabel.textColor = isCurrent ? PRAccentColor() : [UIColor secondaryLabelColor];
+  return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  if ((NSUInteger)indexPath.row >= self.displayStations.count) return;
+  NSString *sid = self.displayStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
+  if ([sid isEqualToString:self.currentStationId] &&
+      ([self.playbackState isEqualToString:@"playing"] ||
+       [self.playbackState isEqualToString:@"connecting"] ||
+       [self.playbackState isEqualToString:@"buffering"])) {
+    pradio_ios_toggle_play_stop();
+  } else if (sid.length > 0) {
+    pradio_ios_play_station_id(sid.UTF8String);
+  }
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+  (void)tableView;
+  if ((NSUInteger)indexPath.row >= self.displayStations.count) return nil;
+  NSString *sid = self.displayStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
+  __weak typeof(self) weakSelf = self;
+  UIContextualAction *remove = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleDestructive
+                          title:@"Remove"
+                        handler:^(UIContextualAction *action, UIView *sourceView, void (^completion)(BOOL)) {
+                          (void)action;
+                          (void)sourceView;
+                          pradio_ios_remove_station_from_folder(sid.UTF8String,
+                                                                weakSelf.selectedFolderId.UTF8String);
+                          completion(YES);
+                        }];
+  return [UISwipeActionsConfiguration configurationWithActions:@[ remove ]];
+}
+
+@end
+
+#pragma mark - Explore View Controller
+
+@interface PRExploreViewController : PRStateViewController <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
+@property(nonatomic, strong) UISearchBar *searchBar;
+@property(nonatomic, strong) UIScrollView *chipsScroll;
+@property(nonatomic, strong) UIStackView *chipsStack;
+@property(nonatomic, strong) UILabel *statusLabel;
+@property(nonatomic, strong) UITableView *tableView;
+@property(nonatomic, strong) NSArray<NSDictionary *> *results;
+@property(nonatomic, copy) NSString *statusText;
+@property(nonatomic, copy) NSString *selectedTag;
+@property(nonatomic, assign) NSInteger topMode; // 0 voted, 1 clicked, -1 tag
+@end
+
+@implementation PRExploreViewController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Explore";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+  self.topMode = 0;
+  self.selectedTag = @"topvote";
+
+  self.searchBar = [[UISearchBar alloc] init];
+  self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.searchBar.placeholder = @"Search radio-browser.info stations";
+  self.searchBar.delegate = self;
+  self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+  self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+  [self.view addSubview:self.searchBar];
+
+  self.chipsScroll = [[UIScrollView alloc] init];
+  self.chipsScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.chipsScroll.showsHorizontalScrollIndicator = NO;
+  [self.view addSubview:self.chipsScroll];
+
+  self.chipsStack = [[UIStackView alloc] init];
+  self.chipsStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.chipsStack.axis = UILayoutConstraintAxisHorizontal;
+  self.chipsStack.spacing = 8.0;
+  self.chipsStack.alignment = UIStackViewAlignmentCenter;
+  [self.chipsScroll addSubview:self.chipsStack];
+
+  self.statusLabel = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                 [UIColor secondaryLabelColor]);
+  self.statusLabel.text = @"Select a category or search stations";
+  [self.view addSubview:self.statusLabel];
+
+  self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+  self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tableView.dataSource = self;
+  self.tableView.delegate = self;
+  self.tableView.rowHeight = UITableViewAutomaticDimension;
+  self.tableView.estimatedRowHeight = 68.0;
+  [self.view addSubview:self.tableView];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.searchBar.topAnchor constraintEqualToAnchor:safe.topAnchor constant:4.0],
+    [self.searchBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
+    [self.searchBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8.0],
+
+    [self.chipsScroll.topAnchor constraintEqualToAnchor:self.searchBar.bottomAnchor constant:4.0],
+    [self.chipsScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.chipsScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.chipsScroll.heightAnchor constraintEqualToConstant:42.0],
+
+    [self.chipsStack.topAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.topAnchor],
+    [self.chipsStack.bottomAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.bottomAnchor],
+    [self.chipsStack.leadingAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.leadingAnchor constant:12.0],
+    [self.chipsStack.trailingAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.trailingAnchor constant:-12.0],
+    [self.chipsStack.heightAnchor constraintEqualToAnchor:self.chipsScroll.frameLayoutGuide.heightAnchor],
+
+    [self.statusLabel.topAnchor constraintEqualToAnchor:self.chipsScroll.bottomAnchor constant:6.0],
+    [self.statusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+    [self.statusLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+
+    [self.tableView.topAnchor constraintEqualToAnchor:self.statusLabel.bottomAnchor constant:4.0],
+    [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+  ]];
+
+  [self rebuildChips];
+}
+
+- (void)rebuildChips {
+  for (UIView *v in [self.chipsStack.arrangedSubviews copy]) {
+    [self.chipsStack removeArrangedSubview:v];
+    [v removeFromSuperview];
+  }
+  NSArray<NSArray<NSString *> *> *items = @[
+    @[ @"Top Voted", @"topvote" ],
+    @[ @"Top Clicked", @"topclick" ],
+    @[ @"Jazz", @"jazz" ],
+    @[ @"Classical", @"classical" ],
+    @[ @"Electronic", @"electronic" ],
+    @[ @"Rock", @"rock" ],
+    @[ @"News", @"news" ],
+    @[ @"Lo-Fi", @"lofi" ],
+  ];
+  NSInteger i = 0;
+  for (NSArray<NSString *> *pair in items) {
+    BOOL sel = [self.selectedTag isEqualToString:pair[1]];
+    UIButton *chip = PRMakePillButton(pair[0],
+                                      sel ? PRAccentColor() : PRCardBackgroundColor(),
+                                      sel ? [UIColor whiteColor] : [UIColor labelColor]);
+    chip.tag = i;
+    [chip addTarget:self action:@selector(onChipTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.chipsStack addArrangedSubview:chip];
+    i++;
+  }
+}
+
+- (void)onChipTapped:(UIButton *)sender {
+  NSArray<NSArray<NSString *> *> *items = @[
+    @[ @"Top Voted", @"topvote" ],
+    @[ @"Top Clicked", @"topclick" ],
+    @[ @"Jazz", @"jazz" ],
+    @[ @"Classical", @"classical" ],
+    @[ @"Electronic", @"electronic" ],
+    @[ @"Rock", @"rock" ],
+    @[ @"News", @"news" ],
+    @[ @"Lo-Fi", @"lofi" ],
+  ];
+  if (sender.tag < 0 || (NSUInteger)sender.tag >= items.count) return;
+  NSString *key = items[(NSUInteger)sender.tag][1];
+  self.selectedTag = key;
+  self.topMode = -1;
+  if ([key isEqualToString:@"topvote"]) {
+    self.topMode = 0;
+    pradio_ios_fetch_top_directory(1);
+  } else if ([key isEqualToString:@"topclick"]) {
+    self.topMode = 1;
+    pradio_ios_fetch_top_directory(0);
+  } else {
+    pradio_ios_search_directory("", key.UTF8String, "");
+  }
+  [self rebuildChips];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+  [searchBar resignFirstResponder];
+  self.selectedTag = @"search";
+  [self rebuildChips];
+  pradio_ios_search_directory(searchBar.text.UTF8String ?: "", "", "");
+}
+
+- (void)applyState:(NSDictionary *)state {
+  NSArray *res = [state[@"directory_results"] isKindOfClass:[NSArray class]]
+                     ? state[@"directory_results"]
+                     : @[];
+  BOOL loading = [state[@"directory_loading"] isKindOfClass:[NSNumber class]] &&
+                 [state[@"directory_loading"] boolValue];
+  NSString *err = [state[@"directory_error"] isKindOfClass:[NSString class]]
+                      ? state[@"directory_error"]
+                      : @"";
+
+  self.results = res;
+  if (loading) {
+    self.statusLabel.text = @"Loading stations from radio-browser.info...";
+    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (err.length > 0) {
+    self.statusLabel.text = [NSString stringWithFormat:@"Error: %@", err];
+    self.statusLabel.textColor = [UIColor systemRedColor];
+  } else {
+    self.statusLabel.text = [NSString stringWithFormat:@"%lu station(s) listed",
+                                                       (unsigned long)res.count];
+    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+  }
+  [self.tableView reloadData];
+}
+
+#pragma mark UITableViewDataSource / Delegate
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  (void)section;
+  return (NSInteger)self.results.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  static NSString *cellId = @"ExploreStationCell";
+  UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellId];
+  }
+  NSDictionary *st = self.results[(NSUInteger)indexPath.row];
+  cell.textLabel.text = st[@"name"] ?: @"Station";
+  NSString *codec = st[@"codec"] ?: @"Stream";
+  NSNumber *bitrate = [st[@"bitrate"] isKindOfClass:[NSNumber class]] ? st[@"bitrate"] : @0;
+  NSString *country = st[@"country"] ?: @"Global";
+  if (country.length == 0) country = @"Global";
+  NSNumber *votes = [st[@"votes"] isKindOfClass:[NSNumber class]] ? st[@"votes"] : @0;
+  cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@ kbps • %@ • %@ votes",
+                                                         codec, bitrate, country, votes];
+  cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+
+  UIButton *saveBtn = PRMakePillButton(@"+ Save",
+                                       [UIColor tertiarySystemFillColor],
+                                       [UIColor labelColor]);
+  saveBtn.frame = CGRectMake(0, 0, 78, 34);
+  saveBtn.tag = indexPath.row;
+  saveBtn.contentEdgeInsets = UIEdgeInsetsMake(6.0, 10.0, 6.0, 10.0);
+  [saveBtn addTarget:self
+               action:@selector(onSaveResultTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
+  cell.accessoryView = saveBtn;
+  return cell;
+}
+
+- (void)onSaveResultTapped:(UIButton *)sender {
+  NSInteger idx = sender.tag;
+  if (idx >= 0 && (NSUInteger)idx < self.results.count) {
+    pradio_ios_save_directory_station((int)idx, NULL);
+  }
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  if ((NSUInteger)indexPath.row >= self.results.count) return;
+  NSDictionary *st = self.results[(NSUInteger)indexPath.row];
+  NSString *name = st[@"name"] ?: @"Station";
+  NSString *streamURL = st[@"stream_url"] ?: @"";
+  NSString *country = st[@"country"] ?: @"";
+  if (streamURL.length > 0) {
+    pradio_ios_play_stream(name.UTF8String, streamURL.UTF8String, country.UTF8String);
+  }
+}
+
+@end
+
+#pragma mark - AI Monitor View Controller
+
+@interface PRAiMonitorViewController : PRStateViewController
+@property(nonatomic, strong) UIScrollView *scrollView;
+@property(nonatomic, strong) UIStackView *contentStack;
+@property(nonatomic, strong) UIProgressView *noveltyProgress;
+@property(nonatomic, strong) UILabel *noveltyLabel;
+@property(nonatomic, strong) UISegmentedControl *modeControl;
+@property(nonatomic, strong) UISwitch *autoSwitch;
+@property(nonatomic, strong) UIButton *checkNowButton;
+@property(nonatomic, strong) UIButton *switchUniqueButton;
+@property(nonatomic, strong) UILabel *telemetryLabel;
+@property(nonatomic, strong) UILabel *vaultLabel;
+@property(nonatomic, strong) UILabel *lastDecisionLabel;
+@property(nonatomic, strong) UIButton *identifyButton;
+@property(nonatomic, strong) UIButton *clearVaultButton;
+@property(nonatomic, strong) UIStackView *decisionsStack;
+@property(nonatomic, strong) UIStackView *probesStack;
+@property(nonatomic, strong) UILabel *probesHeading;
+@property(nonatomic, copy) NSDictionary *stateSnapshot;
+@property(nonatomic, strong) NSArray *lastRecentDecisions;
+@property(nonatomic, strong) NSArray *lastProbes;
+@property(nonatomic, assign) BOOL decisionsInitialized;
+@property(nonatomic, assign) BOOL probesInitialized;
+@end
+
+@implementation PRAiMonitorViewController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"AI Monitor";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+
+  self.scrollView = [[UIScrollView alloc] init];
+  self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.scrollView.alwaysBounceVertical = YES;
+  [self.view addSubview:self.scrollView];
+
+  self.contentStack = [[UIStackView alloc] init];
+  self.contentStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.contentStack.axis = UILayoutConstraintAxisVertical;
+  self.contentStack.spacing = 14.0;
+  self.contentStack.alignment = UIStackViewAlignmentFill;
+  [self.scrollView addSubview:self.contentStack];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+    [self.scrollView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [self.contentStack.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:14.0],
+    [self.contentStack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-24.0],
+    [self.contentStack.centerXAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.centerXAnchor],
+    [self.contentStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:16.0],
+    [self.contentStack.trailingAnchor constraintLessThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-16.0],
+    [self.contentStack.widthAnchor constraintLessThanOrEqualToConstant:720.0],
+  ]];
+  NSLayoutConstraint *fillWidth = [self.contentStack.widthAnchor
+      constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor
+                     constant:-32.0];
+  fillWidth.priority = UILayoutPriorityDefaultHigh - 1;
+  fillWidth.active = YES;
+
+  UILabel *heading = PRMakeLabel([UIFont systemFontOfSize:24.0 weight:UIFontWeightBold],
+                                 [UIColor labelColor]);
+  heading.text = @"Uniqueness & AI Agent";
+  [self.contentStack addArrangedSubview:heading];
+
+  [self buildControlCard];
+  [self buildTelemetryCard];
+  [self buildVaultCard];
+  [self buildDecisionsCard];
+  [self buildProbesCard];
+}
+
+- (void)buildControlCard {
+  UIView *card = PRMakeCardView();
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 12.0;
+  [card addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+
+  self.noveltyLabel = PRMakeLabel([UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold],
+                                  [UIColor labelColor]);
+  self.noveltyLabel.text = @"Novelty: --%";
+
+  self.noveltyProgress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  self.noveltyProgress.translatesAutoresizingMaskIntoConstraints = NO;
+  self.noveltyProgress.progressTintColor = PRUniqueColor();
+  [self.noveltyProgress.heightAnchor constraintEqualToConstant:8.0].active = YES;
+
+  self.modeControl = [[UISegmentedControl alloc] initWithItems:@[ @"Off", @"Algo", @"LLM", @"Hybrid" ]];
+  self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.modeControl addTarget:self
+                        action:@selector(onModeChanged:)
+              forControlEvents:UIControlEventValueChanged];
+
+  UIStackView *switchRow = [[UIStackView alloc] init];
+  switchRow.axis = UILayoutConstraintAxisHorizontal;
+  switchRow.alignment = UIStackViewAlignmentCenter;
+  switchRow.spacing = 10.0;
+  UILabel *swLabel = PRMakeLabel([UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium],
+                                 [UIColor labelColor]);
+  swLabel.text = @"Auto-Switch";
+  self.autoSwitch = [[UISwitch alloc] init];
+  self.autoSwitch.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.autoSwitch addTarget:self
+                      action:@selector(onAutoSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
+  [switchRow addArrangedSubview:swLabel];
+  [switchRow addArrangedSubview:self.autoSwitch];
+
+  UIStackView *btnRow = [[UIStackView alloc] init];
+  btnRow.axis = UILayoutConstraintAxisHorizontal;
+  btnRow.spacing = 10.0;
+  btnRow.distribution = UIStackViewDistributionFillEqually;
+
+  self.checkNowButton = PRMakePillButton(@"Check Now", PRAccentColor(), [UIColor whiteColor]);
+  [self.checkNowButton addTarget:self
+                          action:@selector(onCheckNowTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+
+  self.switchUniqueButton = PRMakePillButton(@"Switch Unique",
+                                             [UIColor tertiarySystemFillColor],
+                                             [UIColor labelColor]);
+  [self.switchUniqueButton addTarget:self
+                              action:@selector(onSwitchUniqueTapped)
+                    forControlEvents:UIControlEventTouchUpInside];
+
+  [btnRow addArrangedSubview:self.checkNowButton];
+  [btnRow addArrangedSubview:self.switchUniqueButton];
+
+  [stack addArrangedSubview:self.noveltyLabel];
+  [stack addArrangedSubview:self.noveltyProgress];
+  [stack addArrangedSubview:self.modeControl];
+  [stack addArrangedSubview:switchRow];
+  [stack addArrangedSubview:btnRow];
+
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildTelemetryCard {
+  UIView *card = PRMakeCardView();
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 8.0;
+  [card addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+
+  UILabel *title = PRMakeLabel([UIFont systemFontOfSize:17.0 weight:UIFontWeightBold],
+                               [UIColor labelColor]);
+  title.text = @"Acoustic Telemetry";
+
+  self.telemetryLabel = PRMakeLabel([UIFont monospacedSystemFontOfSize:12.5 weight:UIFontWeightRegular],
+                                    [UIColor secondaryLabelColor]);
+  self.telemetryLabel.text = @"Awaiting live audio window...";
+
+  [stack addArrangedSubview:title];
+  [stack addArrangedSubview:self.telemetryLabel];
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildVaultCard {
+  UIView *card = PRMakeCardView();
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 10.0;
+  [card addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+
+  UILabel *title = PRMakeLabel([UIFont systemFontOfSize:17.0 weight:UIFontWeightBold],
+                               [UIColor labelColor]);
+  title.text = @"Fingerprint Vault & Audio ID";
+
+  self.vaultLabel = PRMakeLabel([UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular],
+                                [UIColor secondaryLabelColor]);
+  self.vaultLabel.text = @"Stored Blocks: 0 | Landmarks: 0";
+
+  self.lastDecisionLabel = PRMakeLabel([UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular],
+                                       [UIColor secondaryLabelColor]);
+  self.lastDecisionLabel.text = @"Last Verdict: awaiting window";
+
+  UIStackView *btnRow = [[UIStackView alloc] init];
+  btnRow.axis = UILayoutConstraintAxisHorizontal;
+  btnRow.spacing = 10.0;
+  btnRow.distribution = UIStackViewDistributionFillEqually;
+
+  self.identifyButton = PRMakePillButton(@"Identify Song", PRAccentColor(), [UIColor whiteColor]);
+  [self.identifyButton addTarget:self
+                          action:@selector(onIdentifyTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+
+  self.clearVaultButton = PRMakePillButton(@"Clear Vault",
+                                           [UIColor tertiarySystemFillColor],
+                                           [UIColor systemRedColor]);
+  [self.clearVaultButton addTarget:self
+                             action:@selector(onClearVaultTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+
+  [btnRow addArrangedSubview:self.identifyButton];
+  [btnRow addArrangedSubview:self.clearVaultButton];
+
+  [stack addArrangedSubview:title];
+  [stack addArrangedSubview:self.vaultLabel];
+  [stack addArrangedSubview:self.lastDecisionLabel];
+  [stack addArrangedSubview:btnRow];
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildDecisionsCard {
+  UIView *card = PRMakeCardView();
+  self.decisionsStack = [[UIStackView alloc] init];
+  self.decisionsStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.decisionsStack.axis = UILayoutConstraintAxisVertical;
+  self.decisionsStack.spacing = 6.0;
+  [card addSubview:self.decisionsStack];
+  [NSLayoutConstraint activateConstraints:@[
+    [self.decisionsStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [self.decisionsStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [self.decisionsStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [self.decisionsStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)buildProbesCard {
+  UIView *card = PRMakeCardView();
+  self.probesStack = [[UIStackView alloc] init];
+  self.probesStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.probesStack.axis = UILayoutConstraintAxisVertical;
+  self.probesStack.spacing = 8.0;
+  [card addSubview:self.probesStack];
+  [NSLayoutConstraint activateConstraints:@[
+    [self.probesStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+    [self.probesStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+    [self.probesStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16.0],
+    [self.probesStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16.0],
+  ]];
+  [self.contentStack addArrangedSubview:card];
+}
+
+- (void)applyState:(NSDictionary *)state {
+  self.stateSnapshot = state;
+  double novelty = [state[@"novelty_score"] isKindOfClass:[NSNumber class]]
+                       ? [state[@"novelty_score"] doubleValue]
+                       : 0.0;
+  NSString *heuristic = state[@"heuristic_type"] ?: @"unknown";
+  int pct = (int)lround(novelty * 100.0);
+  self.noveltyLabel.text = [NSString stringWithFormat:@"Novelty: %d%% • Type: %@", pct, heuristic];
+  self.noveltyProgress.progress = (float)novelty;
+  self.noveltyProgress.progressTintColor = (novelty >= 0.68) ? PRUniqueColor() : PRWarningColor();
+
+  NSDictionary *settings = [state[@"settings"] isKindOfClass:[NSDictionary class]]
+                               ? state[@"settings"]
+                               : nil;
+  NSDictionary *uniq = [settings[@"uniqueness"] isKindOfClass:[NSDictionary class]]
+                           ? settings[@"uniqueness"]
+                           : nil;
+  NSString *mode = [uniq[@"mode"] isKindOfClass:[NSString class]] ? uniq[@"mode"] : @"algorithmic";
+  if ([mode isEqualToString:@"off"]) {
+    self.modeControl.selectedSegmentIndex = 0;
+  } else if ([mode isEqualToString:@"llm"]) {
+    self.modeControl.selectedSegmentIndex = 2;
+  } else if ([mode isEqualToString:@"hybrid"]) {
+    self.modeControl.selectedSegmentIndex = 3;
+  } else {
+    self.modeControl.selectedSegmentIndex = 1;
+  }
+  BOOL autoSw = [uniq[@"auto_switch_enabled"] isKindOfClass:[NSNumber class]] &&
+                [uniq[@"auto_switch_enabled"] boolValue];
+  self.autoSwitch.on = autoSw;
+
+  NSNumber *vaultBlocks = [state[@"vault_blocks"] isKindOfClass:[NSNumber class]] ? state[@"vault_blocks"] : @0;
+  NSNumber *vaultLandmarks = [state[@"vault_landmarks"] isKindOfClass:[NSNumber class]] ? state[@"vault_landmarks"] : @0;
+  NSNumber *maxBlocks = [uniq[@"max_fingerprint_blocks"] isKindOfClass:[NSNumber class]]
+                            ? uniq[@"max_fingerprint_blocks"]
+                            : @8000;
+  self.vaultLabel.text = [NSString stringWithFormat:@"Stored Blocks: %@ / %@ • Landmarks: %@",
+                                                    vaultBlocks, maxBlocks, vaultLandmarks];
+
+  NSDictionary *lastDec = [state[@"last_decision"] isKindOfClass:[NSDictionary class]]
+                              ? state[@"last_decision"]
+                              : nil;
+  if (lastDec && [lastDec[@"decided_epoch_ms"] isKindOfClass:[NSNumber class]] &&
+      [lastDec[@"decided_epoch_ms"] longLongValue] > 0) {
+    BOOL isUnique = [lastDec[@"is_unique"] isKindOfClass:[NSNumber class]] &&
+                    [lastDec[@"is_unique"] boolValue];
+    double conf = [lastDec[@"confidence"] isKindOfClass:[NSNumber class]]
+                      ? [lastDec[@"confidence"] doubleValue]
+                      : 0.0;
+    NSString *reason = lastDec[@"reason"] ?: @"";
+    NSString *source = lastDec[@"source"] ?: @"";
+    self.lastDecisionLabel.text =
+        [NSString stringWithFormat:@"Last Verdict: %@ (%d%% conf, %@) — %@",
+                                   isUnique ? @"UNIQUE" : @"NON-UNIQUE",
+                                   (int)lround(conf * 100.0), source, reason];
+    self.lastDecisionLabel.textColor = isUnique ? PRUniqueColor() : PRWarningColor();
+  } else {
+    self.lastDecisionLabel.text = @"Last Verdict: awaiting window";
+    self.lastDecisionLabel.textColor = [UIColor secondaryLabelColor];
+  }
+
+  BOOL identifying = [state[@"audio_id_in_flight"] isKindOfClass:[NSNumber class]] &&
+                     [state[@"audio_id_in_flight"] boolValue];
+  [self.identifyButton setTitle:(identifying ? @"Identifying..." : @"Identify Song")
+                       forState:UIControlStateNormal];
+
+  // Rebuild recent decisions list only when changed.
+  NSArray *recent = [state[@"recent_decisions"] isKindOfClass:[NSArray class]]
+                        ? state[@"recent_decisions"]
+                        : @[];
+  if (!self.decisionsInitialized || ![recent isEqual:self.lastRecentDecisions]) {
+    self.decisionsInitialized = YES;
+    self.lastRecentDecisions = recent;
+    for (UIView *v in [self.decisionsStack.arrangedSubviews copy]) {
+      [self.decisionsStack removeArrangedSubview:v];
+      [v removeFromSuperview];
+    }
+    UILabel *decTitle = PRMakeLabel([UIFont systemFontOfSize:17.0 weight:UIFontWeightBold],
+                                    [UIColor labelColor]);
+    decTitle.text = @"Recent Decisions";
+    [self.decisionsStack addArrangedSubview:decTitle];
+
+    if (recent.count == 0) {
+      UILabel *empty = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                   [UIColor tertiaryLabelColor]);
+      empty.text = @"No AI uniqueness decisions yet.";
+      [self.decisionsStack addArrangedSubview:empty];
+    } else {
+      NSUInteger start = recent.count > 6 ? recent.count - 6 : 0;
+      for (NSUInteger i = start; i < recent.count; i++) {
+        NSDictionary *d = recent[i];
+        BOOL u = [d[@"is_unique"] isKindOfClass:[NSNumber class]] && [d[@"is_unique"] boolValue];
+        double c = [d[@"confidence"] isKindOfClass:[NSNumber class]] ? [d[@"confidence"] doubleValue] : 0.0;
+        NSString *src = d[@"source"] ?: @"";
+        NSString *reason = d[@"reason"] ?: @"";
+        UILabel *row = PRMakeLabel([UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular],
+                                   [UIColor secondaryLabelColor]);
+        row.text = [NSString stringWithFormat:@"• %@ %d%% [%@] %@",
+                                              u ? @"UNIQUE" : @"NON-UNIQUE",
+                                              (int)lround(c * 100.0), src, reason];
+        [self.decisionsStack addArrangedSubview:row];
+      }
+    }
+  }
+
+  // Rebuild probe candidates list only when changed.
+  NSArray *probes = [state[@"probe_results"] isKindOfClass:[NSArray class]]
+                        ? state[@"probe_results"]
+                        : @[];
+  if (!self.probesInitialized || ![probes isEqual:self.lastProbes]) {
+    self.probesInitialized = YES;
+    self.lastProbes = probes;
+    for (UIView *v in [self.probesStack.arrangedSubviews copy]) {
+      [self.probesStack removeArrangedSubview:v];
+      [v removeFromSuperview];
+    }
+    UILabel *probesTitle = PRMakeLabel([UIFont systemFontOfSize:17.0 weight:UIFontWeightBold],
+                                       [UIColor labelColor]);
+    probesTitle.text = [NSString stringWithFormat:@"Probe Candidates (%lu)", (unsigned long)probes.count];
+    [self.probesStack addArrangedSubview:probesTitle];
+
+    if (probes.count == 0) {
+      UILabel *empty = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                   [UIColor tertiaryLabelColor]);
+      empty.text = @"Background prober evaluates other stations in your active folder.";
+      [self.probesStack addArrangedSubview:empty];
+    } else {
+      NSInteger idx = 0;
+      for (NSDictionary *pr in probes) {
+        UIStackView *row = [[UIStackView alloc] init];
+        row.axis = UILayoutConstraintAxisHorizontal;
+        row.alignment = UIStackViewAlignmentCenter;
+        row.spacing = 10.0;
+
+        BOOL reachable = [pr[@"reachable"] isKindOfClass:[NSNumber class]] && [pr[@"reachable"] boolValue];
+        double nov = [pr[@"novelty_score"] isKindOfClass:[NSNumber class]] ? [pr[@"novelty_score"] doubleValue] : 0.0;
+        NSString *sname = pr[@"station_name"] ?: @"Station";
+        NSString *htype = pr[@"heuristic_type"] ?: @"unknown";
+        NSString *icy = pr[@"icy_title"] ?: @"";
+        NSString *err = pr[@"error"] ?: @"";
+
+        UILabel *info = PRMakeLabel([UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium],
+                                    [UIColor labelColor]);
+        NSString *detail = reachable
+                               ? [NSString stringWithFormat:@"%@\nNovelty %d%% • %@%@",
+                                                            sname, (int)lround(nov * 100.0), htype,
+                                                            icy.length > 0
+                                                                ? [NSString stringWithFormat:@" • %@", icy]
+                                                                : @""]
+                               : [NSString stringWithFormat:@"%@\nUnreachable: %@",
+                                                            sname, err.length > 0 ? err : @"pending"];
+        info.text = detail;
+        [info setContentHuggingPriority:UILayoutPriorityDefaultLow - 10
+                         forAxis:UILayoutConstraintAxisHorizontal];
+
+        UIButton *tuneBtn = PRMakePillButton(@"Tune",
+                                             [UIColor tertiarySystemFillColor],
+                                             [UIColor labelColor]);
+        tuneBtn.tag = idx;
+        [tuneBtn addTarget:self
+                     action:@selector(onProbeTuneTapped:)
+           forControlEvents:UIControlEventTouchUpInside];
+
+        [row addArrangedSubview:info];
+        [row addArrangedSubview:tuneBtn];
+        [self.probesStack addArrangedSubview:row];
+        idx++;
+      }
+    }
+  }
+}
+
+- (void)updateSettingsUniqueness:(void (^)(NSMutableDictionary *uniq))mutator {
+  NSDictionary *settings = self.stateSnapshot[@"settings"];
+  if (![settings isKindOfClass:[NSDictionary class]]) return;
+  NSMutableDictionary *mutableSettings = [settings mutableCopy];
+  NSMutableDictionary *uniq = [mutableSettings[@"uniqueness"] mutableCopy];
+  if (!uniq) uniq = [NSMutableDictionary dictionary];
+  mutator(uniq);
+  mutableSettings[@"uniqueness"] = uniq;
+  NSError *err = nil;
+  NSData *data = [NSJSONSerialization dataWithJSONObject:mutableSettings options:0 error:&err];
+  if (!err && data) {
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (json.length > 0) {
+      pradio_ios_update_settings_json(json.UTF8String);
+    }
+  }
+}
+
+- (void)onModeChanged:(UISegmentedControl *)sender {
+  NSArray<NSString *> *modes = @[ @"off", @"algorithmic", @"llm", @"hybrid" ];
+  NSInteger idx = sender.selectedSegmentIndex;
+  if (idx < 0 || (NSUInteger)idx >= modes.count) return;
+  NSString *mode = modes[(NSUInteger)idx];
+  [self updateSettingsUniqueness:^(NSMutableDictionary *uniq) {
+    uniq[@"mode"] = mode;
+  }];
+}
+
+- (void)onAutoSwitchChanged:(UISwitch *)sender {
+  BOOL enabled = sender.isOn;
+  [self updateSettingsUniqueness:^(NSMutableDictionary *uniq) {
+    uniq[@"auto_switch_enabled"] = @(enabled);
+  }];
+}
+
+- (void)onCheckNowTapped {
+  pradio_ios_check_uniqueness_now();
+}
+
+- (void)onSwitchUniqueTapped {
+  pradio_ios_next_unique();
+}
+
+- (void)onIdentifyTapped {
+  pradio_ios_identify_track();
+}
+
+- (void)onClearVaultTapped {
+  pradio_ios_clear_vault();
+}
+
+- (void)onProbeTuneTapped:(UIButton *)sender {
+  NSArray *probes = [self.stateSnapshot[@"probe_results"] isKindOfClass:[NSArray class]]
+                        ? self.stateSnapshot[@"probe_results"]
+                        : @[];
+  if (sender.tag >= 0 && (NSUInteger)sender.tag < probes.count) {
+    NSString *sid = probes[(NSUInteger)sender.tag][@"station_id"];
+    if (sid.length > 0) {
+      pradio_ios_play_station_id(sid.UTF8String);
+    }
+  }
+}
+
+@end
+
+#pragma mark - Settings View Controller
+
+@interface PRSettingsViewController : PRStateViewController <UITableViewDataSource, UITableViewDelegate>
+@property(nonatomic, strong) UITableView *tableView;
+@property(nonatomic, strong) NSDictionary *settings;
+@property(nonatomic, strong) NSDictionary *fullState;
+@end
+
+@implementation PRSettingsViewController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Settings";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+
+  self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+  self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.tableView.dataSource = self;
+  self.tableView.delegate = self;
+  [self.view addSubview:self.tableView];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [self.tableView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+  ]];
+}
+
+- (void)applyState:(NSDictionary *)state {
+  self.fullState = state;
+  NSDictionary *s = [state[@"settings"] isKindOfClass:[NSDictionary class]]
+                        ? state[@"settings"]
+                        : @{};
+  if (self.settings != nil && [s isEqual:self.settings]) {
+    return;
+  }
+  self.settings = s;
+  [self.tableView reloadData];
+}
+
+#pragma mark Helpers
+
+- (void)updateSettings:(void (^)(NSMutableDictionary *root))mutator {
+  if (!self.settings) return;
+  NSMutableDictionary *mutableSettings = [self.settings mutableCopy];
+  mutator(mutableSettings);
+  NSError *err = nil;
+  NSData *data = [NSJSONSerialization dataWithJSONObject:mutableSettings options:0 error:&err];
+  if (!err && data) {
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (json.length > 0) {
+      pradio_ios_update_settings_json(json.UTF8String);
+    }
+  }
+}
+
+- (void)updateSubSection:(NSString *)sectionKey block:(void (^)(NSMutableDictionary *sub))mutator {
+  [self updateSettings:^(NSMutableDictionary *root) {
+    NSMutableDictionary *sub = [root[sectionKey] mutableCopy];
+    if (!sub) sub = [NSMutableDictionary dictionary];
+    mutator(sub);
+    root[sectionKey] = sub;
+  }];
+}
+
+- (void)showTextEditAlertTitle:(NSString *)title
+                       current:(NSString *)current
+                     secure:(BOOL)secure
+                       onSave:(void (^)(NSString *value))onSave {
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:title
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.text = current;
+    tf.secureTextEntry = secure;
+    tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    tf.autocorrectionType = UITextAutocorrectionTypeNo;
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Save"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+    onSave(alert.textFields.firstObject.text ?: @"");
+  }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)showPickerWithTitle:(NSString *)title
+                   options:(NSArray<NSString *> *)options
+              currentIndex:(NSInteger)currentIndex
+                    onPick:(void (^)(NSInteger idx))onPick {
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:title
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  for (NSUInteger i = 0; i < options.count; i++) {
+    NSString *label = options[i];
+    if ((NSInteger)i == currentIndex) {
+      label = [NSString stringWithFormat:@"✓ %@", label];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:label
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              onPick((NSInteger)i);
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (UITableViewCell *)switchCellWithTitle:(NSString *)title
+                                  value:(BOOL)value
+                                   tag:(NSInteger)tag {
+  static NSString *cellId = @"PRSwitchCell";
+  UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellId];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    UISwitch *sw = [[UISwitch alloc] init];
+    [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+  }
+  cell.textLabel.text = title;
+  cell.textLabel.textColor = [UIColor labelColor];
+  UISwitch *sw = (UISwitch *)cell.accessoryView;
+  sw.on = value;
+  sw.tag = tag;
+  return cell;
+}
+
+- (UITableViewCell *)valueCellWithTitle:(NSString *)title
+                                  value:(NSString *)value
+                                isError:(BOOL)isError {
+  static NSString *cellId = @"PRValueCell";
+  UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cellId];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+  }
+  cell.textLabel.text = title;
+  cell.detailTextLabel.text = value;
+  cell.detailTextLabel.textColor = isError ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+  cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+  return cell;
+}
+
+- (UITableViewCell *)actionCellWithTitle:(NSString *)title
+                                   color:(UIColor *)color
+                                  center:(BOOL)center {
+  static NSString *cellId = @"PRActionCell";
+  UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellId];
+  }
+  cell.textLabel.text = title;
+  cell.textLabel.textColor = color ?: PRAccentColor();
+  cell.textLabel.textAlignment = center ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+  cell.accessoryType = UITableViewCellAccessoryNone;
+  return cell;
+}
+
+#pragma mark Section Indices (0..5)
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+  (void)tableView;
+  return 6;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+  (void)tableView;
+  switch (section) {
+    case 0: return @"Audio";
+    case 1: return @"Uniqueness";
+    case 2: return @"LLM API";
+    case 3: return @"Audio ID";
+    case 4: return @"Announcer (TTS)";
+    default: return @"Data & About";
+  }
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+  (void)tableView;
+  if (section == 5) {
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.3.0";
+    return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
+  }
+  return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  (void)tableView;
+  switch (section) {
+    case 0: return 4;   // buffer_ms, auto_reconnect, background_playback, keep_screen_on
+    case 1: return 4;   // silence_skip_enabled, data_saver_mode, background_probe, novelty_threshold
+    case 2: return 4;   // provider, base_url, api_key, model
+    case 3: return 3;   // provider, endpoint_url, api_key
+    case 4: return 4;   // enabled, announce_station, announce_track, test_speak
+    default: return 3;  // clear_vault, reset_settings, about
+  }
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  (void)tableView;
+  NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
+  NSDictionary *llm = self.settings[@"llm"] ?: @{};
+  NSDictionary *aid = self.settings[@"audio_id"] ?: @{};
+  NSDictionary *tts = self.settings[@"tts"] ?: @{};
+
+  NSInteger row = indexPath.row;
+  switch (indexPath.section) {
+    case 0: {
+      if (row == 0) {
+        NSInteger buf = [audio[@"buffer_ms"] isKindOfClass:[NSNumber class]]
+                            ? [audio[@"buffer_ms"] integerValue]
+                            : 600;
+        return [self valueCellWithTitle:@"Buffer Size" value:[NSString stringWithFormat:@"%ld ms", (long)buf] isError:NO];
+      } else if (row == 1) {
+        BOOL on = [audio[@"auto_reconnect"] isKindOfClass:[NSNumber class]] && [audio[@"auto_reconnect"] boolValue];
+        return [self switchCellWithTitle:@"Auto-Reconnect" value:on tag:100];
+      } else if (row == 2) {
+        BOOL on = [audio[@"background_playback"] isKindOfClass:[NSNumber class]] && [audio[@"background_playback"] boolValue];
+        return [self switchCellWithTitle:@"Background Playback" value:on tag:101];
+      } else {
+        BOOL on = [audio[@"keep_screen_on"] isKindOfClass:[NSNumber class]] && [audio[@"keep_screen_on"] boolValue];
+        return [self switchCellWithTitle:@"Keep Screen On" value:on tag:102];
+      }
+    }
+    case 1: {
+      if (row == 0) {
+        BOOL on = [uniq[@"silence_skip_enabled"] isKindOfClass:[NSNumber class]] && [uniq[@"silence_skip_enabled"] boolValue];
+        return [self switchCellWithTitle:@"Silence Auto-Skip" value:on tag:110];
+      } else if (row == 1) {
+        BOOL on = [uniq[@"data_saver_mode"] isKindOfClass:[NSNumber class]] && [uniq[@"data_saver_mode"] boolValue];
+        return [self switchCellWithTitle:@"Data Saver (ICY-only)" value:on tag:111];
+      } else if (row == 2) {
+        BOOL on = [uniq[@"background_probe_enabled"] isKindOfClass:[NSNumber class]] && [uniq[@"background_probe_enabled"] boolValue];
+        return [self switchCellWithTitle:@"Background Prober" value:on tag:112];
+      } else {
+        double th = [uniq[@"novelty_threshold"] isKindOfClass:[NSNumber class]]
+                        ? [uniq[@"novelty_threshold"] doubleValue]
+                        : 0.68;
+        return [self valueCellWithTitle:@"Novelty Threshold"
+                                  value:[NSString stringWithFormat:@"%d%%", (int)lround(th * 100.0)]
+                                isError:NO];
+      }
+    }
+    case 2: {
+      if (row == 0) {
+        NSString *prov = llm[@"provider"] ?: @"openai_compatible";
+        return [self valueCellWithTitle:@"Provider"
+                                  value:[prov isEqualToString:@"anthropic"] ? @"Anthropic" : @"OpenAI-Compatible"
+                                isError:NO];
+      } else if (row == 1) {
+        return [self valueCellWithTitle:@"Base URL" value:llm[@"base_url"] ?: @"" isError:NO];
+      } else if (row == 2) {
+        NSString *key = llm[@"api_key"] ?: @"";
+        return [self valueCellWithTitle:@"API Key"
+                                  value:key.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)key.length] : @"Not set"
+                                isError:NO];
+      } else {
+        return [self valueCellWithTitle:@"Model" value:llm[@"model"] ?: @"gpt-4o-mini" isError:NO];
+      }
+    }
+    case 3: {
+      if (row == 0) {
+        NSString *prov = aid[@"provider"] ?: @"off";
+        NSString *name = @"Off";
+        if ([prov isEqualToString:@"audd"]) name = @"AudD";
+        else if ([prov isEqualToString:@"acoustid"]) name = @"AcoustID";
+        else if ([prov isEqualToString:@"shazam_compatible"]) name = @"Shazam-Compatible";
+        return [self valueCellWithTitle:@"Provider" value:name isError:NO];
+      } else if (row == 1) {
+        return [self valueCellWithTitle:@"Endpoint" value:aid[@"endpoint_url"] ?: @"" isError:NO];
+      } else {
+        NSString *key = aid[@"api_key"] ?: @"";
+        return [self valueCellWithTitle:@"API Key"
+                                  value:key.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)key.length] : @"Not set"
+                                isError:NO];
+      }
+    }
+    case 4: {
+      if (row == 0) {
+        BOOL on = [tts[@"enabled"] isKindOfClass:[NSNumber class]] && [tts[@"enabled"] boolValue];
+        return [self switchCellWithTitle:@"Enabled" value:on tag:140];
+      } else if (row == 1) {
+        BOOL on = [tts[@"announce_station"] isKindOfClass:[NSNumber class]] && [tts[@"announce_station"] boolValue];
+        return [self switchCellWithTitle:@"Speak Station" value:on tag:141];
+      } else if (row == 2) {
+        BOOL on = [tts[@"announce_track"] isKindOfClass:[NSNumber class]] && [tts[@"announce_track"] boolValue];
+        return [self switchCellWithTitle:@"Speak Track" value:on tag:142];
+      } else {
+        return [self actionCellWithTitle:@"Test Speak" color:PRAccentColor() center:NO];
+      }
+    }
+    default: {
+      if (row == 0) {
+        return [self actionCellWithTitle:@"Clear Fingerprint Vault" color:[UIColor systemRedColor] center:NO];
+      } else if (row == 1) {
+        return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
+      } else {
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.3.0";
+        return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
+                                   color:[UIColor secondaryLabelColor]
+                                  center:YES];
+      }
+    }
+  }
+}
+
+- (void)onSwitchChanged:(UISwitch *)sender {
+  NSInteger tag = sender.tag;
+  BOOL on = sender.isOn;
+  if (tag == 100) {
+    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"auto_reconnect"] = @(on); }];
+  } else if (tag == 101) {
+    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"background_playback"] = @(on); }];
+  } else if (tag == 102) {
+    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"keep_screen_on"] = @(on); }];
+  } else if (tag == 110) {
+    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"silence_skip_enabled"] = @(on); }];
+  } else if (tag == 111) {
+    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"data_saver_mode"] = @(on); }];
+  } else if (tag == 112) {
+    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"background_probe_enabled"] = @(on); }];
+  } else if (tag == 140) {
+    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"enabled"] = @(on); }];
+  } else if (tag == 141) {
+    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"announce_station"] = @(on); }];
+  } else if (tag == 142) {
+    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"announce_track"] = @(on); }];
+  }
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
+  NSDictionary *llm = self.settings[@"llm"] ?: @{};
+  NSDictionary *aid = self.settings[@"audio_id"] ?: @{};
+
+  NSInteger sec = indexPath.section;
+  NSInteger row = indexPath.row;
+
+  if (sec == 0 && row == 0) {
+    NSArray<NSNumber *> *vals = @[ @300, @450, @600, @800, @1200 ];
+    NSArray<NSString *> *labels = @[ @"300 ms", @"450 ms", @"600 ms (default)", @"800 ms", @"1200 ms" ];
+    NSInteger cur = [audio[@"buffer_ms"] isKindOfClass:[NSNumber class]] ? [audio[@"buffer_ms"] integerValue] : 600;
+    NSInteger idx = (NSInteger)[vals indexOfObject:@(cur)];
+    if (idx == NSNotFound) idx = 2;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Buffer Size"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSNumber *value = vals[(NSUInteger)picked];
+                         [weakSelf updateSubSection:@"audio"
+                                              block:^(NSMutableDictionary *sub) {
+                                                sub[@"buffer_ms"] = value;
+                                              }];
+                       }];
+  } else if (sec == 1 && row == 3) {
+    NSArray<NSNumber *> *vals = @[ @0.55, @0.68, @0.78, @0.85 ];
+    NSArray<NSString *> *labels = @[ @"55%", @"68% (default)", @"78%", @"85%" ];
+    double th = [uniq[@"novelty_threshold"] isKindOfClass:[NSNumber class]] ? [uniq[@"novelty_threshold"] doubleValue] : 0.68;
+    NSInteger idx = 1;
+    for (NSUInteger i = 0; i < vals.count; i++) {
+      if (fabs(th - vals[i].doubleValue) < 0.02) {
+        idx = (NSInteger)i;
+        break;
+      }
+    }
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Novelty Threshold"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSNumber *value = vals[(NSUInteger)picked];
+                         [weakSelf updateSubSection:@"uniqueness"
+                                              block:^(NSMutableDictionary *sub) {
+                                                sub[@"novelty_threshold"] = value;
+                                              }];
+                       }];
+  } else if (sec == 2 && row == 0) {
+    NSString *cur = llm[@"provider"] ?: @"openai_compatible";
+    NSInteger idx = [cur isEqualToString:@"anthropic"] ? 1 : 0;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"LLM Provider"
+                      options:@[ @"OpenAI-Compatible", @"Anthropic" ]
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSString *prov = (picked == 1) ? @"anthropic" : @"openai_compatible";
+                         [weakSelf updateSubSection:@"llm"
+                                              block:^(NSMutableDictionary *sub) {
+                                                sub[@"provider"] = prov;
+                                              }];
+                       }];
+  } else if (sec == 2 && row == 1) {
+    __weak typeof(self) weakSelf = self;
+    [self showTextEditAlertTitle:@"LLM Base URL"
+                         current:llm[@"base_url"] ?: @""
+                          secure:NO
+                          onSave:^(NSString *val) {
+                            [weakSelf updateSubSection:@"llm"
+                                                 block:^(NSMutableDictionary *sub) {
+                                                   sub[@"base_url"] = val;
+                                                 }];
+                          }];
+  } else if (sec == 2 && row == 2) {
+    __weak typeof(self) weakSelf = self;
+    [self showTextEditAlertTitle:@"LLM API Key"
+                         current:llm[@"api_key"] ?: @""
+                          secure:YES
+                          onSave:^(NSString *val) {
+                            [weakSelf updateSubSection:@"llm"
+                                                 block:^(NSMutableDictionary *sub) {
+                                                   sub[@"api_key"] = val;
+                                                 }];
+                          }];
+  } else if (sec == 2 && row == 3) {
+    __weak typeof(self) weakSelf = self;
+    [self showTextEditAlertTitle:@"LLM Model"
+                         current:llm[@"model"] ?: @"gpt-4o-mini"
+                          secure:NO
+                          onSave:^(NSString *val) {
+                            [weakSelf updateSubSection:@"llm"
+                                                 block:^(NSMutableDictionary *sub) {
+                                                   sub[@"model"] = val;
+                                                 }];
+                          }];
+  } else if (sec == 3 && row == 0) {
+    NSString *cur = aid[@"provider"] ?: @"off";
+    NSInteger idx = 0;
+    if ([cur isEqualToString:@"audd"]) idx = 1;
+    else if ([cur isEqualToString:@"acoustid"]) idx = 2;
+    else if ([cur isEqualToString:@"shazam_compatible"]) idx = 3;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Audio ID Provider"
+                      options:@[ @"Off", @"AudD", @"AcoustID", @"Shazam-Compatible" ]
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSArray<NSString *> *keys = @[ @"off", @"audd", @"acoustid", @"shazam_compatible" ];
+                         NSArray<NSString *> *urls = @[
+                           @"https://api.audd.io/",
+                           @"https://api.audd.io/",
+                           @"https://api.acoustid.org/v2/lookup",
+                           @"https://api.shazam.example/identify"
+                         ];
+                         [weakSelf updateSubSection:@"audio_id"
+                                              block:^(NSMutableDictionary *sub) {
+                                                sub[@"provider"] = keys[(NSUInteger)picked];
+                                                sub[@"endpoint_url"] = urls[(NSUInteger)picked];
+                                              }];
+                       }];
+  } else if (sec == 3 && row == 1) {
+    __weak typeof(self) weakSelf = self;
+    [self showTextEditAlertTitle:@"Audio ID Endpoint"
+                         current:aid[@"endpoint_url"] ?: @""
+                          secure:NO
+                          onSave:^(NSString *val) {
+                            [weakSelf updateSubSection:@"audio_id"
+                                                 block:^(NSMutableDictionary *sub) {
+                                                   sub[@"endpoint_url"] = val;
+                                                 }];
+                          }];
+  } else if (sec == 3 && row == 2) {
+    __weak typeof(self) weakSelf = self;
+    [self showTextEditAlertTitle:@"Audio ID API Key"
+                         current:aid[@"api_key"] ?: @""
+                          secure:YES
+                          onSave:^(NSString *val) {
+                            [weakSelf updateSubSection:@"audio_id"
+                                                 block:^(NSMutableDictionary *sub) {
+                                                   sub[@"api_key"] = val;
+                                                 }];
+                          }];
+  } else if (sec == 4 && row == 3) {
+    pradio_ios_announce_now();
+  } else if (sec == 5 && row == 0) {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Clear Fingerprint Vault"
+                                            message:@"Remove all stored acoustic fingerprints?"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Clear"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pradio_ios_clear_vault();
+                                            }]];
+    [self presentViewController:alert animated:YES completion:nil];
+  } else if (sec == 5 && row == 1) {
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Reset All Settings"
+                                            message:@"Restore all Progressive Radio settings to defaults?"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Reset"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pradio_ios_reset_settings();
+                                            }]];
+    [self presentViewController:alert animated:YES completion:nil];
+  }
+}
+
+@end
+
+#pragma mark - AppDelegate
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property(nonatomic, strong) UIWindow *window;
+@property(nonatomic, strong) UITabBarController *tabController;
+@property(nonatomic, strong) PRNowPlayingViewController *nowPlayingVC;
+@property(nonatomic, strong) PRFavoritesViewController *favoritesVC;
+@property(nonatomic, strong) PRExploreViewController *exploreVC;
+@property(nonatomic, strong) PRAiMonitorViewController *aiMonitorVC;
+@property(nonatomic, strong) PRSettingsViewController *settingsVC;
+@property(nonatomic, strong) AVAudioEngine *audioEngine;
+@property(nonatomic, strong) AVAudioSourceNode *sourceNode;
+@property(nonatomic, strong) AVSpeechSynthesizer *speechSynth;
+@property(nonatomic, strong) NSTimer *tickTimer;
+@property(nonatomic, assign) BOOL wasPlayingBeforeInterruption;
+@property(nonatomic, copy) NSString *lastNowPlayingSignature;
+@end
+
+@implementation AppDelegate
+
+- (BOOL)application:(UIApplication *)application
+    didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+  (void)application;
+  (void)launchOptions;
+
+  NSArray<NSString *> *dirs =
+      NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+  NSString *docsDir = dirs.firstObject ?: NSTemporaryDirectory();
+  NSArray<NSString *> *caches =
+      NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+  NSString *cacheDir = caches.firstObject ?: NSTemporaryDirectory();
+
+  pradio_ios_init(docsDir.UTF8String, cacheDir.UTF8String);
+
+  self.speechSynth = [[AVSpeechSynthesizer alloc] init];
+  self.lastNowPlayingSignature = @"";
+
+  [self setupAudioSession];
+  [self setupAudioEngine];
+  [self setupRemoteCommands];
+  [self setupNotifications];
+  [self setupUI];
+  [self setupTickTimer];
+
+  return YES;
+}
+
+- (void)setupAudioSession {
+  NSError *err = nil;
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  [session setCategory:AVAudioSessionCategoryPlayback
+                  mode:AVAudioSessionModeDefault
+               options:0
+                 error:&err];
+  if (err) {
+    NSLog(@"[ProgressiveRadio] AudioSession setCategory error: %@", err);
+  }
+  err = nil;
+  [session setActive:YES error:&err];
+  if (err) {
+    NSLog(@"[ProgressiveRadio] AudioSession setActive error: %@", err);
+  }
+}
+
+- (void)setupAudioEngine {
+  self.audioEngine = [[AVAudioEngine alloc] init];
+  AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000.0
+                                                                          channels:2];
+  __weak typeof(self) weakSelf = self;
+  (void)weakSelf;
+
+  self.sourceNode = [[AVAudioSourceNode alloc]
+      initWithFormat:format
+         renderBlock:^OSStatus(BOOL *isSilence,
+                               const AudioTimeStamp *timestamp,
+                               AVAudioFrameCount frameCount,
+                               AudioBufferList *outputData) {
+           (void)timestamp;
+           if (isSilence) *isSilence = NO;
+           if (outputData == NULL || outputData->mNumberBuffers == 0) {
+             return noErr;
+           }
+           AVAudioFrameCount frames = frameCount;
+           if (frames == 0) {
+             return noErr;
+           }
+           // Pull in chunks up to local buffer capacity with zero ObjC calls.
+           float interleaved[4096];
+           AVAudioFrameCount remaining = frames;
+           AVAudioFrameCount frameOffset = 0;
+           const BOOL nonInterleaved = (outputData->mNumberBuffers >= 2);
+           float *left = nonInterleaved ? (float *)outputData->mBuffers[0].mData : NULL;
+           float *right = nonInterleaved ? (float *)outputData->mBuffers[1].mData : NULL;
+           float *monoOrInterleaved = (float *)outputData->mBuffers[0].mData;
+
+           while (remaining > 0) {
+             AVAudioFrameCount chunkFrames = remaining;
+             if (chunkFrames > 1024) {
+               chunkFrames = 1024;
+             }
+             size_t wantFloats = (size_t)chunkFrames * 2;
+             size_t got = pradio_ios_pull_pcm(interleaved, wantFloats);
+             size_t gotFrames = got / 2;
+
+             if (nonInterleaved && left != NULL && right != NULL) {
+               for (size_t i = 0; i < gotFrames; i++) {
+                 left[frameOffset + i] = interleaved[i * 2];
+                 right[frameOffset + i] = interleaved[i * 2 + 1];
+               }
+               for (size_t i = gotFrames; i < chunkFrames; i++) {
+                 left[frameOffset + i] = 0.0f;
+                 right[frameOffset + i] = 0.0f;
+               }
+             } else if (monoOrInterleaved != NULL) {
+               for (size_t i = 0; i < got; i++) {
+                 monoOrInterleaved[frameOffset * 2 + i] = interleaved[i];
+               }
+               for (size_t i = got; i < wantFloats; i++) {
+                 monoOrInterleaved[frameOffset * 2 + i] = 0.0f;
+               }
+             }
+             frameOffset += chunkFrames;
+             remaining -= chunkFrames;
+           }
+           return noErr;
+         }];
+
+  [self.audioEngine attachNode:self.sourceNode];
+  [self.audioEngine connect:self.sourceNode to:self.audioEngine.mainMixerNode format:format];
+  NSError *err = nil;
+  if (![self.audioEngine startAndReturnError:&err]) {
+    NSLog(@"[ProgressiveRadio] AVAudioEngine start error: %@", err);
+  }
+}
+
+- (void)setupRemoteCommands {
+  MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+  cc.playCommand.enabled = YES;
+  cc.pauseCommand.enabled = YES;
+  cc.stopCommand.enabled = YES;
+  cc.togglePlayPauseCommand.enabled = YES;
+  cc.nextTrackCommand.enabled = YES;
+
+  __weak typeof(self) weakSelf = self;
+  (void)weakSelf;
+
+  [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+    (void)event;
+    pradio_ios_toggle_play_stop();
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+    (void)event;
+    pradio_ios_stop();
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  [cc.stopCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+    (void)event;
+    pradio_ios_stop();
+    return MPRemoteCommandHandlerStatusSuccess;
+  }];
+  [cc.togglePlayPauseCommand
+      addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        (void)event;
+        pradio_ios_toggle_play_stop();
+        return MPRemoteCommandHandlerStatusSuccess;
+      }];
+  [cc.nextTrackCommand
+      addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        (void)event;
+        pradio_ios_next_unique();
+        return MPRemoteCommandHandlerStatusSuccess;
+      }];
+}
+
+- (void)setupNotifications {
+  NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+  [nc addObserver:self
+         selector:@selector(onInterruption:)
+             name:AVAudioSessionInterruptionNotification
+           object:nil];
+  [nc addObserver:self
+         selector:@selector(onRouteChange:)
+             name:AVAudioSessionRouteChangeNotification
+           object:nil];
+}
+
+- (void)onInterruption:(NSNotification *)notification {
+  NSDictionary *userInfo = notification.userInfo;
+  NSInteger type =
+      [userInfo[AVAudioSessionInterruptionTypeKey] isKindOfClass:[NSNumber class]]
+          ? [userInfo[AVAudioSessionInterruptionTypeKey] integerValue]
+          : 0;
+  if (type == AVAudioSessionInterruptionTypeBegan) {
+    self.wasPlayingBeforeInterruption = self.audioEngine.isRunning;
+    [self.audioEngine pause];
+  } else if (type == AVAudioSessionInterruptionTypeEnded) {
+    NSError *err = nil;
+    [[AVAudioSession sharedInstance] setActive:YES error:&err];
+    if (self.wasPlayingBeforeInterruption && !self.audioEngine.isRunning) {
+      err = nil;
+      [self.audioEngine startAndReturnError:&err];
+    }
+  }
+}
+
+- (void)onRouteChange:(NSNotification *)notification {
+  NSDictionary *userInfo = notification.userInfo;
+  NSInteger reason =
+      [userInfo[AVAudioSessionRouteChangeReasonKey] isKindOfClass:[NSNumber class]]
+          ? [userInfo[AVAudioSessionRouteChangeReasonKey] integerValue]
+          : 0;
+  if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+    pradio_ios_stop();
+  }
+}
+
+- (void)setupUI {
+  self.nowPlayingVC = [[PRNowPlayingViewController alloc] init];
+  self.favoritesVC = [[PRFavoritesViewController alloc] init];
+  self.exploreVC = [[PRExploreViewController alloc] init];
+  self.aiMonitorVC = [[PRAiMonitorViewController alloc] init];
+  self.settingsVC = [[PRSettingsViewController alloc] init];
+
+  self.nowPlayingVC.tabBarItem =
+      [[UITabBarItem alloc] initWithTitle:@"Now Playing"
+                                    image:[UIImage systemImageNamed:@"radio"]
+                                      tag:0];
+  self.favoritesVC.tabBarItem =
+      [[UITabBarItem alloc] initWithTitle:@"Favorites"
+                                    image:[UIImage systemImageNamed:@"star.fill"]
+                                      tag:1];
+  self.exploreVC.tabBarItem =
+      [[UITabBarItem alloc] initWithTitle:@"Explore"
+                                    image:[UIImage systemImageNamed:@"magnifyingglass"]
+                                      tag:2];
+  self.aiMonitorVC.tabBarItem =
+      [[UITabBarItem alloc] initWithTitle:@"AI Monitor"
+                                    image:[UIImage systemImageNamed:@"waveform.path.ecg"]
+                                      tag:3];
+  self.settingsVC.tabBarItem =
+      [[UITabBarItem alloc] initWithTitle:@"Settings"
+                                    image:[UIImage systemImageNamed:@"gearshape"]
+                                      tag:4];
+
+  self.tabController = [[UITabBarController alloc] init];
+  self.tabController.viewControllers =
+      @[ self.nowPlayingVC, self.favoritesVC, self.exploreVC, self.aiMonitorVC, self.settingsVC ];
+  self.tabController.tabBar.tintColor = PRAccentColor();
+
+  self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
+  self.window.rootViewController = self.tabController;
+  [self.window makeKeyAndVisible];
+}
+
+- (void)setupTickTimer {
+  self.tickTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+                                                    target:self
+                                                  selector:@selector(onTick:)
+                                                  userInfo:nil
+                                                   repeats:YES];
+  [[NSRunLoop mainRunLoop] addTimer:self.tickTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)onTick:(NSTimer *)timer {
+  (void)timer;
+  pradio_ios_tick();
+
+  // Drain pending TTS announcements for AVSpeechSynthesizer.
+  for (;;) {
+    char *ann = pradio_ios_take_announcement();
+    if (ann == NULL) break;
+    NSString *text = [NSString stringWithUTF8String:ann];
+    pradio_ios_free_string(ann);
+    if (text.length > 0) {
+      AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
+      utterance.rate = AVSpeechUtteranceDefaultSpeechRate;
+      utterance.volume = 1.0;
+      [self.speechSynth speakUtterance:utterance];
+    }
+  }
+
+  char *jsonC = pradio_ios_copy_state_json();
+  if (jsonC == NULL) return;
+  NSData *data = [NSData dataWithBytesNoCopy:jsonC
+                                      length:strlen(jsonC)
+                                freeWhenDone:YES];
+  NSError *err = nil;
+  NSDictionary *state =
+      [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+  if (![state isKindOfClass:[NSDictionary class]]) return;
+
+  UIViewController *selected = self.tabController.selectedViewController;
+  if ([selected isKindOfClass:[PRStateViewController class]]) {
+    [(PRStateViewController *)selected applyState:state];
+  }
+
+  [self updateNowPlayingInfoCenterWithState:state];
+}
+
+- (void)updateNowPlayingInfoCenterWithState:(NSDictionary *)state {
+  NSDictionary *station = [state[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? state[@"current_station"]
+                              : nil;
+  NSDictionary *track = [state[@"current_track"] isKindOfClass:[NSDictionary class]]
+                            ? state[@"current_track"]
+                            : nil;
+  NSString *playbackState = state[@"playback_state"] ?: @"stopped";
+  BOOL playing = [playbackState isEqualToString:@"playing"];
+  BOOL active = playing || [playbackState isEqualToString:@"connecting"] ||
+                [playbackState isEqualToString:@"buffering"];
+
+  NSString *stationName = station[@"name"] ?: @"Progressive Radio";
+  NSString *rawTitle = track[@"raw_title"] ?: @"";
+  NSString *title = rawTitle.length > 0 ? rawTitle : stationName;
+  NSString *signature = [NSString stringWithFormat:@"%@|%@|%d", stationName, title, active ? 1 : 0];
+  if ([signature isEqualToString:self.lastNowPlayingSignature]) {
+    return;
+  }
+  self.lastNowPlayingSignature = signature;
+
+  NSMutableDictionary *info = [NSMutableDictionary dictionary];
+  info[MPMediaItemPropertyTitle] = title.length > 0 ? title : @"Progressive Radio";
+  info[MPMediaItemPropertyArtist] = stationName;
+  info[MPMediaItemPropertyAlbumTitle] = @"Progressive Radio";
+  info[MPNowPlayingInfoPropertyPlaybackRate] = @(playing ? 1.0 : 0.0);
+  info[MPNowPlayingInfoPropertyIsLiveStream] = @YES;
+  [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;
+  [MPNowPlayingInfoCenter defaultCenter].playbackState =
+      active ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStateStopped;
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application {
+  (void)application;
+  pradio_ios_on_backgrounded();
+}
+
+- (void)applicationWillTerminate:(UIApplication *)application {
+  (void)application;
+  [self.tickTimer invalidate];
+  [self.audioEngine stop];
+  pradio_ios_shutdown();
+}
+
+@end
+
+#pragma mark - Entry Point
+
+int main(int argc, char *argv[]) {
+  @autoreleasepool {
+    return UIApplicationMain(argc, argv, nil, NSStringFromClass([AppDelegate class]));
+  }
+}

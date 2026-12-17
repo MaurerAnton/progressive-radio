@@ -142,12 +142,14 @@ class RadioEngine {
   }
 
   void set_buffer_ms(std::int32_t ms) {
-    buffer_ms_.store(std::clamp(ms, 200, 2000), std::memory_order_relaxed);
+    buffer_ms_.store(std::clamp(ms, 250, 3000), std::memory_order_relaxed);
   }
 
   void set_auto_reconnect(bool enabled) {
     auto_reconnect_.store(enabled, std::memory_order_relaxed);
   }
+
+  std::size_t pull_output_pcm(std::span<float>) { return 0; }
 
   std::vector<float> capture_recent_mono_pcm(std::int32_t,
                                              std::int32_t& out_sample_rate) const {
@@ -203,7 +205,7 @@ class RadioEngine {
 
   std::atomic<PlaybackState> state_{PlaybackState::stopped};
   std::atomic<AudioCodec> active_codec_{AudioCodec::unknown};
-  std::atomic<std::int32_t> buffer_ms_{450};
+  std::atomic<std::int32_t> buffer_ms_{600};
   std::atomic<bool> auto_reconnect_{true};
   bool output_initialized_ = false;
   float volume_ = 0.85f;

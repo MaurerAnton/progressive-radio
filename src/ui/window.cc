@@ -334,6 +334,16 @@ public:
     }
   }
 
+  void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
+    if (now_playing_) {
+      now_playing_->update_volume(effective_vol, p, std::move(summary_text));
+    }
+  }
+
+  [[nodiscard]] bool is_volume_dragging() const noexcept {
+    return now_playing_ && now_playing_->is_volume_dragging();
+  }
+
   void forEachChild(auto&& f) {
     if (now_playing_) f(*now_playing_);
     if (favorites_) f(*favorites_);
@@ -428,6 +438,14 @@ public:
     std::get<0>(scroll_.fChildren).update_visualizer(bars, p, active);
   }
 
+  void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
+    std::get<0>(scroll_.fChildren).update_volume(effective_vol, p, std::move(summary_text));
+  }
+
+  [[nodiscard]] bool is_volume_dragging() const noexcept {
+    return std::get<0>(scroll_.fChildren).is_volume_dragging();
+  }
+
   void forEachChild(auto&& f) {
     if (wide_layout_) {
       if (nav_bar_) f(*nav_bar_);
@@ -478,6 +496,14 @@ public:
                          const theme::Paints& p,
                          bool active) {
     scene_.root().update_visualizer(bars, p, active);
+  }
+
+  void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
+    scene_.root().update_volume(effective_vol, p, std::move(summary_text));
+  }
+
+  [[nodiscard]] bool is_volume_dragging() const noexcept {
+    return scene_.root().is_volume_dragging();
   }
 
 private:

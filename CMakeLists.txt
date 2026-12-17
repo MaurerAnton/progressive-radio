@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.2.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.3.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -388,6 +388,17 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     ws2_32 crypt32 ole32 mfplat mfuuid sapi wmcodecdspuuid advapi32 user32 bcrypt)
 endif()
 
+if(IOS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ios/ios_bridge.cc")
+  # Pure C++26 module consumer exposing a C ABI bridge for the native iPadOS/iOS
+  # UIKit application shell (src/ios/app_ios.m), avoiding any cross-compiler
+  # libc++ ABI boundary between Homebrew LLVM 23 and Apple Clang.
+  add_library(pradio_ios_bridge STATIC)
+  target_sources(pradio_ios_bridge PRIVATE src/ios/ios_bridge.cc)
+  target_compile_features(pradio_ios_bridge PUBLIC cxx_std_26)
+  target_compile_options(pradio_ios_bridge PUBLIC ${pradio_std_flags})
+  target_link_libraries(pradio_ios_bridge PUBLIC pradio_audio pradio_net pradio_core)
+endif()
+
 # ---------------------------------------------------------------------------
 # SDL3, skiff, the UI and the program.
 # ---------------------------------------------------------------------------
@@ -529,6 +540,9 @@ if(PRADIO_UI)
       src/main.cc src/main_android.cc src/window_host.cc)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/runtime_android.cc")
       target_sources(progressive-radio PRIVATE src/platform/runtime_android.cc)
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/playback_service_android.cc")
+      target_sources(progressive-radio PRIVATE src/platform/playback_service_android.cc)
     endif()
     target_link_options(progressive-radio PRIVATE ${PRADIO_ANDROID_LINK_OPTIONS})
     target_link_libraries(progressive-radio PRIVATE pradio_app pradio_ui pradio_core log mediandk)

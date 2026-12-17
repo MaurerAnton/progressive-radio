@@ -22,6 +22,21 @@ using PcmTapFn = void (*)(std::span<const float> interleaved, std::int32_t sampl
 using MetaCallbackFn = void (*)(const TrackMeta& meta, void* user);
 using StateCallbackFn = void (*)(PlaybackState state, std::string_view detail, void* user);
 
+namespace {
+
+// 15 ms linear fade-in at 48 kHz to prevent clicks/pops at stream start, station
+// switches, reconnects, and sample-rate/channel transitions.
+inline constexpr std::size_t kFadeInFrames = 720;
+
+inline constexpr std::size_t kOutputRingCapacity = 48000u * 2u * 4u;  // 4.0 s stereo f32
+
+struct Point2D {
+  float l = 0.0f;
+  float r = 0.0f;
+};
+
+}  // namespace
+
 namespace detail {
 
 inline constexpr const char* kUserAgent =
@@ -287,7 +302,14 @@ class RadioEngine {
         SDL_CloseAudioDevice(device_id_);
         device_id_ = 0;
       }
+#else
+      clear_output_ring_locked();
+      clear_announcer_ring_locked();
+      reset_converter_locked();
 #endif
+      fade_in_frames_remaining_ = kFadeInFrames;
+      last_src_rate_ = 0;
+      last_src_channels_ = 0;
     }
     output_initialized_ = false;
   }
@@ -300,7 +322,13 @@ class RadioEngine {
       if (radio_stream_) {
         SDL_ClearAudioStream(radio_stream_);
       }
+#else
+      clear_output_ring_locked();
+      reset_converter_locked();
 #endif
+      fade_in_frames_remaining_ = kFadeInFrames;
+      last_src_rate_ = 0;
+      last_src_channels_ = 0;
     }
     clear_capture_pcm();
     {
@@ -330,7 +358,14 @@ class RadioEngine {
       if (announcer_stream_) {
         SDL_ClearAudioStream(announcer_stream_);
       }
+#else
+      clear_output_ring_locked();
+      clear_announcer_ring_locked();
+      reset_converter_locked();
 #endif
+      fade_in_frames_remaining_ = kFadeInFrames;
+      last_src_rate_ = 0;
+      last_src_channels_ = 0;
     }
     active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
     set_state(PlaybackState::stopped, "Stopped");
@@ -366,11 +401,56 @@ class RadioEngine {
   }
 
   void set_buffer_ms(std::int32_t ms) {
-    buffer_ms_.store(std::clamp(ms, 200, 2000), std::memory_order_relaxed);
+    buffer_ms_.store(std::clamp(ms, 250, 3000), std::memory_order_relaxed);
   }
 
   void set_auto_reconnect(bool enabled) {
     auto_reconnect_.store(enabled, std::memory_order_relaxed);
+  }
+
+  std::size_t pull_output_pcm(std::span<float> dst) {
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+    (void)dst;
+    return 0;
+#else
+    if (dst.empty()) {
+      return 0;
+    }
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    const std::size_t to_read = std::min(dst.size(), output_ring_count_);
+    const std::size_t ring_cap = output_ring_.size();
+    for (std::size_t i = 0; i < to_read; ++i) {
+      dst[i] = output_ring_[output_ring_read_pos_];
+      output_ring_read_pos_ = (output_ring_read_pos_ + 1) % ring_cap;
+    }
+    output_ring_count_ -= to_read;
+    if (output_ring_count_ == 0) {
+      output_ring_read_pos_ = 0;
+    }
+
+    if (to_read > 0 && announcer_ring_count_ > 0) {
+      float ann_gain = 1.0f;
+      {
+        std::lock_guard<std::mutex> glock(gain_mu_);
+        ann_gain = muted_ ? 0.0f : volume_;
+      }
+      const std::size_t ann_cap = announcer_ring_.size();
+      const std::size_t ann_read = std::min(to_read, announcer_ring_count_);
+      for (std::size_t i = 0; i < ann_read; ++i) {
+        dst[i] += announcer_ring_[announcer_ring_read_pos_] * ann_gain;
+        announcer_ring_read_pos_ = (announcer_ring_read_pos_ + 1) % ann_cap;
+      }
+      announcer_ring_count_ -= ann_read;
+      if (announcer_ring_count_ == 0) {
+        announcer_ring_read_pos_ = 0;
+      }
+    }
+
+    if (to_read < dst.size()) {
+      std::fill(dst.begin() + static_cast<std::ptrdiff_t>(to_read), dst.end(), 0.0f);
+    }
+    return to_read;
+#endif
   }
 
   std::vector<float> capture_recent_mono_pcm(std::int32_t seconds,
@@ -409,6 +489,7 @@ class RadioEngine {
     if (!output_initialized_) {
       (void)init_output();
     }
+#if defined(PRADIO_HAVE_SDL_AUDIO)
     std::vector<float> converted;
     convert_to_target(samples, sample_rate, channels, converted);
     if (converted.empty()) {
@@ -416,13 +497,34 @@ class RadioEngine {
     }
     std::lock_guard<std::mutex> lock(audio_mu_);
     apply_gains_locked();
-#if defined(PRADIO_HAVE_SDL_AUDIO)
     if (announcer_stream_) {
       SDL_PutAudioStreamData(announcer_stream_, converted.data(),
                              static_cast<int>(converted.size() * sizeof(float)));
     } else if (radio_stream_) {
       SDL_PutAudioStreamData(radio_stream_, converted.data(),
                              static_cast<int>(converted.size() * sizeof(float)));
+    }
+#else
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    apply_gains_locked();
+    std::vector<float> converted;
+    convert_to_target_locked(samples, sample_rate, channels, converted);
+    if (converted.empty()) {
+      return;
+    }
+    const std::size_t ring_cap = announcer_ring_.size();
+    if (announcer_ring_count_ + converted.size() > ring_cap) {
+      const std::size_t overflow =
+          announcer_ring_count_ + converted.size() - ring_cap;
+      const std::size_t drop = std::min(overflow, announcer_ring_count_);
+      announcer_ring_read_pos_ = (announcer_ring_read_pos_ + drop) % ring_cap;
+      announcer_ring_count_ -= drop;
+    }
+    for (const float sample : converted) {
+      const std::size_t pos =
+          (announcer_ring_read_pos_ + announcer_ring_count_) % ring_cap;
+      announcer_ring_[pos] = sample;
+      ++announcer_ring_count_;
     }
 #endif
   }
@@ -433,6 +535,8 @@ class RadioEngine {
     if (announcer_stream_) {
       SDL_ClearAudioStream(announcer_stream_);
     }
+#else
+    clear_announcer_ring_locked();
 #endif
   }
 
@@ -509,13 +613,13 @@ class RadioEngine {
     }
   }
 
+#if defined(PRADIO_HAVE_SDL_AUDIO)
   void convert_to_target(std::span<const float> samples, std::int32_t src_rate,
                          std::int32_t src_channels, std::vector<float>& out) {
     if (src_rate == kTargetSampleRate && src_channels == kTargetChannels) {
       out.assign(samples.begin(), samples.end());
       return;
     }
-#if defined(PRADIO_HAVE_SDL_AUDIO)
     std::lock_guard<std::mutex> lock(audio_mu_);
     if (!converter_stream_) {
       const SDL_AudioSpec dst_spec{SDL_AUDIO_F32, static_cast<int>(kTargetChannels),
@@ -534,11 +638,11 @@ class RadioEngine {
         SDL_GetAudioStreamData(converter_stream_, out.data(), avail);
       }
     }
-#endif
     if (out.empty()) {
       out.assign(samples.begin(), samples.end());
     }
   }
+#endif
 
   void apply_gains_locked() {
     float radio_gain = 1.0f;
@@ -567,16 +671,133 @@ class RadioEngine {
     if (rate > 0 && channels > 0 && !samples.empty()) {
       append_capture_pcm(samples, rate, channels);
     }
+#if defined(PRADIO_HAVE_SDL_AUDIO)
     std::vector<float> stereo;
     convert_to_target(samples, rate, channels, stereo);
     if (stereo.empty()) {
       return;
     }
     std::lock_guard<std::mutex> lock(audio_mu_);
-    pump_mixed_locked(&stereo);
+    pump_mixed_locked(&stereo, rate, channels);
+#else
+    std::lock_guard<std::mutex> lock(audio_mu_);
+    std::vector<float> stereo;
+    convert_to_target_locked(samples, rate, channels, stereo);
+    if (stereo.empty()) {
+      return;
+    }
+    pump_mixed_locked(&stereo, rate, channels);
+#endif
   }
 
-  void pump_mixed_locked(const std::vector<float>* radio_stereo) {
+  static void apply_linear_fade_in(std::vector<float>& stereo,
+                                   std::size_t& fade_frames_remaining) {
+    if (fade_frames_remaining == 0 || stereo.empty()) {
+      return;
+    }
+    const std::size_t ch = static_cast<std::size_t>(kTargetChannels);
+    const std::size_t frames = stereo.size() / ch;
+    const std::size_t run = std::min(frames, fade_frames_remaining);
+    const float total_frames = static_cast<float>(kFadeInFrames);
+    const std::size_t start_done =
+        static_cast<std::size_t>(kFadeInFrames) - fade_frames_remaining;
+    for (std::size_t f = 0; f < run; ++f) {
+      const float gain =
+          static_cast<float>(start_done + f + 1) / total_frames;
+      const std::size_t base = f * ch;
+      for (std::size_t c = 0; c < ch; ++c) {
+        stereo[base + c] *= gain;
+      }
+    }
+    fade_frames_remaining -= run;
+  }
+
+#if !defined(PRADIO_HAVE_SDL_AUDIO)
+  void clear_output_ring_locked() {
+    output_ring_read_pos_ = 0;
+    output_ring_count_ = 0;
+  }
+
+  void clear_announcer_ring_locked() {
+    announcer_ring_read_pos_ = 0;
+    announcer_ring_count_ = 0;
+  }
+
+  void reset_converter_locked() {
+    conv_have_prev_ = false;
+    conv_prev_ = Point2D{};
+    conv_phase_ = 0.0;
+  }
+
+  void convert_to_target_locked(std::span<const float> samples,
+                                std::int32_t src_rate,
+                                std::int32_t src_channels,
+                                std::vector<float>& out) {
+    if (src_rate == kTargetSampleRate && src_channels == kTargetChannels) {
+      out.assign(samples.begin(), samples.end());
+      return;
+    }
+    if (samples.empty() || src_rate <= 0 || src_channels <= 0) {
+      out.clear();
+      return;
+    }
+    const std::size_t src_ch = static_cast<std::size_t>(src_channels);
+    const std::size_t frames = samples.size() / src_ch;
+    if (frames == 0) {
+      out.clear();
+      return;
+    }
+    auto stereo_at = [&](std::size_t frame, float& l, float& r) {
+      const float* p = samples.data() + frame * src_ch;
+      if (src_channels == 1) {
+        l = p[0];
+        r = p[0];
+      } else {
+        l = p[0];
+        r = p[1];
+      }
+    };
+    out.clear();
+    out.reserve(
+        frames * static_cast<std::size_t>(kTargetSampleRate) /
+            static_cast<std::size_t>(src_rate) * 2 + 4);
+    if (src_rate == kTargetSampleRate) {
+      for (std::size_t i = 0; i < frames; ++i) {
+        float l = 0.0f;
+        float r = 0.0f;
+        stereo_at(i, l, r);
+        out.push_back(l);
+        out.push_back(r);
+      }
+      return;
+    }
+    const double step =
+        static_cast<double>(src_rate) / static_cast<double>(kTargetSampleRate);
+    for (std::size_t i = 0; i < frames; ++i) {
+      float cur_l = 0.0f;
+      float cur_r = 0.0f;
+      stereo_at(i, cur_l, cur_r);
+      if (!conv_have_prev_) {
+        conv_prev_ = Point2D{cur_l, cur_r};
+        conv_have_prev_ = true;
+        conv_phase_ = step;
+        continue;
+      }
+      while (conv_phase_ <= 1.0) {
+        const float frac = static_cast<float>(conv_phase_);
+        out.push_back(conv_prev_.l + (cur_l - conv_prev_.l) * frac);
+        out.push_back(conv_prev_.r + (cur_r - conv_prev_.r) * frac);
+        conv_phase_ += step;
+      }
+      conv_phase_ -= 1.0;
+      conv_prev_ = Point2D{cur_l, cur_r};
+    }
+  }
+#endif
+
+  void pump_mixed_locked(const std::vector<float>* radio_stereo,
+                         std::int32_t src_rate,
+                         std::int32_t src_channels) {
     // SDL applies stream gain at mix time, so volume, mute, and ducking take
     // effect in 0 ms even when PCM is already buffered in the stream queue.
     apply_gains_locked();
@@ -585,41 +806,100 @@ class RadioEngine {
       return;
     }
 
+    if (last_src_rate_ != 0 &&
+        (src_rate != last_src_rate_ || src_channels != last_src_channels_)) {
+      fade_in_frames_remaining_ = kFadeInFrames;
+    }
+    last_src_rate_ = src_rate;
+    last_src_channels_ = src_channels;
+
 #if defined(PRADIO_HAVE_SDL_AUDIO)
     if (radio_stream_) {
-      const std::int32_t clamped_buf_ms =
-          std::clamp(buffer_ms_.load(std::memory_order_relaxed), 200, 2000);
+      // Non-destructive backpressure: never clear/cut queued PCM on overflow.
+      // Only guard against catastrophic runaway memory in the SDL queue.
       constexpr int kBytesPerMs =
           kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) / 1000;
-      const int max_queued_bytes =
-          std::min<int>(clamped_buf_ms * 5 / 2, 3000) * kBytesPerMs;
-      if (SDL_GetAudioStreamQueued(radio_stream_) > max_queued_bytes) {
+      const int emergency_max_bytes = 12000 * kBytesPerMs;
+      if (SDL_GetAudioStreamQueued(radio_stream_) > emergency_max_bytes) {
         SDL_ClearAudioStream(radio_stream_);
+        fade_in_frames_remaining_ = kFadeInFrames;
       }
-      SDL_PutAudioStreamData(radio_stream_, radio_stereo->data(),
-                             static_cast<int>(radio_stereo->size() * sizeof(float)));
+      if (fade_in_frames_remaining_ > 0) {
+        std::vector<float> faded = *radio_stereo;
+        apply_linear_fade_in(faded, fade_in_frames_remaining_);
+        SDL_PutAudioStreamData(radio_stream_, faded.data(),
+                               static_cast<int>(faded.size() * sizeof(float)));
+      } else {
+        SDL_PutAudioStreamData(radio_stream_, radio_stereo->data(),
+                               static_cast<int>(radio_stereo->size() * sizeof(float)));
+      }
+    }
+#else
+    std::vector<float> processed = *radio_stereo;
+    float radio_gain = 1.0f;
+    {
+      std::lock_guard<std::mutex> glock(gain_mu_);
+      radio_gain = muted_ ? 0.0f : volume_ * (duck_active_ ? duck_ratio_ : 1.0f);
+    }
+    apply_linear_fade_in(processed, fade_in_frames_remaining_);
+    const std::size_t ring_cap = output_ring_.size();
+    if (processed.size() >= ring_cap) {
+      // Preserve only the newest full ring capacity to avoid unbounded growth.
+      const std::size_t skip = processed.size() - ring_cap;
+      output_ring_read_pos_ = 0;
+      output_ring_count_ = 0;
+      for (std::size_t i = skip; i < processed.size(); ++i) {
+        output_ring_[output_ring_count_++] = processed[i] * radio_gain;
+      }
+      return;
+    }
+    if (output_ring_count_ + processed.size() > ring_cap) {
+      const std::size_t drop =
+          output_ring_count_ + processed.size() - ring_cap;
+      output_ring_read_pos_ = (output_ring_read_pos_ + drop) % ring_cap;
+      output_ring_count_ -= drop;
+    }
+    for (const float sample : processed) {
+      const std::size_t pos =
+          (output_ring_read_pos_ + output_ring_count_) % ring_cap;
+      output_ring_[pos] = sample * radio_gain;
+      ++output_ring_count_;
     }
 #endif
   }
 
-  void throttle_if_queue_high() {
-#if defined(PRADIO_HAVE_SDL_AUDIO)
-    bool over_target = false;
-    {
-      std::lock_guard<std::mutex> lock(audio_mu_);
-      if (radio_stream_) {
-        const std::int32_t clamped_buf_ms =
-            std::clamp(buffer_ms_.load(std::memory_order_relaxed), 200, 2000);
-        constexpr int kBytesPerMs =
-            kTargetSampleRate * kTargetChannels * static_cast<int>(sizeof(float)) / 1000;
-        const int target_bytes = clamped_buf_ms * kBytesPerMs;
-        over_target = SDL_GetAudioStreamQueued(radio_stream_) > target_bytes;
+  void throttle_if_queue_high(std::stop_token stop, std::uint64_t gen) {
+    const std::int32_t clamped_buf_ms =
+        std::clamp(buffer_ms_.load(std::memory_order_relaxed), 250, 3000);
+    constexpr std::size_t kBytesPerMs =
+        static_cast<std::size_t>(kTargetSampleRate * kTargetChannels) *
+        sizeof(float) / 1000u;
+    const std::size_t target_bytes =
+        static_cast<std::size_t>(clamped_buf_ms) * kBytesPerMs;
+
+    for (;;) {
+      if (stop.stop_requested() ||
+          generation_.load(std::memory_order_acquire) != gen) {
+        return;
       }
-    }
-    if (over_target) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+      bool over_target = false;
+      {
+        std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+        if (radio_stream_) {
+          const auto queued = SDL_GetAudioStreamQueued(radio_stream_);
+          over_target =
+              queued > 0 && static_cast<std::size_t>(queued) > target_bytes;
+        }
+#else
+        over_target = output_ring_count_ * sizeof(float) > target_bytes;
 #endif
+      }
+      if (!over_target) {
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
   }
 
   void append_capture_pcm(std::span<const float> samples, std::int32_t rate, std::int32_t channels) {
@@ -724,7 +1004,7 @@ class RadioEngine {
         set_state(PlaybackState::playing, "Streaming " + station.name);
       }
       push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
-      throttle_if_queue_high();
+      throttle_if_queue_high(ctx.stop, ctx.gen);
     }
   }
 
@@ -865,6 +1145,13 @@ class RadioEngine {
                   std::format("Stream error: {}", result.error()));
       } else {
         set_state(PlaybackState::buffering, "Stream ended; reconnecting");
+      }
+      {
+        // Arm a smooth de-click fade-in for the reconnected stream.
+        std::lock_guard<std::mutex> lock(audio_mu_);
+        fade_in_frames_remaining_ = kFadeInFrames;
+        last_src_rate_ = 0;
+        last_src_channels_ = 0;
       }
 
       // Exponential backoff capped at 15s, sleeping interruptively via stop_token.
@@ -1007,7 +1294,7 @@ class RadioEngine {
                 set_state(PlaybackState::playing, "Streaming " + station.name);
               }
               push_radio_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
-              throttle_if_queue_high();
+              throttle_if_queue_high(stop, gen);
             }
           }
         }
@@ -1091,7 +1378,7 @@ class RadioEngine {
   bool duck_active_ = false;
   float duck_ratio_ = 0.22f;
 
-  std::atomic<std::int32_t> buffer_ms_{450};
+  std::atomic<std::int32_t> buffer_ms_{600};
   std::atomic<bool> auto_reconnect_{true};
 
   static constexpr std::int32_t kCaptureSampleRate = 16000;
@@ -1115,7 +1402,20 @@ class RadioEngine {
   SDL_AudioStream* radio_stream_ = nullptr;
   SDL_AudioStream* announcer_stream_ = nullptr;
   SDL_AudioStream* converter_stream_ = nullptr;
+#else
+  std::vector<float> output_ring_ = std::vector<float>(kOutputRingCapacity, 0.0f);
+  std::size_t output_ring_read_pos_ = 0;
+  std::size_t output_ring_count_ = 0;
+  std::vector<float> announcer_ring_ = std::vector<float>(kOutputRingCapacity, 0.0f);
+  std::size_t announcer_ring_read_pos_ = 0;
+  std::size_t announcer_ring_count_ = 0;
+  bool conv_have_prev_ = false;
+  Point2D conv_prev_{};
+  double conv_phase_ = 0.0;
 #endif
+  std::size_t fade_in_frames_remaining_ = kFadeInFrames;
+  std::int32_t last_src_rate_ = 0;
+  std::int32_t last_src_channels_ = 0;
 
   std::jthread worker_;
 };

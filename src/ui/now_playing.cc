@@ -7,6 +7,7 @@ import skiff.scene;
 import skiff.nodes.flow;
 import skiff.nodes.scroll;
 import pradio.core;
+import pradio.theme;
 import pradio.app.requests;
 import :metrics;
 import :icons;
@@ -357,6 +358,15 @@ public:
                          const theme::Paints& p,
                          bool active) {
     visualizer_.set_bars(bars, p, active);
+  }
+
+  void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
+    vol_slider_.set_value_external(effective_vol, p);
+    vol_label_.setText(std::move(summary_text));
+  }
+
+  [[nodiscard]] bool is_volume_dragging() const noexcept {
+    return vol_slider_.is_dragging();
   }
 
   void forEachChild(auto&& f) {

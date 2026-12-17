@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+diff --git a/src/core/android/native/activity.cpp b/src/core/android/native/activity.cpp
+--- a/src/core/android/native/activity.cpp
++++ b/src/core/android/native/activity.cpp
+@@ -297,6 +297,7 @@
+         const int code = AKeyEvent_getKeyCode(event);
+         const int action = AKeyEvent_getAction(event);
+         if (code == AKEYCODE_BACK && !back_trapped) return 0;
++        if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE) return 0;
+         if (action == AKEY_EVENT_ACTION_DOWN) Android_OnKeyDown(code);
+         else if (action == AKEY_EVENT_ACTION_UP) Android_OnKeyUp(code);
+         else return 0;
+diff --git a/src/core/android/native/input.cpp b/src/core/android/native/input.cpp
+--- a/src/core/android/native/input.cpp
++++ b/src/core/android/native/input.cpp
+@@ -339,7 +339,7 @@
+     // app instead of stepping back in it. With the keyboard up, the IME takes
+     // Back first (pre_ime) and closes it. Volume keys stay Android's.
+     if (code == AKEYCODE_BACK && !Android_BackButtonTrapped()) return false;
+-    if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN) return false;
++    if (code == AKEYCODE_VOLUME_UP || code == AKEYCODE_VOLUME_DOWN || code == AKEYCODE_VOLUME_MUTE) return false;
+     // Where the app said what its field is, the connection's text is the
+     // field's: a key that types or deletes -- a digit, a space, Backspace,
+     // as a keyboard sends some of them as keys -- is done to that text, and
+diff --git a/build-scripts/native-activity/dex/main.cc b/build-scripts/native-activity/dex/main.cc
+--- a/build-scripts/native-activity/dex/main.cc
++++ b/build-scripts/native-activity/dex/main.cc
+@@ -93,6 +93,20 @@
+   constructor(runner, "Ljava/lang/Object;", {});
+   method(runner, "run", "V", {});
+   classes.push_back(std::move(runner));
++
++  // Foreground media playback service: loads the same library in its class
++  // initializer and handles lifecycle callbacks natively via JNI.
++  dex::Class playback(pool, "Lorg/progressiveradio/app/PlaybackService;", "Landroid/app/Service;", {}, public_ | final_);
++  constructor(playback, "Landroid/app/Service;", {});
++  auto svc_loads = std::make_shared<dex::Code>(pool, 1, 0, 1);
++  svc_loads->constantString(0, library);
++  svc_loads->callStatic({0}, {"Ljava/lang/System;", "loadLibrary", "V", {"Ljava/lang/String;"}});
++  svc_loads->returnVoid();
++  playback.method("<clinit>", "V", {}, static_ | constructor_, svc_loads, true);
++  method(playback, "onBind", "Landroid/os/IBinder;", {"Landroid/content/Intent;"});
++  method(playback, "onStartCommand", "I", {"Landroid/content/Intent;", "I", "I"});
++  method(playback, "onDestroy", "V", {});
++  classes.push_back(std::move(playback));
+   return classes;
+ }
+ }

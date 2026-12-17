@@ -78,7 +78,7 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.2.0";
+  std::string app_version = "0.3.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
@@ -244,26 +244,19 @@ private:
   float fraction_ = -1.0f;
 };
 
-class VolumeSlider : public skiff::nodes::Stack {
+class VolumeSlider : public skiff::scene::Node {
 public:
   VolumeSlider(app::RequestQueue* queue, double value, const theme::Paints& p)
       : queue_(queue),
         value_(std::clamp(value, 0.0, 1.0)),
-        bar_(value_, p.window_bg, p.accent, 12.0f) {
-    this->setGap(0.0f);
+        paints_(p) {
     skiff::scene::Spec spec;
     spec.fillX = true;
-    spec.height = 36.0f;
-    spec.padding = {12.0f, 12.0f, 12.0f, 12.0f};
-    spec.background = p.button_bg;
-    spec.hoverBackground = p.button_hover;
-    spec.border = skiff::scene::Border{p.divider, 1.0f};
-    spec.cornerRadius = 18.0f;
+    spec.height = 44.0f;
+    spec.cornerRadius = 22.0f;
     this->apply(spec);
     fState.setCursor(skiff::scene::cursor::hand{});
   }
-
-  void forEachChild(auto&& f) { f(bar_); }
 
   [[nodiscard]] bool acceptsInput() const { return true; }
   [[nodiscard]] bool hoverChangesAppearance() const { return true; }
@@ -276,10 +269,74 @@ public:
     return s;
   }
 
-  void set_value(double value) {
-    const double clamped = std::clamp(value, 0.0, 1.0);
+  [[nodiscard]] bool is_dragging() const noexcept { return dragging_; }
+
+  void set_value_external(double v, const theme::Paints& p) {
+    if (dragging_) return;
+    const double clamped = std::clamp(v, 0.0, 1.0);
+    if (std::fabs(clamped - value_) <= 0.0001 && paints_ == p) return;
     value_ = clamped;
-    bar_.set_fraction(clamped);
+    paints_ = p;
+    this->markDamaged();
+  }
+
+  void set_value(double value) { set_value_external(value, paints_); }
+
+  void drawSelf(skia::SkCanvas* canvas, float alpha) {
+    if (canvas == nullptr || !fState.fVisible || fState.fAlpha <= 0.001f) return;
+    const skia::SkRect& b = fState.fBounds;
+    if (b.width() <= 1.0f || b.height() <= 1.0f) return;
+
+    const float eff_alpha = alpha * fState.fAlpha;
+    const float mid_y = b.centerY();
+    constexpr float kThumbInset = 12.0f;
+    const float track_left = b.fLeft + kThumbInset;
+    const float track_right = std::max(track_left, b.fRight - kThumbInset);
+    const float track_width = std::max(1.0f, track_right - track_left);
+    const float cx = track_left + static_cast<float>(value_) * track_width;
+    constexpr float kTrackHeight = 6.0f;
+    constexpr float kTrackHalf = kTrackHeight * 0.5f;
+    constexpr float kTrackRadius = kTrackHalf;
+
+    auto colour_alpha = [](skia::SkColor colour, float a) -> float {
+      return (static_cast<float>((colour >> 24) & 0xFFu) / 255.0f) * a;
+    };
+    auto fill_rounded = [&](const skia::SkRect& rect, float radius, skia::SkColor colour) {
+      if (rect.width() <= 0.0f) return;
+      skia::SkPaint paint;
+      paint.setAntiAlias(true);
+      paint.setColor(colour);
+      paint.setAlphaf(colour_alpha(colour, eff_alpha));
+      canvas->drawRRect(skia::SkRRect::MakeRectXY(rect, radius, radius), paint);
+    };
+    auto fill_circle = [&](float x, float y, float radius, skia::SkColor colour, float extra_alpha = 1.0f) {
+      skia::SkPaint paint;
+      paint.setAntiAlias(true);
+      paint.setColor(colour);
+      paint.setAlphaf(colour_alpha(colour, eff_alpha * extra_alpha));
+      canvas->drawCircle(x, y, radius, paint);
+    };
+
+    const skia::SkColor inactive_colour =
+        ((paints_.divider >> 24) & 0xFFu) >= 0x80u ? paints_.divider : paints_.window_bg;
+    fill_rounded(
+        skia::SkRect::MakeLTRB(track_left, mid_y - kTrackHalf, track_right, mid_y + kTrackHalf),
+        kTrackRadius,
+        inactive_colour);
+    if (cx > track_left) {
+      fill_rounded(
+          skia::SkRect::MakeLTRB(track_left, mid_y - kTrackHalf, cx, mid_y + kTrackHalf),
+          kTrackRadius,
+          paints_.accent);
+    }
+
+    const bool active_thumb = dragging_ || fState.hovered();
+    if (active_thumb) {
+      constexpr float kHaloAlpha = static_cast<float>(0x33u) / 255.0f;
+      fill_circle(cx, mid_y, 17.0f, paints_.accent, kHaloAlpha);
+    }
+    fill_circle(cx, mid_y, dragging_ ? 12.5f : 11.5f, paints_.card_bg);
+    fill_circle(cx, mid_y, dragging_ ? 10.5f : 9.5f, paints_.accent);
   }
 
   using skiff::scene::Node::onPointer;
@@ -309,6 +366,7 @@ public:
     if (!dragging_) return;
     dragging_ = false;
     apply_x(release.x, false);
+    this->markDamaged();
     reply.releasePointer();
     reply.handle();
   }
@@ -318,6 +376,7 @@ public:
                  skiff::scene::PointerReply& reply) {
     if (!dragging_) return;
     dragging_ = false;
+    this->markDamaged();
     reply.releasePointer();
     reply.handle();
   }
@@ -330,13 +389,19 @@ public:
   }
 
 private:
+  [[nodiscard]] double fraction_at(float x) const noexcept {
+    constexpr float kThumbInset = 12.0f;
+    const float left = fState.fBounds.fLeft + kThumbInset;
+    const float right = std::max(left, fState.fBounds.fRight - kThumbInset);
+    const float w = std::max(1.0f, right - left);
+    return std::clamp(static_cast<double>((x - left) / w), 0.0, 1.0);
+  }
+
   void apply_x(float x, bool force_push) {
-    const float left = fState.fBounds.fLeft;
-    const float w = std::max(1.0f, fState.fBounds.width());
-    const double frac = std::clamp(static_cast<double>((x - left) / w), 0.0, 1.0);
+    const double frac = fraction_at(x);
     value_ = frac;
-    bar_.set_fraction(frac);
-    if (force_push || last_sent_ < 0.0 || std::fabs(frac - last_sent_) >= 0.01) {
+    this->markDamaged();
+    if (force_push || last_sent_ < 0.0 || std::fabs(frac - last_sent_) >= 0.005) {
       last_sent_ = frac;
       if (queue_ != nullptr) {
         queue_->push(app::req::SetVolume{.volume = frac});
@@ -348,7 +413,7 @@ private:
   double value_ = 0.85;
   double last_sent_ = -1.0;
   bool dragging_ = false;
-  MeterBar bar_;
+  theme::Paints paints_;
 };
 
 class SpectrumVisualizer : public skiff::nodes::Stack {
