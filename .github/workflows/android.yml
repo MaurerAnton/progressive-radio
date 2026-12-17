@@ -100,6 +100,12 @@ jobs:
           grep -q "progressive-radio" /tmp/manifest-stripped.txt
           ! grep -q "android:debuggable" /tmp/manifest-stripped.txt
           grep -q "android:debuggable" /tmp/manifest-debug.txt
+          # Guard against linking Bionic API 28+ iconv (loops forever on NUL bytes in SDL_iconv_string).
+          if readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -qE '\biconv(_open|_close)?(@|[[:space:]]|$)'; then
+            echo "::error::libprogressive-radio.so must not import Bionic iconv" >&2
+            readelf -Ws --dyn-syms build-android/libprogressive-radio.so | grep -E '\biconv(_open|_close)?(@|[[:space:]]|$)' >&2
+            exit 1
+          fi
           python3 test/android_apk_test.py
       - name: Upload signed stripped APK
         uses: actions/upload-artifact@v4

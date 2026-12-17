@@ -58,6 +58,12 @@ cme_declare_port(NAME sdl3 PROVIDES SDL3 sdl3 VERSION 3.5.0
 # (sdl-native-dex --library), whose JNI_OnLoad is SDL's
 # (android/exports.map). No camera is opened here, and the NDK made from
 # Android's sources carries no camera headers either.
+#
+# Disable system iconv on Android: Bionic's API 28+ iconv() calls mbrtoc32(),
+# which returns 0 on a NUL byte, so Emit() never advances src_buf and loops
+# emitting UTF-16LE NULs until E2BIG; SDL_iconv_string() then doubles its
+# heap buffer forever in native_activity::string() until OOM/ANR. Using SDL's
+# built-in iconv avoids Bionic's bug completely.
 cme_options(sdl3
   "SDL_ANDROID_NATIVE_ACTIVITY ON"
   "SDL_ANDROID_JAR OFF"
@@ -66,10 +72,14 @@ cme_options(sdl3
   "SDL_INSTALL OFF"
   "SDL_VULKAN OFF"
   "SDL_CAMERA OFF"
+  "SDL_SYSTEM_ICONV OFF"
+  "SDL_LIBICONV OFF"
   "SDL_ANDROID_NATIVE_APP_GLUE ${PRADIO_ANDROID_NATIVE_APP_GLUE}")
 # A system SDL3 does not carry this fork's entry point or generated bridge.
 set(CME_SYSTEM_SDL3 OFF)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+set(SDL_SYSTEM_ICONV OFF CACHE BOOL "" FORCE)
+set(SDL_LIBICONV OFF CACHE BOOL "" FORCE)
 
 # Symbols hidden unless exported; libprogressive-radio.so exports
 # android/exports.map.

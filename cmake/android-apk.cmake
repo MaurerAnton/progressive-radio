@@ -44,7 +44,7 @@ function(pradio_add_android_apk target)
   # minSdkVersion of the APK. It must not be lower than the API level the
   # native library is built for (ANDROID_PLATFORM, android-28 in
   # .github/workflows/android.yml). The library imports libc symbols that
-  # first exist at that level, for example aligned_alloc and iconv (API 28),
+  # first exist at that level, for example aligned_alloc (API 28),
   # and uses RELR relocations (API 28), so an older Android cannot load it.
   set(PRADIO_ANDROID_TARGET_API 35 CACHE STRING "APK target API")
   set(PRADIO_ANDROID_MIN_API 28 CACHE STRING "APK minimum API")
