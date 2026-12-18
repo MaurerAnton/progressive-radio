@@ -119,7 +119,11 @@ runs:
         fi
         git -C "$HOME/pradio-tools/sdl-dex" fetch --depth 1 origin \
           91c08de87b43fdecc824464fcce15499ccbc7101
-        git -C "$HOME/pradio-tools/sdl-dex" checkout FETCH_HEAD
+        git -C "$HOME/pradio-tools/sdl-dex" checkout -f FETCH_HEAD
+        git -C "$HOME/pradio-tools/sdl-dex" apply \
+          "$GITHUB_WORKSPACE/cmake/patches/sdl-android-volume-keys.patch"
+        grep -q "PlaybackService" \
+          "$HOME/pradio-tools/sdl-dex/build-scripts/native-activity/dex/main.cc"
         test -f "$HOME/pradio-tools/sdl-dex/build-scripts/native-activity/dex/CMakeLists.txt"
 
     - name: Toolchain manifest for the ABI

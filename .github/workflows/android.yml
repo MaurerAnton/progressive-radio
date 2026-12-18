@@ -47,7 +47,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build-android
-          key: android-${{ matrix.abi }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'android/abis.json', '.github/workflows/android.yml') }}
+          key: android-${{ matrix.abi }}-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'cmake/patches/*.patch', 'android/abis.json', '.github/workflows/android.yml', '.github/actions/android-setup/action.yml') }}
       - name: Configure
         run: |
           cmake -S . -B build-android -G Ninja \
@@ -145,7 +145,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: build-android
-          key: android-arm64-v8a-llama-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'android/abis.json', '.github/workflows/android.yml') }}
+          key: android-arm64-v8a-llama-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'cmake/*.cmake', 'cmake/patches/*.patch', 'android/abis.json', '.github/workflows/android.yml', '.github/actions/android-setup/action.yml') }}
       - name: Configure
         run: |
           cmake -S . -B build-android -G Ninja \
