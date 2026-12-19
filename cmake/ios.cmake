@@ -8,7 +8,7 @@ endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-set(PRADIO_IOS_BUNDLE_ID "org.progressiveradio.app" CACHE STRING
+set(PRADIO_IOS_BUNDLE_ID "org.progressivesoftware.radio" CACHE STRING
   "iOS application bundle identifier")
 set(PRADIO_IOS_EXECUTABLE "progressive-radio" CACHE STRING
   "iOS application bundle executable name")
