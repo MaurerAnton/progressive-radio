@@ -72,6 +72,11 @@ void pradio_ios_remove_station_from_folder(const char* station_id, const char* f
 // Radio directory search actions.
 void pradio_ios_search_directory(const char* query, const char* tag, const char* country);
 void pradio_ios_fetch_top_directory(int by_votes);
+void pradio_ios_search_directory_ex(const char* query, const char* tag, const char* country,
+                                    const char* country_code, const char* language, int offset,
+                                    int limit, int append);
+void pradio_ios_refresh_catalog(void);
+void pradio_ios_load_directory_facets(void);
 
 // Settings and data management actions.
 void pradio_ios_update_settings_json(const char* settings_json);

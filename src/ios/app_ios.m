@@ -1217,16 +1217,75 @@ static UIView *PRMakeCardView(void) {
 
 #pragma mark - Explore View Controller
 
+static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
+  UIColor *bg = selected ? PRAccentColor() : PRCardBackgroundColor();
+  UIColor *fg = selected ? [UIColor whiteColor] : [UIColor labelColor];
+  UIButton *btn = PRMakePillButton(title, bg, fg);
+  btn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+  btn.layer.cornerRadius = 11.0;
+  btn.contentEdgeInsets = UIEdgeInsetsMake(7.0, 11.0, 7.0, 11.0);
+  return btn;
+}
+
+static NSArray<NSDictionary *> *PRTopFacetDicts(NSArray *items, NSInteger limit) {
+  NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+  if (![items isKindOfClass:[NSArray class]]) {
+    return out;
+  }
+  for (id raw in items) {
+    if (![raw isKindOfClass:[NSDictionary class]]) continue;
+    NSDictionary *d = (NSDictionary *)raw;
+    NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : @"";
+    NSNumber *count = [d[@"station_count"] isKindOfClass:[NSNumber class]]
+                          ? d[@"station_count"]
+                          : @0;
+    if (name.length == 0 || count.integerValue <= 0) continue;
+    [out addObject:d];
+    if ((NSInteger)out.count >= limit) break;
+  }
+  return out;
+}
+
 @interface PRExploreViewController : PRStateViewController <UISearchBarDelegate, UITableViewDataSource, UITableViewDelegate>
 @property(nonatomic, strong) UISearchBar *searchBar;
-@property(nonatomic, strong) UIScrollView *chipsScroll;
-@property(nonatomic, strong) UIStackView *chipsStack;
+@property(nonatomic, strong) UIStackView *filterStack;
+@property(nonatomic, strong) UIScrollView *actionScroll;
+@property(nonatomic, strong) UIStackView *actionStack;
+@property(nonatomic, strong) UIScrollView *countriesScroll;
+@property(nonatomic, strong) UIStackView *countriesStack;
+@property(nonatomic, strong) UIScrollView *languagesScroll;
+@property(nonatomic, strong) UIStackView *languagesStack;
+@property(nonatomic, strong) UIScrollView *tagsScroll;
+@property(nonatomic, strong) UIStackView *tagsStack;
 @property(nonatomic, strong) UILabel *statusLabel;
 @property(nonatomic, strong) UITableView *tableView;
 @property(nonatomic, strong) NSArray<NSDictionary *> *results;
-@property(nonatomic, copy) NSString *statusText;
-@property(nonatomic, copy) NSString *selectedTag;
-@property(nonatomic, assign) NSInteger topMode; // 0 voted, 1 clicked, -1 tag
+@property(nonatomic, copy) NSString *activeTag;
+@property(nonatomic, copy) NSString *activeCountry;
+@property(nonatomic, copy) NSString *activeCountryCode;
+@property(nonatomic, copy) NSString *activeLanguage;
+@property(nonatomic, copy) NSString *currentQuery;
+@property(nonatomic, assign) NSInteger topMode; // 0 voted, 1 trending, -1 filtered/search
+@property(nonatomic, strong) NSArray<NSDictionary *> *countries;
+@property(nonatomic, strong) NSArray<NSDictionary *> *languages;
+@property(nonatomic, strong) NSArray<NSDictionary *> *tags;
+@property(nonatomic, strong) NSArray<NSDictionary *> *visibleCountries;
+@property(nonatomic, strong) NSArray<NSDictionary *> *visibleLanguages;
+@property(nonatomic, strong) NSArray<NSString *> *visibleTagNames;
+@property(nonatomic, copy) NSString *lastActionKey;
+@property(nonatomic, copy) NSString *lastCountriesKey;
+@property(nonatomic, copy) NSString *lastLanguagesKey;
+@property(nonatomic, copy) NSString *lastTagsKey;
+@property(nonatomic, copy) NSString *lastStatusText;
+@property(nonatomic, assign) BOOL catalogSyncing;
+@property(nonatomic, assign) NSInteger catalogCount;
+@property(nonatomic, assign) NSInteger catalogProgress;
+@property(nonatomic, assign) BOOL directoryHasMore;
+@property(nonatomic, assign) BOOL directoryLoading;
+@end
+
+@interface PRExploreViewController ()
+- (void)performCurrentFilterSearch;
 @end
 
 @implementation PRExploreViewController
@@ -1236,7 +1295,18 @@ static UIView *PRMakeCardView(void) {
   self.title = @"Explore";
   self.view.backgroundColor = PRGroupedBackgroundColor();
   self.topMode = 0;
-  self.selectedTag = @"topvote";
+  self.results = @[];
+  self.countries = @[];
+  self.languages = @[];
+  self.tags = @[];
+  self.visibleCountries = @[];
+  self.visibleLanguages = @[];
+  self.visibleTagNames = @[];
+  self.activeTag = @"";
+  self.activeCountry = @"";
+  self.activeCountryCode = @"";
+  self.activeLanguage = @"";
+  self.currentQuery = @"";
 
   self.searchBar = [[UISearchBar alloc] init];
   self.searchBar.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1246,17 +1316,30 @@ static UIView *PRMakeCardView(void) {
   self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
   [self.view addSubview:self.searchBar];
 
-  self.chipsScroll = [[UIScrollView alloc] init];
-  self.chipsScroll.translatesAutoresizingMaskIntoConstraints = NO;
-  self.chipsScroll.showsHorizontalScrollIndicator = NO;
-  [self.view addSubview:self.chipsScroll];
+  self.filterStack = [[UIStackView alloc] init];
+  self.filterStack.translatesAutoresizingMaskIntoConstraints = NO;
+  self.filterStack.axis = UILayoutConstraintAxisVertical;
+  self.filterStack.spacing = 6.0;
+  self.filterStack.alignment = UIStackViewAlignmentFill;
+  [self.view addSubview:self.filterStack];
 
-  self.chipsStack = [[UIStackView alloc] init];
-  self.chipsStack.translatesAutoresizingMaskIntoConstraints = NO;
-  self.chipsStack.axis = UILayoutConstraintAxisHorizontal;
-  self.chipsStack.spacing = 8.0;
-  self.chipsStack.alignment = UIStackViewAlignmentCenter;
-  [self.chipsScroll addSubview:self.chipsStack];
+  self.actionScroll = [[UIScrollView alloc] init];
+  self.actionStack = [[UIStackView alloc] init];
+  [self configureChipRow:self.actionScroll stack:self.actionStack];
+
+  self.countriesScroll = [[UIScrollView alloc] init];
+  self.countriesStack = [[UIStackView alloc] init];
+  [self configureChipRow:self.countriesScroll stack:self.countriesStack];
+  self.countriesScroll.hidden = YES;
+
+  self.languagesScroll = [[UIScrollView alloc] init];
+  self.languagesStack = [[UIStackView alloc] init];
+  [self configureChipRow:self.languagesScroll stack:self.languagesStack];
+  self.languagesScroll.hidden = YES;
+
+  self.tagsScroll = [[UIScrollView alloc] init];
+  self.tagsStack = [[UIStackView alloc] init];
+  [self configureChipRow:self.tagsScroll stack:self.tagsStack];
 
   self.statusLabel = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
                                  [UIColor secondaryLabelColor]);
@@ -1277,18 +1360,11 @@ static UIView *PRMakeCardView(void) {
     [self.searchBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
     [self.searchBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8.0],
 
-    [self.chipsScroll.topAnchor constraintEqualToAnchor:self.searchBar.bottomAnchor constant:4.0],
-    [self.chipsScroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-    [self.chipsScroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-    [self.chipsScroll.heightAnchor constraintEqualToConstant:42.0],
+    [self.filterStack.topAnchor constraintEqualToAnchor:self.searchBar.bottomAnchor constant:4.0],
+    [self.filterStack.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [self.filterStack.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
 
-    [self.chipsStack.topAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.topAnchor],
-    [self.chipsStack.bottomAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.bottomAnchor],
-    [self.chipsStack.leadingAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.leadingAnchor constant:12.0],
-    [self.chipsStack.trailingAnchor constraintEqualToAnchor:self.chipsScroll.contentLayoutGuide.trailingAnchor constant:-12.0],
-    [self.chipsStack.heightAnchor constraintEqualToAnchor:self.chipsScroll.frameLayoutGuide.heightAnchor],
-
-    [self.statusLabel.topAnchor constraintEqualToAnchor:self.chipsScroll.bottomAnchor constant:6.0],
+    [self.statusLabel.topAnchor constraintEqualToAnchor:self.filterStack.bottomAnchor constant:6.0],
     [self.statusLabel.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
     [self.statusLabel.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
 
@@ -1301,66 +1377,311 @@ static UIView *PRMakeCardView(void) {
   [self rebuildChips];
 }
 
-- (void)rebuildChips {
-  for (UIView *v in [self.chipsStack.arrangedSubviews copy]) {
-    [self.chipsStack removeArrangedSubview:v];
+- (void)viewDidAppear:(BOOL)animated {
+  [super viewDidAppear:animated];
+  pradio_ios_load_directory_facets();
+}
+
+- (void)configureChipRow:(UIScrollView *)scroll stack:(UIStackView *)stack {
+  scroll.translatesAutoresizingMaskIntoConstraints = NO;
+  scroll.showsHorizontalScrollIndicator = NO;
+  [self.filterStack addArrangedSubview:scroll];
+  [scroll.heightAnchor constraintEqualToConstant:42.0].active = YES;
+
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisHorizontal;
+  stack.spacing = 8.0;
+  stack.alignment = UIStackViewAlignmentCenter;
+  [scroll addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+    [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+    [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:12.0],
+    [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-12.0],
+    [stack.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor],
+  ]];
+}
+
+- (void)clearArrangedSubviews:(UIStackView *)stack {
+  for (UIView *v in [stack.arrangedSubviews copy]) {
+    [stack removeArrangedSubview:v];
     [v removeFromSuperview];
-  }
-  NSArray<NSArray<NSString *> *> *items = @[
-    @[ @"Top Voted", @"topvote" ],
-    @[ @"Top Clicked", @"topclick" ],
-    @[ @"Jazz", @"jazz" ],
-    @[ @"Classical", @"classical" ],
-    @[ @"Electronic", @"electronic" ],
-    @[ @"Rock", @"rock" ],
-    @[ @"News", @"news" ],
-    @[ @"Lo-Fi", @"lofi" ],
-  ];
-  NSInteger i = 0;
-  for (NSArray<NSString *> *pair in items) {
-    BOOL sel = [self.selectedTag isEqualToString:pair[1]];
-    UIButton *chip = PRMakePillButton(pair[0],
-                                      sel ? PRAccentColor() : PRCardBackgroundColor(),
-                                      sel ? [UIColor whiteColor] : [UIColor labelColor]);
-    chip.tag = i;
-    [chip addTarget:self action:@selector(onChipTapped:) forControlEvents:UIControlEventTouchUpInside];
-    [self.chipsStack addArrangedSubview:chip];
-    i++;
   }
 }
 
-- (void)onChipTapped:(UIButton *)sender {
-  NSArray<NSArray<NSString *> *> *items = @[
-    @[ @"Top Voted", @"topvote" ],
-    @[ @"Top Clicked", @"topclick" ],
-    @[ @"Jazz", @"jazz" ],
-    @[ @"Classical", @"classical" ],
-    @[ @"Electronic", @"electronic" ],
-    @[ @"Rock", @"rock" ],
-    @[ @"News", @"news" ],
-    @[ @"Lo-Fi", @"lofi" ],
-  ];
-  if (sender.tag < 0 || (NSUInteger)sender.tag >= items.count) return;
-  NSString *key = items[(NSUInteger)sender.tag][1];
-  self.selectedTag = key;
-  self.topMode = -1;
-  if ([key isEqualToString:@"topvote"]) {
-    self.topMode = 0;
-    pradio_ios_fetch_top_directory(1);
-  } else if ([key isEqualToString:@"topclick"]) {
-    self.topMode = 1;
-    pradio_ios_fetch_top_directory(0);
-  } else {
-    pradio_ios_search_directory("", key.UTF8String, "");
+- (BOOL)hasActiveFilters {
+  NSString *query = self.searchBar.text ?: @"";
+  return self.activeTag.length > 0 || self.activeCountry.length > 0 ||
+         self.activeCountryCode.length > 0 || self.activeLanguage.length > 0 ||
+         query.length > 0;
+}
+
+- (void)resetFilters {
+  self.activeTag = @"";
+  self.activeCountry = @"";
+  self.activeCountryCode = @"";
+  self.activeLanguage = @"";
+  self.currentQuery = @"";
+  self.searchBar.text = @"";
+}
+
+- (void)rebuildChips {
+  [self rebuildActionChips];
+  [self rebuildCountryChips];
+  [self rebuildLanguageChips];
+  [self rebuildTagChips];
+}
+
+- (void)rebuildActionChips {
+  BOOL hasFilters = [self hasActiveFilters];
+  NSString *key = [NSString stringWithFormat:@"%ld\n%d\n%ld\n%d",
+                                             (long)self.topMode,
+                                             self.catalogSyncing ? 1 : 0,
+                                             (long)self.catalogProgress,
+                                             hasFilters ? 1 : 0];
+  if ([key isEqualToString:self.lastActionKey]) return;
+  self.lastActionKey = key;
+  [self clearArrangedSubviews:self.actionStack];
+
+  UIButton *topVoted = PRMakeExploreChip(@"Top Voted", self.topMode == 0 && !hasFilters);
+  [topVoted addTarget:self
+                action:@selector(onTopVotedTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+  [self.actionStack addArrangedSubview:topVoted];
+
+  UIButton *trending = PRMakeExploreChip(@"Trending", self.topMode == 1 && !hasFilters);
+  [trending addTarget:self
+                action:@selector(onTrendingTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+  [self.actionStack addArrangedSubview:trending];
+
+  NSString *syncTitle = self.catalogSyncing
+                            ? [NSString stringWithFormat:@"Syncing %ld...",
+                                                         (long)self.catalogProgress]
+                            : @"Sync Catalog";
+  UIButton *sync = PRMakeExploreChip(syncTitle, NO);
+  sync.enabled = !self.catalogSyncing;
+  sync.alpha = self.catalogSyncing ? 0.65 : 1.0;
+  [sync addTarget:self
+            action:@selector(onSyncCatalogTapped)
+  forControlEvents:UIControlEventTouchUpInside];
+  [self.actionStack addArrangedSubview:sync];
+
+  if (hasFilters) {
+    UIButton *clear = PRMakeExploreChip(@"Clear", NO);
+    [clear addTarget:self
+              action:@selector(onClearFiltersTapped)
+    forControlEvents:UIControlEventTouchUpInside];
+    [self.actionStack addArrangedSubview:clear];
   }
+  self.actionScroll.hidden = NO;
+}
+
+- (void)rebuildCountryChips {
+  NSArray<NSDictionary *> *items = PRTopFacetDicts(self.countries, 10);
+  NSMutableString *key = [NSMutableString stringWithFormat:@"%@\n%@",
+                                                                   self.activeCountry ?: @"",
+                                                                   self.activeCountryCode ?: @""];
+  for (NSDictionary *d in items) {
+    [key appendFormat:@"\n%@\n%@\n%@", d[@"name"] ?: @"", d[@"iso_code"] ?: @"",
+                      d[@"station_count"] ?: @0];
+  }
+  if ([key isEqualToString:self.lastCountriesKey]) return;
+  self.lastCountriesKey = [key copy];
+  self.visibleCountries = items;
+  [self clearArrangedSubviews:self.countriesStack];
+  NSInteger idx = 0;
+  for (NSDictionary *d in items) {
+    NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : @"";
+    BOOL selected = self.activeCountry.length > 0 && [self.activeCountry isEqualToString:name];
+    UIButton *chip = PRMakeExploreChip(name, selected);
+    chip.tag = idx;
+    [chip addTarget:self
+             action:@selector(onCountryChipTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
+    [self.countriesStack addArrangedSubview:chip];
+    idx++;
+  }
+  self.countriesScroll.hidden = (items.count == 0);
+}
+
+- (void)rebuildLanguageChips {
+  NSArray<NSDictionary *> *items = PRTopFacetDicts(self.languages, 10);
+  NSMutableString *key = [NSMutableString stringWithString:self.activeLanguage ?: @""];
+  for (NSDictionary *d in items) {
+    [key appendFormat:@"\n%@\n%@", d[@"name"] ?: @"", d[@"station_count"] ?: @0];
+  }
+  if ([key isEqualToString:self.lastLanguagesKey]) return;
+  self.lastLanguagesKey = [key copy];
+  self.visibleLanguages = items;
+  [self clearArrangedSubviews:self.languagesStack];
+  NSInteger idx = 0;
+  for (NSDictionary *d in items) {
+    NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : @"";
+    BOOL selected = self.activeLanguage.length > 0 && [self.activeLanguage isEqualToString:name];
+    UIButton *chip = PRMakeExploreChip(name, selected);
+    chip.tag = idx;
+    [chip addTarget:self
+             action:@selector(onLanguageChipTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
+    [self.languagesStack addArrangedSubview:chip];
+    idx++;
+  }
+  self.languagesScroll.hidden = (items.count == 0);
+}
+
+- (void)rebuildTagChips {
+  NSArray<NSDictionary *> *items = PRTopFacetDicts(self.tags, 10);
+  NSMutableArray<NSString *> *names = [NSMutableArray array];
+  for (NSDictionary *d in items) {
+    NSString *name = [d[@"name"] isKindOfClass:[NSString class]] ? d[@"name"] : @"";
+    if (name.length > 0) [names addObject:name];
+  }
+  if (names.count == 0) {
+    [names addObjectsFromArray:@[ @"jazz", @"rock", @"pop", @"news", @"classical",
+                                  @"electronic", @"lofi", @"ambient" ]];
+  }
+  NSMutableString *key = [NSMutableString stringWithString:self.activeTag ?: @""];
+  for (NSString *name in names) {
+    [key appendFormat:@"\n%@", name];
+  }
+  if ([key isEqualToString:self.lastTagsKey]) return;
+  self.lastTagsKey = [key copy];
+  self.visibleTagNames = names;
+  [self clearArrangedSubviews:self.tagsStack];
+  NSInteger idx = 0;
+  for (NSString *name in names) {
+    BOOL selected = self.activeTag.length > 0 &&
+                    [self.activeTag caseInsensitiveCompare:name] == NSOrderedSame;
+    UIButton *chip = PRMakeExploreChip(name, selected);
+    chip.tag = idx;
+    [chip addTarget:self
+             action:@selector(onTagChipTapped:)
+   forControlEvents:UIControlEventTouchUpInside];
+    [self.tagsStack addArrangedSubview:chip];
+    idx++;
+  }
+  self.tagsScroll.hidden = (names.count == 0);
+}
+
+- (void)triggerSearchWithOffset:(int)offset append:(int)append {
+  self.topMode = -1;
+  NSString *query = self.currentQuery ?: @"";
+  NSString *tag = self.activeTag ?: @"";
+  NSString *country = self.activeCountry ?: @"";
+  NSString *countryCode = self.activeCountryCode ?: @"";
+  NSString *language = self.activeLanguage ?: @"";
+  const char *qC = query.length > 0 ? query.UTF8String : "";
+  const char *tC = tag.length > 0 ? tag.UTF8String : "";
+  const char *cC = country.length > 0 ? country.UTF8String : "";
+  const char *ccC = countryCode.length > 0 ? countryCode.UTF8String : "";
+  const char *lC = language.length > 0 ? language.UTF8String : "";
+  pradio_ios_search_directory_ex(qC, tC, cC, ccC, lC, offset, 60, append);
+}
+
+- (void)performCurrentFilterSearch {
+  self.currentQuery = self.searchBar.text ?: @"";
+  [self triggerSearchWithOffset:0 append:0];
+  [self rebuildActionChips];
+}
+
+- (void)onTopVotedTapped {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                          selector:@selector(performCurrentFilterSearch)
+                                            object:nil];
+  [self resetFilters];
+  self.topMode = 0;
+  pradio_ios_fetch_top_directory(1);
+  [self rebuildChips];
+}
+
+- (void)onTrendingTapped {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                          selector:@selector(performCurrentFilterSearch)
+                                            object:nil];
+  [self resetFilters];
+  self.topMode = 1;
+  pradio_ios_fetch_top_directory(0);
+  [self rebuildChips];
+}
+
+- (void)onSyncCatalogTapped {
+  pradio_ios_refresh_catalog();
+  [self rebuildActionChips];
+}
+
+- (void)onClearFiltersTapped {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                          selector:@selector(performCurrentFilterSearch)
+                                            object:nil];
+  [self resetFilters];
+  self.topMode = 0;
+  pradio_ios_search_directory_ex("", "", "", "", "", 0, 60, 0);
+  [self rebuildChips];
+}
+
+- (void)onCountryChipTapped:(UIButton *)sender {
+  if (sender.tag < 0 || (NSUInteger)sender.tag >= self.visibleCountries.count) return;
+  NSDictionary *item = self.visibleCountries[(NSUInteger)sender.tag];
+  NSString *name = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : @"";
+  NSString *iso = [item[@"iso_code"] isKindOfClass:[NSString class]] ? item[@"iso_code"] : @"";
+  if (self.activeCountry.length > 0 && [self.activeCountry isEqualToString:name]) {
+    self.activeCountry = @"";
+    self.activeCountryCode = @"";
+  } else {
+    self.activeCountry = name;
+    self.activeCountryCode = iso;
+  }
+  [self triggerSearchWithOffset:0 append:0];
+  [self rebuildChips];
+}
+
+- (void)onLanguageChipTapped:(UIButton *)sender {
+  if (sender.tag < 0 || (NSUInteger)sender.tag >= self.visibleLanguages.count) return;
+  NSDictionary *item = self.visibleLanguages[(NSUInteger)sender.tag];
+  NSString *name = [item[@"name"] isKindOfClass:[NSString class]] ? item[@"name"] : @"";
+  if (self.activeLanguage.length > 0 && [self.activeLanguage isEqualToString:name]) {
+    self.activeLanguage = @"";
+  } else {
+    self.activeLanguage = name;
+  }
+  [self triggerSearchWithOffset:0 append:0];
+  [self rebuildChips];
+}
+
+- (void)onTagChipTapped:(UIButton *)sender {
+  if (sender.tag < 0 || (NSUInteger)sender.tag >= self.visibleTagNames.count) return;
+  NSString *tag = self.visibleTagNames[(NSUInteger)sender.tag];
+  if (self.activeTag.length > 0 &&
+      [self.activeTag caseInsensitiveCompare:tag] == NSOrderedSame) {
+    self.activeTag = @"";
+  } else {
+    self.activeTag = tag;
+  }
+  [self triggerSearchWithOffset:0 append:0];
   [self rebuildChips];
 }
 
 - (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
   [searchBar resignFirstResponder];
-  self.selectedTag = @"search";
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                          selector:@selector(performCurrentFilterSearch)
+                                            object:nil];
+  self.currentQuery = searchBar.text ?: @"";
+  [self triggerSearchWithOffset:0 append:0];
   [self rebuildChips];
-  pradio_ios_search_directory(searchBar.text.UTF8String ?: "", "", "");
+}
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+  (void)searchText;
+  self.currentQuery = searchBar.text ?: @"";
+  [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                          selector:@selector(performCurrentFilterSearch)
+                                            object:nil];
+  [self performSelector:@selector(performCurrentFilterSearch)
+             withObject:nil
+             afterDelay:0.3];
+  [self rebuildActionChips];
 }
 
 - (void)applyState:(NSDictionary *)state {
@@ -1369,23 +1690,90 @@ static UIView *PRMakeCardView(void) {
                      : @[];
   BOOL loading = [state[@"directory_loading"] isKindOfClass:[NSNumber class]] &&
                  [state[@"directory_loading"] boolValue];
+  BOOL hasMore = [state[@"directory_has_more"] isKindOfClass:[NSNumber class]] &&
+                 [state[@"directory_has_more"] boolValue];
   NSString *err = [state[@"directory_error"] isKindOfClass:[NSString class]]
                       ? state[@"directory_error"]
                       : @"";
+  BOOL syncing = [state[@"catalog_syncing"] isKindOfClass:[NSNumber class]] &&
+                 [state[@"catalog_syncing"] boolValue];
+  NSInteger progress = [state[@"catalog_progress"] isKindOfClass:[NSNumber class]]
+                           ? [state[@"catalog_progress"] integerValue]
+                           : 0;
+  NSInteger catalogCount = [state[@"catalog_count"] isKindOfClass:[NSNumber class]]
+                               ? [state[@"catalog_count"] integerValue]
+                               : 0;
+  NSString *catalogErr = [state[@"catalog_error"] isKindOfClass:[NSString class]]
+                             ? state[@"catalog_error"]
+                             : @"";
+
+  BOOL resultsChanged = (res.count != self.results.count);
+  if (!resultsChanged) {
+    for (NSUInteger i = 0; i < res.count; i++) {
+      NSDictionary *a = res[i];
+      NSDictionary *b = self.results[i];
+      if (![a[@"id"] isEqual:b[@"id"]]) {
+        resultsChanged = YES;
+        break;
+      }
+    }
+  }
+  BOOL loadStateChanged = (loading != self.directoryLoading);
+  BOOL reloadNeeded = resultsChanged || (hasMore != self.directoryHasMore) ||
+                      loadStateChanged;
 
   self.results = res;
-  if (loading) {
-    self.statusLabel.text = @"Loading stations from radio-browser.info...";
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+  self.directoryHasMore = hasMore;
+  self.directoryLoading = loading;
+  self.catalogSyncing = syncing;
+  self.catalogProgress = progress;
+  self.catalogCount = catalogCount;
+
+  self.countries = [state[@"directory_countries"] isKindOfClass:[NSArray class]]
+                       ? state[@"directory_countries"]
+                       : @[];
+  self.languages = [state[@"directory_languages"] isKindOfClass:[NSArray class]]
+                       ? state[@"directory_languages"]
+                       : @[];
+  self.tags = [state[@"directory_tags"] isKindOfClass:[NSArray class]]
+                  ? state[@"directory_tags"]
+                  : @[];
+
+  NSString *status = @"";
+  UIColor *statusColor = [UIColor secondaryLabelColor];
+  if (loading && res.count == 0) {
+    status = @"Loading stations from radio-browser.info...";
   } else if (err.length > 0) {
-    self.statusLabel.text = [NSString stringWithFormat:@"Error: %@", err];
-    self.statusLabel.textColor = [UIColor systemRedColor];
+    status = [NSString stringWithFormat:@"Error: %@", err];
+    statusColor = [UIColor systemRedColor];
+  } else if (syncing) {
+    if (res.count == 0) {
+      status = [NSString stringWithFormat:@"Syncing full catalog (%ld stations so far)...",
+                                          (long)progress];
+    } else {
+      status = [NSString stringWithFormat:@"Showing %lu station(s) | Catalog: %ld stations (syncing...)",
+                                          (unsigned long)res.count, (long)catalogCount];
+    }
+  } else if (catalogCount > 0) {
+    status = [NSString stringWithFormat:@"Showing %lu station(s) | Catalog: %ld",
+                                        (unsigned long)res.count, (long)catalogCount];
+  } else if (catalogErr.length > 0) {
+    status = [NSString stringWithFormat:@"Error: %@", catalogErr];
+    statusColor = [UIColor systemRedColor];
   } else {
-    self.statusLabel.text = [NSString stringWithFormat:@"%lu station(s) listed",
-                                                       (unsigned long)res.count];
-    self.statusLabel.textColor = [UIColor secondaryLabelColor];
+    status = [NSString stringWithFormat:@"%lu station(s) listed",
+                                        (unsigned long)res.count];
   }
-  [self.tableView reloadData];
+  if (![status isEqualToString:self.lastStatusText ?: @""]) {
+    self.lastStatusText = status;
+    self.statusLabel.text = status;
+  }
+  self.statusLabel.textColor = statusColor;
+
+  [self rebuildChips];
+  if (reloadNeeded) {
+    [self.tableView reloadData];
+  }
 }
 
 #pragma mark UITableViewDataSource / Delegate
@@ -1393,16 +1781,35 @@ static UIView *PRMakeCardView(void) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
   (void)tableView;
   (void)section;
-  return (NSInteger)self.results.count;
+  return (NSInteger)self.results.count + (self.directoryHasMore ? 1 : 0);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  NSUInteger row = (NSUInteger)indexPath.row;
+  if (row >= self.results.count) {
+    static NSString *loadMoreId = @"ExploreLoadMoreCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:loadMoreId];
+    if (!cell) {
+      cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                     reuseIdentifier:loadMoreId];
+      cell.textLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+      cell.textLabel.textColor = PRAccentColor();
+      cell.textLabel.textAlignment = NSTextAlignmentCenter;
+    }
+    cell.textLabel.text = self.directoryLoading ? @"Loading more stations..."
+                                                : @"Load more stations (+60)";
+    cell.selectionStyle = self.directoryLoading ? UITableViewCellSelectionStyleNone
+                                                : UITableViewCellSelectionStyleDefault;
+    cell.accessoryView = nil;
+    return cell;
+  }
+
   static NSString *cellId = @"ExploreStationCell";
   UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
   if (!cell) {
     cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cellId];
   }
-  NSDictionary *st = self.results[(NSUInteger)indexPath.row];
+  NSDictionary *st = self.results[row];
   cell.textLabel.text = st[@"name"] ?: @"Station";
   NSString *codec = st[@"codec"] ?: @"Stream";
   NSNumber *bitrate = [st[@"bitrate"] isKindOfClass:[NSNumber class]] ? st[@"bitrate"] : @0;
@@ -1412,12 +1819,13 @@ static UIView *PRMakeCardView(void) {
   cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %@ kbps • %@ • %@ votes",
                                                          codec, bitrate, country, votes];
   cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 
   UIButton *saveBtn = PRMakePillButton(@"+ Save",
                                        [UIColor tertiarySystemFillColor],
                                        [UIColor labelColor]);
   saveBtn.frame = CGRectMake(0, 0, 78, 34);
-  saveBtn.tag = indexPath.row;
+  saveBtn.tag = (NSInteger)row;
   saveBtn.contentEdgeInsets = UIEdgeInsetsMake(6.0, 10.0, 6.0, 10.0);
   [saveBtn addTarget:self
                action:@selector(onSaveResultTapped:)
@@ -1435,8 +1843,14 @@ static UIView *PRMakeCardView(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
   [tableView deselectRowAtIndexPath:indexPath animated:YES];
-  if ((NSUInteger)indexPath.row >= self.results.count) return;
-  NSDictionary *st = self.results[(NSUInteger)indexPath.row];
+  NSUInteger row = (NSUInteger)indexPath.row;
+  if (row >= self.results.count) {
+    if (self.directoryHasMore && !self.directoryLoading) {
+      [self triggerSearchWithOffset:(int)self.results.count append:1];
+    }
+    return;
+  }
+  NSDictionary *st = self.results[row];
   NSString *name = st[@"name"] ?: @"Station";
   NSString *streamURL = st[@"stream_url"] ?: @"";
   NSString *country = st[@"country"] ?: @"";

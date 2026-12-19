@@ -256,4 +256,197 @@ PRADIO_TEST(json, reject_invalid_payload) {
   EXPECT_FALSE(json::parse_library("[broken").has_value());
 }
 
+PRADIO_TEST(json, parse_radio_browser_stations_country_code_fallback_and_skip) {
+  const std::string payload = R"([
+    {
+      "stationuuid": "uuid-full",
+      "name": "Primary Stream",
+      "url_resolved": "https://cdn.example/live.mp3",
+      "url": "http://origin.example/stream.mp3",
+      "homepage": "https://primary.example",
+      "favicon": "https://primary.example/fav.ico",
+      "country": "Germany",
+      "countrycode": "DE",
+      "language": "german,english",
+      "tags": "ambient, chill",
+      "codec": "MP3",
+      "bitrate": 192,
+      "votes": 510
+    },
+    {
+      "stationuuid": "uuid-fallback",
+      "name": "Fallback URL Stream",
+      "url_resolved": "   ",
+      "url": "https://fallback.example/stream.ogg",
+      "country": "France",
+      "countrycode": "FR",
+      "language": "french",
+      "tags": "jazz",
+      "codec": "OGG",
+      "bitrate": 128,
+      "votes": 210
+    },
+    {
+      "stationuuid": "uuid-no-url",
+      "name": "Broken Entry",
+      "url_resolved": "",
+      "url": "",
+      "country": "United States",
+      "countrycode": "US",
+      "language": "english",
+      "tags": "rock",
+      "codec": "MP3",
+      "bitrate": 128,
+      "votes": 99
+    }
+  ])";
+
+  std::size_t raw_count = 0;
+  const auto stations = json::parse_radio_browser_stations(payload, &raw_count);
+  EXPECT_TRUE(stations.has_value());
+  if (!stations) return;
+
+  // Raw array size includes skipped entries without a stream URL.
+  EXPECT_EQ(raw_count, 3u);
+  EXPECT_EQ(stations->size(), 2u);
+
+  EXPECT_EQ((*stations)[0].id, "uuid-full");
+  EXPECT_EQ((*stations)[0].name, "Primary Stream");
+  EXPECT_EQ((*stations)[0].stream_url, "https://cdn.example/live.mp3");
+  EXPECT_EQ((*stations)[0].country, "Germany");
+  EXPECT_EQ((*stations)[0].country_code, "DE");
+  EXPECT_EQ((*stations)[0].language, "german,english");
+  EXPECT_EQ((*stations)[0].tags.size(), 2u);
+  EXPECT_EQ((*stations)[0].tags[0], "ambient");
+  EXPECT_EQ((*stations)[0].tags[1], "chill");
+  EXPECT_EQ((*stations)[0].codec, "MP3");
+  EXPECT_EQ((*stations)[0].bitrate, 192);
+  EXPECT_EQ((*stations)[0].votes, 510);
+  EXPECT_FALSE((*stations)[0].is_custom);
+
+  EXPECT_EQ((*stations)[1].id, "uuid-fallback");
+  EXPECT_EQ((*stations)[1].name, "Fallback URL Stream");
+  EXPECT_EQ((*stations)[1].stream_url, "https://fallback.example/stream.ogg");
+  EXPECT_EQ((*stations)[1].country, "France");
+  EXPECT_EQ((*stations)[1].country_code, "FR");
+  EXPECT_EQ((*stations)[1].bitrate, 128);
+  EXPECT_EQ((*stations)[1].votes, 210);
+}
+
+PRADIO_TEST(json, parse_radio_browser_countries_and_facets) {
+  const std::string countries_payload = R"([
+    {"name": " Germany ", "iso_3166_1": "DE", "stationcount": 3421},
+    {"name": "United States", "iso_3166_1": "US", "stationcount": 9800},
+    {"name": "", "iso_3166_1": "", "stationcount": 12},
+    {"name": "Empty Code", "iso_3166_1": "", "stationcount": -5}
+  ])";
+  const auto countries = json::parse_radio_browser_countries(countries_payload);
+  EXPECT_TRUE(countries.has_value());
+  if (!countries) return;
+  EXPECT_EQ(countries->size(), 3u);
+  EXPECT_EQ((*countries)[0].name, "Germany");
+  EXPECT_EQ((*countries)[0].iso_code, "DE");
+  EXPECT_EQ((*countries)[0].station_count, 3421);
+  EXPECT_EQ((*countries)[1].name, "United States");
+  EXPECT_EQ((*countries)[1].iso_code, "US");
+  EXPECT_EQ((*countries)[1].station_count, 9800);
+  EXPECT_EQ((*countries)[2].name, "Empty Code");
+  EXPECT_EQ((*countries)[2].iso_code, "");
+  EXPECT_EQ((*countries)[2].station_count, 0);
+
+  const std::string facets_payload = R"([
+    {"name": "english", "stationcount": 14210},
+    {"name": "  jazz  ", "stationcount": 5320},
+    {"name": "   ", "stationcount": 1}
+  ])";
+  const auto languages = json::parse_radio_browser_facets(facets_payload);
+  EXPECT_TRUE(languages.has_value());
+  if (languages) {
+    EXPECT_EQ(languages->size(), 2u);
+    EXPECT_EQ((*languages)[0], (DirectoryFacet{"english", 14210}));
+    EXPECT_EQ((*languages)[1], (DirectoryFacet{"jazz", 5320}));
+  }
+
+  const auto tags = json::parse_radio_browser_facets(R"([
+    {"name": "ambient", "stationcount": 4100},
+    {"name": "news", "stationcount": 3200}
+  ])");
+  EXPECT_TRUE(tags.has_value());
+  if (tags) {
+    EXPECT_EQ(tags->size(), 2u);
+    EXPECT_EQ((*tags)[0], (DirectoryFacet{"ambient", 4100}));
+    EXPECT_EQ((*tags)[1], (DirectoryFacet{"news", 3200}));
+  }
+
+  EXPECT_FALSE(json::parse_radio_browser_countries("{broken").has_value());
+  EXPECT_FALSE(json::parse_radio_browser_facets("[broken").has_value());
+}
+
+PRADIO_TEST(json, catalog_round_trip) {
+  std::vector<Station> input;
+  Station first;
+  first.id = "uuid-cat-1";
+  first.name = "Ambient One";
+  first.stream_url = "https://stream.example/one.mp3";
+  first.homepage = "https://one.example";
+  first.favicon_url = "https://one.example/icon.png";
+  first.country = "Germany";
+  first.country_code = "DE";
+  first.language = "german,english";
+  first.tags = {"ambient", "chill"};
+  first.codec = "MP3";
+  first.bitrate = 192;
+  first.votes = 815;
+  first.is_custom = false;
+
+  Station second;
+  second.id = "custom-1";
+  second.name = "My Custom Station";
+  second.stream_url = "https://custom.example/live.ogg";
+  second.homepage = "https://custom.example";
+  second.favicon_url = "";
+  second.country = "Japan";
+  second.country_code = "JP";
+  second.language = "japanese";
+  second.tags = {"synthwave"};
+  second.codec = "OGG";
+  second.bitrate = 128;
+  second.votes = 12;
+  second.is_custom = true;
+
+  input.push_back(first);
+  input.push_back(second);
+
+  const std::string encoded = json::serialize_catalog(input, 1700000000123LL);
+  const auto decoded = json::parse_catalog(encoded);
+  EXPECT_TRUE(decoded.has_value());
+  if (!decoded) return;
+  EXPECT_EQ(decoded->size(), input.size());
+  if (decoded->size() == input.size()) {
+    EXPECT_EQ((*decoded)[0], input[0]);
+    EXPECT_EQ((*decoded)[1], input[1]);
+    EXPECT_EQ((*decoded)[0].country_code, "DE");
+    EXPECT_EQ((*decoded)[1].country_code, "JP");
+    EXPECT_EQ((*decoded)[0].tags.size(), 2u);
+    EXPECT_EQ((*decoded)[0].votes, 815);
+    EXPECT_EQ((*decoded)[0].bitrate, 192);
+    EXPECT_EQ((*decoded)[0].codec, "MP3");
+    EXPECT_EQ((*decoded)[0].language, "german,english");
+    EXPECT_FALSE((*decoded)[0].is_custom);
+    EXPECT_TRUE((*decoded)[1].is_custom);
+  }
+
+  // Empty catalog round-trip.
+  const std::string empty_encoded = json::serialize_catalog({}, 0);
+  const auto empty_decoded = json::parse_catalog(empty_encoded);
+  EXPECT_TRUE(empty_decoded.has_value());
+  if (empty_decoded) {
+    EXPECT_TRUE(empty_decoded->empty());
+  }
+
+  // Invalid catalog JSON fails cleanly.
+  EXPECT_FALSE(json::parse_catalog("{not valid json").has_value());
+}
+
+
 int main() { return pradio::tests::run(); }

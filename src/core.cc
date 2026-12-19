@@ -271,6 +271,7 @@ struct Station {
   std::string homepage;
   std::string favicon_url;
   std::string country;
+  std::string country_code;
   std::string language;
   std::vector<std::string> tags;
   std::string codec;
@@ -279,6 +280,21 @@ struct Station {
   bool is_custom = false;
 
   friend bool operator==(const Station&, const Station&) = default;
+};
+
+struct DirectoryCountry {
+  std::string name;
+  std::string iso_code;
+  std::int32_t station_count = 0;
+
+  friend bool operator==(const DirectoryCountry&, const DirectoryCountry&) = default;
+};
+
+struct DirectoryFacet {
+  std::string name;
+  std::int32_t station_count = 0;
+
+  friend bool operator==(const DirectoryFacet&, const DirectoryFacet&) = default;
 };
 
 struct FavoriteFolder {

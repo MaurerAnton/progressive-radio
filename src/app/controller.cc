@@ -107,6 +107,7 @@ public:
       return 95.0;
     }
     if (state_.directory_loading || state_.llm_check_in_flight || state_.audio_id_in_flight ||
+        catalog_boot_in_flight_ || state_.catalog_syncing || facets_in_flight_ ||
         state_.playback_state == PlaybackState::connecting ||
         state_.playback_state == PlaybackState::buffering ||
         state_.tts_speaking ||
@@ -225,6 +226,12 @@ public:
     directory_worker_.request_stop();
     llm_worker_.request_stop();
     audio_id_worker_.request_stop();
+    catalog_boot_worker_.request_stop();
+    catalog_worker_.request_stop();
+    facets_worker_.request_stop();
+    if (catalog_boot_worker_.joinable()) catalog_boot_worker_.join();
+    if (catalog_worker_.joinable()) catalog_worker_.join();
+    if (facets_worker_.joinable()) facets_worker_.join();
     engine_.stop();
     engine_.shutdown();
     announcer_.stop();
@@ -239,9 +246,20 @@ public:
 
   void tick() {
     const std::int64_t now_ms = now_epoch_ms();
+    if (!catalog_booted_) {
+      start_catalog_boot();
+    }
     drain_requests(now_ms);
     poll_audio_and_dsp(now_ms);
     poll_async_workers(now_ms);
+    if (state_.catalog_syncing) {
+      const std::int32_t current_progress =
+          catalog_progress_atomic_.load(std::memory_order_relaxed);
+      if (current_progress != state_.catalog_progress) {
+        state_.catalog_progress = current_progress;
+        dirty_ = true;
+      }
+    }
     tick_sleep_timer(now_ms);
     tick_tts_ducking(now_ms);
     tick_uniqueness_scheduler(now_ms);
@@ -268,6 +286,18 @@ public:
 
 private:
   enum class FileDialogPurpose { playlist, gguf_model };
+
+  struct CatalogCacheResult {
+    std::optional<std::vector<Station>> loaded;
+    bool cache_stale = true;
+  };
+
+  struct DirectoryFacetsPayload {
+    std::vector<DirectoryCountry> countries;
+    std::vector<DirectoryFacet> languages;
+    std::vector<DirectoryFacet> tags;
+    std::string error;
+  };
 
   [[nodiscard]] static std::filesystem::path vault_path() {
     return config::app_data_dir() / "fingerprints.bin";
@@ -602,9 +632,18 @@ private:
                   state_.show_custom_sleep_form = false;
                 }
                 state_.active_tab = m.tab;
-                if (m.tab == NavTab::explore && state_.directory_results.empty() && !state_.directory_loading) {
-                  state_.active_explore_filter = "topvote";
-                  launch_directory_top(true);
+                if (m.tab == NavTab::explore) {
+                  start_catalog_boot();
+                  launch_directory_facets();
+                  if (state_.directory_results.empty() && !state_.directory_loading) {
+                    state_.explore_query.clear();
+                    state_.explore_tag.clear();
+                    state_.explore_country.clear();
+                    state_.explore_country_code.clear();
+                    state_.explore_language.clear();
+                    state_.active_explore_filter = "topvote";
+                    launch_directory_top(true);
+                  }
                 }
                 dirty_ = true;
               },
@@ -682,18 +721,50 @@ private:
                 state_.explore_query = m.query;
                 state_.explore_tag = m.tag;
                 state_.explore_country = m.country;
-                state_.active_explore_filter = m.tag.empty() ? "search" : "tag";
+                state_.explore_country_code = m.country_code;
+                state_.explore_language = m.language;
+                if (!m.query.empty()) {
+                  state_.active_explore_filter = "search";
+                } else if (!m.tag.empty()) {
+                  state_.active_explore_filter = "tag";
+                } else if (!m.country_code.empty() || !m.country.empty()) {
+                  state_.active_explore_filter = "country";
+                } else if (!m.language.empty()) {
+                  state_.active_explore_filter = "language";
+                } else {
+                  state_.active_explore_filter = "topvote";
+                }
                 clear_focus_requested_ = true;
-                launch_directory_search(m.query, m.tag, m.country);
+                handle_directory_search(m);
+              },
+              [&](const req::RefreshCatalog&) {
+                if (state_.catalog_syncing) {
+                  show_toast("Catalog sync already in progress");
+                  return;
+                }
+                launch_catalog_refresh();
+              },
+              [&](const req::LoadDirectoryFacets&) {
+                launch_directory_facets();
               },
               [&](const req::LoadTopVoted&) {
+                state_.explore_query.clear();
                 state_.explore_tag.clear();
+                state_.explore_country.clear();
+                state_.explore_country_code.clear();
+                state_.explore_language.clear();
+                state_.directory_has_more = false;
                 state_.active_explore_filter = "topvote";
                 clear_focus_requested_ = true;
                 launch_directory_top(true);
               },
               [&](const req::LoadTopClicked&) {
+                state_.explore_query.clear();
                 state_.explore_tag.clear();
+                state_.explore_country.clear();
+                state_.explore_country_code.clear();
+                state_.explore_language.clear();
+                state_.directory_has_more = false;
                 state_.active_explore_filter = "topclick";
                 clear_focus_requested_ = true;
                 launch_directory_top(false);
@@ -1260,34 +1331,205 @@ private:
     }
   }
 
-  void launch_directory_search(std::string query, std::string tag, std::string country) {
+  void handle_directory_search(const req::SearchDirectory& req_msg) {
+    const std::string order = req_msg.order.empty() ? std::string("votes") : req_msg.order;
+    const std::int32_t page_size = req_msg.limit > 0 ? req_msg.limit : 40;
+    const std::int32_t offset = req_msg.append
+                                    ? static_cast<std::int32_t>(state_.directory_results.size())
+                                    : 0;
+
+    directory::SearchFilter f;
+    f.query = req_msg.query;
+    f.country = req_msg.country;
+    f.country_code = req_msg.country_code;
+    f.language = req_msg.language;
+    f.tag = req_msg.tag;
+    f.order = order;
+    f.limit = page_size;
+    f.offset = offset;
+    f.reverse = (f.order != "name");
+
+    if (!state_.catalog_stations.empty()) {
+      // Local filtering clamps limit to [1, 1000], so request one extra row
+      // beyond the page size to detect whether another page exists.
+      directory::SearchFilter page_filter = f;
+      page_filter.offset = offset;
+      page_filter.limit = std::min<std::int32_t>(1000, page_size + 1);
+      auto page = directory::filter_catalog_local(state_.catalog_stations, page_filter);
+      const bool has_more = static_cast<std::int32_t>(page.size()) > page_size;
+      if (has_more) {
+        page.resize(static_cast<std::size_t>(page_size));
+      }
+      if (req_msg.append) {
+        state_.directory_results.insert(state_.directory_results.end(),
+                                        std::make_move_iterator(page.begin()),
+                                        std::make_move_iterator(page.end()));
+      } else {
+        state_.directory_results = std::move(page);
+      }
+      state_.directory_has_more = has_more;
+      state_.directory_loading = false;
+      state_.directory_error.clear();
+      dirty_ = true;
+      return;
+    }
+
     state_.directory_loading = true;
     state_.directory_error.clear();
     dirty_ = true;
     const std::string mirror = state_.settings.directory_mirror;
-    directory_worker_ = std::jthread([this, query = std::move(query), tag = std::move(tag),
-                                      country = std::move(country), mirror](std::stop_token stop) {
-      directory::SearchFilter f;
-      f.query = query;
-      f.tag = tag;
-      f.country = country;
-      f.limit = 40;
+    const bool append = req_msg.append;
+    if (directory_worker_.joinable()) {
+      directory_worker_.request_stop();
+      directory_worker_.join();
+    }
+    {
+      std::scoped_lock lock(async_mu_);
+      pending_directory_.reset();
+      pending_directory_append_ = append;
+      pending_directory_limit_ = page_size;
+    }
+    directory_worker_ = std::jthread([this, f, mirror, append](std::stop_token stop) {
       auto res = directory::search_stations(f, mirror, stop);
       std::scoped_lock lock(async_mu_);
       pending_directory_ = std::move(res);
+      pending_directory_append_ = append;
+    });
+  }
+
+  void launch_directory_facets() {
+    if (facets_in_flight_ || facets_loaded_) {
+      return;
+    }
+    if (!state_.directory_countries.empty() || !state_.directory_languages.empty() ||
+        !state_.directory_tags.empty()) {
+      facets_loaded_ = true;
+      return;
+    }
+    facets_in_flight_ = true;
+    const std::string mirror = state_.settings.directory_mirror;
+    if (facets_worker_.joinable()) {
+      facets_worker_.request_stop();
+      facets_worker_.join();
+    }
+    facets_worker_ = std::jthread([this, mirror](std::stop_token stop) {
+      DirectoryFacetsPayload payload;
+      auto countries = directory::fetch_countries(mirror, stop);
+      if (!stop.stop_requested()) {
+        if (countries) {
+          payload.countries = std::move(*countries);
+        } else {
+          payload.error = countries.error();
+        }
+      }
+      if (!stop.stop_requested()) {
+        auto languages = directory::fetch_languages(mirror, stop);
+        if (languages) {
+          payload.languages = std::move(*languages);
+        } else if (payload.error.empty()) {
+          payload.error = languages.error();
+        }
+      }
+      if (!stop.stop_requested()) {
+        auto tags = directory::fetch_tags(mirror, stop);
+        if (tags) {
+          payload.tags = std::move(*tags);
+        } else if (payload.error.empty()) {
+          payload.error = tags.error();
+        }
+      }
+      std::scoped_lock lock(async_mu_);
+      pending_facets_ = std::move(payload);
+    });
+  }
+
+  static void catalog_progress_callback(std::int32_t fetched_so_far, void* user) {
+    auto* counter = static_cast<std::atomic<std::int32_t>*>(user);
+    if (counter != nullptr) {
+      counter->store(fetched_so_far, std::memory_order_relaxed);
+    }
+  }
+
+  void start_catalog_boot() {
+    if (catalog_booted_) {
+      return;
+    }
+    catalog_booted_ = true;
+    if (catalog_boot_in_flight_) {
+      return;
+    }
+    catalog_boot_in_flight_ = true;
+    const auto cache_path = directory::default_catalog_cache_path();
+    if (catalog_boot_worker_.joinable()) {
+      catalog_boot_worker_.request_stop();
+      catalog_boot_worker_.join();
+    }
+    catalog_boot_worker_ = std::jthread([this, cache_path](std::stop_token stop) {
+      CatalogCacheResult res;
+      if (stop.stop_requested()) {
+        res.cache_stale = false;
+        std::scoped_lock lock(async_mu_);
+        pending_catalog_cache_ = std::move(res);
+        return;
+      }
+      res.loaded = directory::load_cached_catalog(cache_path);
+      res.cache_stale = directory::catalog_cache_is_stale(cache_path, 24);
+      std::scoped_lock lock(async_mu_);
+      pending_catalog_cache_ = std::move(res);
+    });
+  }
+
+  void launch_catalog_refresh() {
+    if (state_.catalog_syncing) {
+      show_toast("Catalog sync already in progress");
+      return;
+    }
+    state_.catalog_syncing = true;
+    state_.catalog_progress = 0;
+    state_.catalog_error.clear();
+    catalog_progress_atomic_.store(0, std::memory_order_relaxed);
+    state_.catalog_updated_ms = now_epoch_ms();
+    dirty_ = true;
+
+    const std::string mirror = state_.settings.directory_mirror;
+    if (catalog_worker_.joinable()) {
+      catalog_worker_.request_stop();
+      catalog_worker_.join();
+    }
+    catalog_worker_ = std::jthread([this, mirror](std::stop_token stop) {
+      auto res = directory::fetch_all_stations(mirror, stop,
+                                               &Controller::catalog_progress_callback,
+                                               &catalog_progress_atomic_);
+      if (res && !stop.stop_requested() && !res->empty()) {
+        (void)directory::save_cached_catalog(*res, directory::default_catalog_cache_path());
+      }
+      std::scoped_lock lock(async_mu_);
+      pending_catalog_ = std::move(res);
     });
   }
 
   void launch_directory_top(bool by_votes) {
     state_.directory_loading = true;
     state_.directory_error.clear();
+    state_.directory_has_more = false;
     dirty_ = true;
     const std::string mirror = state_.settings.directory_mirror;
+    if (directory_worker_.joinable()) {
+      directory_worker_.request_stop();
+      directory_worker_.join();
+    }
+    {
+      std::scoped_lock lock(async_mu_);
+      pending_directory_.reset();
+      pending_directory_append_ = false;
+      pending_directory_limit_ = 40;
+    }
     directory_worker_ = std::jthread([this, by_votes, mirror](std::stop_token stop) {
       auto res = by_votes ? directory::fetch_top_voted(40, mirror, stop)
                           : directory::fetch_top_clicked(40, mirror, stop);
       std::scoped_lock lock(async_mu_);
       pending_directory_ = std::move(res);
+      pending_directory_append_ = false;
     });
   }
 
@@ -1303,13 +1545,20 @@ private:
 
   void poll_async_workers(std::int64_t now_ms) {
     std::optional<std::expected<std::vector<Station>, std::string>> dir_done;
+    bool dir_append = false;
+    std::int32_t dir_limit = 40;
     std::optional<std::expected<UniquenessDecision, std::string>> llm_done;
     std::optional<AudioIdResult> aid_done;
+    std::optional<CatalogCacheResult> cache_done;
+    std::optional<std::expected<std::vector<Station>, std::string>> catalog_done;
+    std::optional<DirectoryFacetsPayload> facets_done;
     {
       std::scoped_lock lock(async_mu_);
       if (pending_directory_) {
         dir_done = std::move(*pending_directory_);
         pending_directory_.reset();
+        dir_append = pending_directory_append_;
+        dir_limit = pending_directory_limit_;
       }
       if (pending_llm_) {
         llm_done = std::move(*pending_llm_);
@@ -1319,11 +1568,89 @@ private:
         aid_done = std::move(*pending_audio_id_);
         pending_audio_id_.reset();
       }
+      if (pending_catalog_cache_) {
+        cache_done = std::move(*pending_catalog_cache_);
+        pending_catalog_cache_.reset();
+      }
+      if (pending_catalog_) {
+        catalog_done = std::move(*pending_catalog_);
+        pending_catalog_.reset();
+      }
+      if (pending_facets_) {
+        facets_done = std::move(*pending_facets_);
+        pending_facets_.reset();
+      }
+    }
+    if (cache_done) {
+      catalog_boot_in_flight_ = false;
+      if (cache_done->loaded && !cache_done->loaded->empty()) {
+        state_.catalog_stations = std::move(*cache_done->loaded);
+        state_.catalog_progress = static_cast<std::int32_t>(state_.catalog_stations.size());
+        state_.catalog_updated_ms = now_ms;
+        state_.catalog_error.clear();
+        dirty_ = true;
+      }
+      if (cache_done->cache_stale && !state_.catalog_syncing) {
+        launch_catalog_refresh();
+      }
+    }
+    if (catalog_done) {
+      state_.catalog_syncing = false;
+      if (*catalog_done) {
+        state_.catalog_stations = std::move(**catalog_done);
+        state_.catalog_progress = static_cast<std::int32_t>(state_.catalog_stations.size());
+        state_.catalog_error.clear();
+        state_.catalog_updated_ms = now_ms;
+      } else {
+        state_.catalog_error = catalog_done->error();
+      }
+      dirty_ = true;
+    }
+    if (facets_done) {
+      facets_in_flight_ = false;
+      const bool any_loaded = !facets_done->countries.empty() ||
+                              !facets_done->languages.empty() ||
+                              !facets_done->tags.empty();
+      facets_loaded_ = any_loaded || facets_done->error.empty();
+      auto by_count_desc_country = [](const DirectoryCountry& a, const DirectoryCountry& b) {
+        if (a.station_count != b.station_count) return a.station_count > b.station_count;
+        return a.name < b.name;
+      };
+      auto by_count_desc_facet = [](const DirectoryFacet& a, const DirectoryFacet& b) {
+        if (a.station_count != b.station_count) return a.station_count > b.station_count;
+        return a.name < b.name;
+      };
+      std::ranges::sort(facets_done->countries, by_count_desc_country);
+      std::ranges::sort(facets_done->languages, by_count_desc_facet);
+      std::ranges::sort(facets_done->tags, by_count_desc_facet);
+      if (!facets_done->countries.empty()) {
+        state_.directory_countries = std::move(facets_done->countries);
+      }
+      if (!facets_done->languages.empty()) {
+        state_.directory_languages = std::move(facets_done->languages);
+      }
+      if (!facets_done->tags.empty()) {
+        state_.directory_tags = std::move(facets_done->tags);
+      }
+      if (!state_.directory_countries.empty() || !state_.directory_languages.empty() ||
+          !state_.directory_tags.empty()) {
+        facets_loaded_ = true;
+        dirty_ = true;
+      }
     }
     if (dir_done) {
       state_.directory_loading = false;
       if (*dir_done) {
-        state_.directory_results = std::move(**dir_done);
+        const std::size_t got = (*dir_done)->size();
+        if (dir_append) {
+          state_.directory_results.insert(state_.directory_results.end(),
+                                          std::make_move_iterator((*dir_done)->begin()),
+                                          std::make_move_iterator((*dir_done)->end()));
+        } else {
+          state_.directory_results = std::move(**dir_done);
+        }
+        state_.directory_has_more =
+            (static_cast<std::int32_t>(got) >= std::max<std::int32_t>(1, dir_limit));
         state_.directory_error.clear();
       } else {
         state_.directory_error = dir_done->error();
@@ -1462,9 +1789,22 @@ private:
   std::jthread directory_worker_;
   std::jthread llm_worker_;
   std::jthread audio_id_worker_;
+  std::jthread catalog_boot_worker_;
+  std::jthread catalog_worker_;
+  std::jthread facets_worker_;
   std::optional<std::expected<std::vector<Station>, std::string>> pending_directory_;
+  bool pending_directory_append_ = false;
+  std::int32_t pending_directory_limit_ = 40;
   std::optional<std::expected<UniquenessDecision, std::string>> pending_llm_;
   std::optional<AudioIdResult> pending_audio_id_;
+  std::optional<CatalogCacheResult> pending_catalog_cache_;
+  std::optional<std::expected<std::vector<Station>, std::string>> pending_catalog_;
+  std::optional<DirectoryFacetsPayload> pending_facets_;
+  std::atomic<std::int32_t> catalog_progress_atomic_{0};
+  bool catalog_booted_ = false;
+  bool catalog_boot_in_flight_ = false;
+  bool facets_in_flight_ = false;
+  bool facets_loaded_ = false;
 
   std::vector<TrackMeta> recent_tracks_;
   std::string last_track_announced_;

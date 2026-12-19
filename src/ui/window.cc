@@ -115,6 +115,10 @@ public:
     current_audio_id_ = v.settings.audio_id;
     current_tts_ = v.settings.tts;
     paints_ = v.paints;
+    explore_tag_ = v.explore_tag;
+    explore_country_ = v.explore_country;
+    explore_country_code_ = v.explore_country_code;
+    explore_language_ = v.explore_language;
 
     const bool show_explore = (active_tab_ == NavTab::explore);
     const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
@@ -147,9 +151,19 @@ public:
     action_btn_.reset();
     secondary_btn_.reset();
     if (show_explore) {
+      app::req::SearchDirectory search_req;
+      search_req.query = explore_box_.text();
+      search_req.tag = explore_tag_;
+      search_req.country = explore_country_;
+      search_req.country_code = explore_country_code_;
+      search_req.language = explore_language_;
+      search_req.order = "votes";
+      search_req.offset = 0;
+      search_req.limit = 40;
+      search_req.append = false;
       action_btn_ = std::make_unique<ActionPill>(
           queue_,
-          app::req::SearchDirectory{.query = explore_box_.text(), .tag = {}, .country = {}},
+          std::move(search_req),
           "Search Directory",
           paints_.accent,
           paints_.accent_hover,
@@ -267,6 +281,10 @@ private:
   NavTab active_tab_ = NavTab::now_playing;
   std::int32_t settings_section_ = 0;
   std::string selected_folder_ = "default";
+  std::string explore_tag_;
+  std::string explore_country_;
+  std::string explore_country_code_;
+  std::string explore_language_;
   LlmConfig current_llm_;
   AudioIdConfig current_audio_id_;
   TtsConfig current_tts_;
@@ -302,19 +320,61 @@ public:
   void rebuild(app::RequestQueue* queue, const ViewState& v) {
     now_playing_.reset();
     favorites_.reset();
-    explore_.reset();
+    if (v.active_tab != NavTab::explore) {
+      explore_.reset();
+    }
     ai_monitor_.reset();
     settings_.reset();
 
     switch (v.active_tab) {
+      case NavTab::explore:
+        if (!explore_ ||
+            explore_scene_.active_explore_filter != v.active_explore_filter ||
+            explore_scene_.explore_query != v.explore_query ||
+            explore_scene_.explore_tag != v.explore_tag ||
+            explore_scene_.explore_country != v.explore_country ||
+            explore_scene_.explore_country_code != v.explore_country_code ||
+            explore_scene_.explore_language != v.explore_language ||
+            explore_scene_.directory_loading != v.directory_loading ||
+            explore_scene_.directory_error != v.directory_error ||
+            explore_scene_.directory_has_more != v.directory_has_more ||
+            explore_scene_.directory_results != v.directory_results ||
+            explore_scene_.countries_size != v.directory_countries.size() ||
+            explore_scene_.languages_size != v.directory_languages.size() ||
+            explore_scene_.tags_size != v.directory_tags.size() ||
+            explore_scene_.selected_folder_id != v.selected_folder_id ||
+            explore_scene_.catalog_syncing != v.catalog_syncing ||
+            explore_scene_.catalog_progress != v.catalog_progress ||
+            explore_scene_.catalog_error != v.catalog_error ||
+            explore_scene_.catalog_size != v.catalog_stations.size() ||
+            explore_scene_.paints != v.paints) {
+          explore_ = std::make_unique<ExplorePage>(queue, v);
+          explore_scene_.active_explore_filter = v.active_explore_filter;
+          explore_scene_.explore_query = v.explore_query;
+          explore_scene_.explore_tag = v.explore_tag;
+          explore_scene_.explore_country = v.explore_country;
+          explore_scene_.explore_country_code = v.explore_country_code;
+          explore_scene_.explore_language = v.explore_language;
+          explore_scene_.directory_loading = v.directory_loading;
+          explore_scene_.directory_error = v.directory_error;
+          explore_scene_.directory_has_more = v.directory_has_more;
+          explore_scene_.directory_results = v.directory_results;
+          explore_scene_.countries_size = v.directory_countries.size();
+          explore_scene_.languages_size = v.directory_languages.size();
+          explore_scene_.tags_size = v.directory_tags.size();
+          explore_scene_.selected_folder_id = v.selected_folder_id;
+          explore_scene_.catalog_syncing = v.catalog_syncing;
+          explore_scene_.catalog_progress = v.catalog_progress;
+          explore_scene_.catalog_error = v.catalog_error;
+          explore_scene_.catalog_size = v.catalog_stations.size();
+          explore_scene_.paints = v.paints;
+        }
+        break;
       case NavTab::now_playing:
         now_playing_ = std::make_unique<NowPlayingPage>(queue, v);
         break;
       case NavTab::favorites:
         favorites_ = std::make_unique<FavoritesPage>(queue, v);
-        break;
-      case NavTab::explore:
-        explore_ = std::make_unique<ExplorePage>(queue, v);
         break;
       case NavTab::ai_monitor:
         ai_monitor_ = std::make_unique<AiMonitorPage>(queue, v);
@@ -353,9 +413,31 @@ public:
   }
 
 private:
+  struct ExploreSnapshot {
+    std::string active_explore_filter;
+    std::string explore_query;
+    std::string explore_tag;
+    std::string explore_country;
+    std::string explore_country_code;
+    std::string explore_language;
+    bool directory_loading = false;
+    std::string directory_error;
+    bool directory_has_more = false;
+    std::vector<Station> directory_results;
+    std::size_t countries_size = 0;
+    std::size_t languages_size = 0;
+    std::size_t tags_size = 0;
+    std::string selected_folder_id;
+    bool catalog_syncing = false;
+    std::int32_t catalog_progress = 0;
+    std::string catalog_error;
+    std::size_t catalog_size = 0;
+    theme::Paints paints;
+  };
   std::unique_ptr<NowPlayingPage> now_playing_;
   std::unique_ptr<FavoritesPage> favorites_;
   std::unique_ptr<ExplorePage> explore_;
+  ExploreSnapshot explore_scene_;
   std::unique_ptr<AiMonitorPage> ai_monitor_;
   std::unique_ptr<SettingsPage> settings_;
 };

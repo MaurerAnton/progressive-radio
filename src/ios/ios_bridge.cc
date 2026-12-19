@@ -4,8 +4,11 @@
 // to the Objective-C UIKit application shell (app_ios.m) through a clean
 // C interface, ensuring complete ABI isolation.
 
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include "ios_bridge.h"
 
 import std;
@@ -44,6 +47,107 @@ using namespace pradio;
 [[nodiscard]] std::string safe_cstr(const char* s) {
   return s != nullptr ? std::string(s) : std::string{};
 }
+
+struct DirectoryFetchOutcome {
+  std::uint64_t generation = 0;
+  bool append = false;
+  std::int32_t offset = 0;
+  bool has_more = false;
+  std::expected<std::vector<Station>, std::string> result =
+      std::unexpected(std::string("cancelled"));
+};
+
+struct CatalogCacheLoad {
+  std::vector<Station> stations;
+  std::int64_t updated_ms = 0;
+  bool needs_refresh = false;
+};
+
+struct CatalogWorkerResult {
+  bool ok = false;
+  std::vector<Station> stations;
+  std::int64_t updated_ms = 0;
+  std::string error;
+};
+
+struct FacetsResult {
+  bool ok = false;
+  bool countries_ok = false;
+  bool languages_ok = false;
+  bool tags_ok = false;
+  std::vector<DirectoryCountry> countries;
+  std::vector<DirectoryFacet> languages;
+  std::vector<DirectoryFacet> tags;
+};
+
+template <typename FacetT>
+void sort_facets_desc(std::vector<FacetT>& items) {
+  std::ranges::sort(items, [](const FacetT& a, const FacetT& b) {
+    if (a.station_count != b.station_count) {
+      return a.station_count > b.station_count;
+    }
+    return a.name < b.name;
+  });
+}
+
+void append_stations_unique(std::vector<Station>& dst, std::vector<Station>&& incoming) {
+  if (incoming.empty()) {
+    return;
+  }
+  if (dst.empty()) {
+    dst = std::move(incoming);
+    return;
+  }
+  std::unordered_set<std::string> seen;
+  seen.reserve(dst.size() + incoming.size());
+  for (const Station& st : dst) {
+    seen.insert(st.id);
+  }
+  for (Station& st : incoming) {
+    if (seen.insert(st.id).second) {
+      dst.push_back(std::move(st));
+    }
+  }
+}
+
+void catalog_progress_callback(std::int32_t fetched_so_far, void* user) {
+  auto* progress = static_cast<std::atomic<std::int32_t>*>(user);
+  if (progress != nullptr) {
+    progress->store(fetched_so_far);
+  }
+}
+
+[[nodiscard]] std::int64_t file_mtime_epoch_ms(const std::filesystem::path& path) {
+  std::error_code ec;
+  const auto lwt = std::filesystem::last_write_time(path, ec);
+  if (ec) {
+    return 0;
+  }
+  const auto file_now = std::filesystem::file_time_type::clock::now();
+  const auto sys_now = std::chrono::system_clock::now();
+  const auto sys_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(sys_now.time_since_epoch()).count();
+  if (lwt >= file_now) {
+    return static_cast<std::int64_t>(sys_ms);
+  }
+  const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(file_now - lwt);
+  return static_cast<std::int64_t>(sys_ms - age.count());
+}
+
+struct CatalogCachePending {
+  std::uint64_t generation = 0;
+  CatalogCacheLoad load;
+};
+
+struct CatalogPending {
+  std::uint64_t generation = 0;
+  CatalogWorkerResult res;
+};
+
+struct FacetsPending {
+  std::uint64_t generation = 0;
+  FacetsResult res;
+};
 
 class IosBridge {
  public:
@@ -115,6 +219,7 @@ class IosBridge {
     }
 
     initialized_ = true;
+    start_catalog_cache_load_locked();
   }
 
   void shutdown() {
@@ -127,6 +232,14 @@ class IosBridge {
       directory_worker_.request_stop();
       directory_worker_.join();
     }
+    if (catalog_worker_.joinable()) {
+      catalog_worker_.request_stop();
+      catalog_worker_.join();
+    }
+    if (facets_worker_.joinable()) {
+      facets_worker_.request_stop();
+      facets_worker_.join();
+    }
     if (llm_worker_.joinable()) {
       llm_worker_.request_stop();
       llm_worker_.join();
@@ -135,6 +248,15 @@ class IosBridge {
       audio_id_worker_.request_stop();
       audio_id_worker_.join();
     }
+    {
+      std::scoped_lock alock(async_mu_);
+      pending_directory_.reset();
+      pending_catalog_cache_.reset();
+      pending_catalog_.reset();
+      pending_facets_.reset();
+    }
+    catalog_syncing_ = false;
+    facets_loading_ = false;
     engine_.stop();
     engine_.shutdown();
     (void)config::save_settings(settings_);
@@ -213,6 +335,8 @@ class IosBridge {
       st_obj.emplace("name", knot::value(st.name));
       st_obj.emplace("stream_url", knot::value(st.stream_url));
       st_obj.emplace("country", knot::value(st.country));
+      st_obj.emplace("country_code", knot::value(st.country_code));
+      st_obj.emplace("language", knot::value(st.language));
       knot::value::array tags_arr;
       for (const std::string& t : st.tags) {
         tags_arr.push_back(knot::value(t));
@@ -295,6 +419,14 @@ class IosBridge {
 
     root.emplace("directory_loading", knot::value(directory_loading_));
     root.emplace("directory_error", knot::value(directory_error_));
+    root.emplace("directory_has_more", knot::value(directory_has_more_));
+    root.emplace("catalog_syncing", knot::value(catalog_syncing_));
+    root.emplace("catalog_progress",
+                 knot::value(static_cast<std::int64_t>(catalog_progress_.load())));
+    root.emplace("catalog_count",
+                 knot::value(static_cast<std::int64_t>(catalog_stations_.size())));
+    root.emplace("catalog_error", knot::value(catalog_error_));
+    root.emplace("catalog_updated_ms", knot::value(catalog_updated_ms_));
 
     knot::value::array dir_arr;
     dir_arr.reserve(directory_results_.size());
@@ -302,6 +434,44 @@ class IosBridge {
       dir_arr.push_back(station_to_knot(st));
     }
     root.emplace("directory_results", knot::value(std::move(dir_arr)));
+
+    knot::value::array countries_arr;
+    countries_arr.reserve(std::min<std::size_t>(40, directory_countries_.size()));
+    for (const DirectoryCountry& c : directory_countries_) {
+      if (countries_arr.size() >= 40) break;
+      if (c.name.empty() || c.station_count <= 0) continue;
+      knot::value::object c_obj;
+      c_obj.emplace("name", knot::value(c.name));
+      c_obj.emplace("iso_code", knot::value(c.iso_code));
+      c_obj.emplace("station_count", knot::value(c.station_count));
+      countries_arr.push_back(knot::value(std::move(c_obj)));
+    }
+    root.emplace("directory_countries", knot::value(std::move(countries_arr)));
+
+    knot::value::array languages_arr;
+    languages_arr.reserve(std::min<std::size_t>(40, directory_languages_.size()));
+    for (const DirectoryFacet& f : directory_languages_) {
+      if (languages_arr.size() >= 40) break;
+      if (f.name.empty() || f.station_count <= 0) continue;
+      knot::value::object l_obj;
+      l_obj.emplace("name", knot::value(f.name));
+      l_obj.emplace("station_count", knot::value(f.station_count));
+      languages_arr.push_back(knot::value(std::move(l_obj)));
+    }
+    root.emplace("directory_languages", knot::value(std::move(languages_arr)));
+
+    knot::value::array tags_arr;
+    tags_arr.reserve(std::min<std::size_t>(40, directory_tags_.size()));
+    for (const DirectoryFacet& f : directory_tags_) {
+      if (tags_arr.size() >= 40) break;
+      if (f.name.empty() || f.station_count <= 0) continue;
+      if (f.name.front() == '"') continue;
+      knot::value::object t_obj;
+      t_obj.emplace("name", knot::value(f.name));
+      t_obj.emplace("station_count", knot::value(f.station_count));
+      tags_arr.push_back(knot::value(std::move(t_obj)));
+    }
+    root.emplace("directory_tags", knot::value(std::move(tags_arr)));
 
     knot::value::array folders_arr;
     folders_arr.reserve(library_.folders.size());
@@ -633,48 +803,150 @@ class IosBridge {
   }
 
   void search_directory(const char* query, const char* tag, const char* country) {
+    search_directory_ex(query, tag, country, nullptr, nullptr, 0, 60, 0);
+  }
+
+  void search_directory_ex(const char* query, const char* tag, const char* country,
+                           const char* country_code, const char* language, int offset,
+                           int limit, int append) {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
     const std::string q = safe_cstr(query);
     const std::string t = safe_cstr(tag);
     const std::string c = safe_cstr(country);
+    const std::string cc = safe_cstr(country_code);
+    const std::string lang = safe_cstr(language);
+    const std::int32_t page_size = static_cast<std::int32_t>(
+        limit <= 0 ? 60 : std::clamp(limit, 1, 1000));
+    const std::int32_t clamped_offset = std::max(0, offset);
+    const bool want_append = append != 0 && clamped_offset > 0;
+
+    explore_query_ = q;
+    explore_tag_ = t;
+    explore_country_ = c;
+    explore_country_code_ = cc;
+    explore_language_ = lang;
+    directory_offset_ = clamped_offset;
+    start_load_facets_locked();
+
+    if (catalog_loaded_ && !catalog_stations_.empty()) {
+      // Invalidate any in-flight remote search result.
+      ++directory_generation_;
+
+      directory::SearchFilter f;
+      f.query = q;
+      f.tag = t;
+      f.country = c;
+      f.country_code = cc;
+      f.language = lang;
+      f.order = "votes";
+      f.reverse = true;
+      f.offset = clamped_offset;
+      // Request one extra entry to detect whether another page exists.
+      f.limit = std::min<std::int32_t>(1000, page_size + 1);
+
+      std::vector<Station> slice = directory::filter_catalog_local(catalog_stations_, f);
+      bool has_more = false;
+      if (slice.size() > static_cast<std::size_t>(page_size)) {
+        has_more = true;
+        slice.resize(static_cast<std::size_t>(page_size));
+      } else if (page_size >= 1000 && slice.size() == 1000) {
+        directory::SearchFilter probe = f;
+        probe.offset = clamped_offset + 1000;
+        probe.limit = 1;
+        has_more = !directory::filter_catalog_local(catalog_stations_, probe).empty();
+      }
+
+      if (want_append) {
+        append_stations_unique(directory_results_, std::move(slice));
+      } else {
+        directory_results_ = std::move(slice);
+      }
+      directory_has_more_ = has_more;
+      directory_loading_ = false;
+      directory_error_.clear();
+      return;
+    }
+
+    const std::uint64_t gen = ++directory_generation_;
     directory_loading_ = true;
     directory_error_.clear();
+    if (!want_append) {
+      directory_has_more_ = false;
+    }
     const std::string mirror = settings_.directory_mirror;
     if (directory_worker_.joinable()) {
       directory_worker_.request_stop();
       directory_worker_.join();
     }
     directory_worker_ = std::jthread(
-        [this, q, t, c, mirror](std::stop_token stop) {
+        [this, q, t, c, cc, lang, page_size, clamped_offset, want_append, mirror, gen](
+            std::stop_token stop) {
           directory::SearchFilter f;
           f.query = q;
           f.tag = t;
           f.country = c;
-          f.limit = 40;
+          f.country_code = cc;
+          f.language = lang;
+          f.order = "votes";
+          f.reverse = true;
+          f.limit = page_size;
+          f.offset = clamped_offset;
           auto res = directory::search_stations(f, mirror, stop);
+          DirectoryFetchOutcome out;
+          out.generation = gen;
+          out.append = want_append;
+          out.offset = clamped_offset;
+          out.has_more = res && res->size() >= static_cast<std::size_t>(page_size);
+          out.result = std::move(res);
           std::scoped_lock dlock(async_mu_);
-          pending_directory_ = std::move(res);
+          pending_directory_ = std::move(out);
         });
   }
 
   void fetch_top_directory(int by_votes) {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
+    explore_query_.clear();
+    explore_tag_.clear();
+    explore_country_.clear();
+    explore_country_code_.clear();
+    explore_language_.clear();
+    directory_offset_ = 0;
+    directory_has_more_ = false;
     directory_loading_ = true;
     directory_error_.clear();
+    const std::uint64_t gen = ++directory_generation_;
     const std::string mirror = settings_.directory_mirror;
     if (directory_worker_.joinable()) {
       directory_worker_.request_stop();
       directory_worker_.join();
     }
     directory_worker_ = std::jthread(
-        [this, by_votes, mirror](std::stop_token stop) {
+        [this, by_votes, mirror, gen](std::stop_token stop) {
           auto res = by_votes ? directory::fetch_top_voted(40, mirror, stop)
                               : directory::fetch_top_clicked(40, mirror, stop);
+          DirectoryFetchOutcome out;
+          out.generation = gen;
+          out.append = false;
+          out.offset = 0;
+          out.has_more = false;
+          out.result = std::move(res);
           std::scoped_lock dlock(async_mu_);
-          pending_directory_ = std::move(res);
+          pending_directory_ = std::move(out);
         });
+  }
+
+  void refresh_catalog() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    start_refresh_catalog_locked();
+  }
+
+  void load_directory_facets() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    start_load_facets_locked();
   }
 
   void update_settings_json(const char* settings_json) {
@@ -758,6 +1030,7 @@ class IosBridge {
     obj.emplace("homepage", knot::value(st.homepage));
     obj.emplace("favicon_url", knot::value(st.favicon_url));
     obj.emplace("country", knot::value(st.country));
+    obj.emplace("country_code", knot::value(st.country_code));
     obj.emplace("language", knot::value(st.language));
     knot::value::array tags_arr;
     tags_arr.reserve(st.tags.size());
@@ -1140,7 +1413,10 @@ class IosBridge {
   }
 
   void poll_async_workers(std::int64_t now_ms) {
-    std::optional<std::expected<std::vector<Station>, std::string>> dir_done;
+    std::optional<DirectoryFetchOutcome> dir_done;
+    std::optional<CatalogCachePending> cache_done;
+    std::optional<CatalogPending> catalog_done;
+    std::optional<FacetsPending> facets_done;
     std::optional<std::expected<UniquenessDecision, std::string>> llm_done;
     std::optional<AudioIdResult> aid_done;
     {
@@ -1148,6 +1424,18 @@ class IosBridge {
       if (pending_directory_) {
         dir_done = std::move(*pending_directory_);
         pending_directory_.reset();
+      }
+      if (pending_catalog_cache_) {
+        cache_done = std::move(*pending_catalog_cache_);
+        pending_catalog_cache_.reset();
+      }
+      if (pending_catalog_) {
+        catalog_done = std::move(*pending_catalog_);
+        pending_catalog_.reset();
+      }
+      if (pending_facets_) {
+        facets_done = std::move(*pending_facets_);
+        pending_facets_.reset();
       }
       if (pending_llm_) {
         llm_done = std::move(*pending_llm_);
@@ -1158,13 +1446,70 @@ class IosBridge {
         pending_audio_id_.reset();
       }
     }
-    if (dir_done) {
+    if (cache_done && cache_done->generation == catalog_cache_generation_) {
+      if (!cache_done->load.stations.empty()) {
+        catalog_stations_ = std::move(cache_done->load.stations);
+        catalog_loaded_ = true;
+        catalog_updated_ms_ = cache_done->load.updated_ms;
+        catalog_progress_.store(static_cast<std::int32_t>(
+            std::min<std::size_t>(catalog_stations_.size(),
+                                  static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))));
+      }
+      if (cache_done->load.needs_refresh && !catalog_syncing_) {
+        start_refresh_catalog_locked();
+      }
+    }
+    if (catalog_done && catalog_done->generation == catalog_generation_) {
+      catalog_syncing_ = false;
+      if (catalog_done->res.ok) {
+        catalog_stations_ = std::move(catalog_done->res.stations);
+        catalog_loaded_ = true;
+        catalog_updated_ms_ = catalog_done->res.updated_ms;
+        catalog_progress_.store(static_cast<std::int32_t>(
+            std::min<std::size_t>(catalog_stations_.size(),
+                                  static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))));
+        catalog_error_.clear();
+      } else {
+        if (catalog_done->res.error != "cancelled") {
+          catalog_error_ = std::move(catalog_done->res.error);
+        }
+        if (!catalog_loaded_) {
+          catalog_progress_.store(0);
+        }
+      }
+    }
+    if (facets_done && facets_done->generation == facets_generation_) {
+      facets_loading_ = false;
+      bool any_loaded = false;
+      if (facets_done->res.countries_ok) {
+        directory_countries_ = std::move(facets_done->res.countries);
+        any_loaded = true;
+      }
+      if (facets_done->res.languages_ok) {
+        directory_languages_ = std::move(facets_done->res.languages);
+        any_loaded = true;
+      }
+      if (facets_done->res.tags_ok) {
+        directory_tags_ = std::move(facets_done->res.tags);
+        any_loaded = true;
+      }
+      facets_loaded_ = any_loaded;
+    }
+    if (dir_done && dir_done->generation == directory_generation_) {
       directory_loading_ = false;
-      if (*dir_done) {
-        directory_results_ = std::move(**dir_done);
+      if (dir_done->result) {
+        if (dir_done->append) {
+          append_stations_unique(directory_results_, std::move(*dir_done->result));
+        } else {
+          directory_results_ = std::move(*dir_done->result);
+        }
+        directory_has_more_ = dir_done->has_more;
         directory_error_.clear();
       } else {
-        directory_error_ = dir_done->error();
+        directory_error_ = dir_done->result.error();
+        if (!dir_done->append) {
+          directory_has_more_ = false;
+        }
       }
     }
     if (llm_done) {
@@ -1355,6 +1700,108 @@ class IosBridge {
     }
   }
 
+  void start_catalog_cache_load_locked() {
+    const std::uint64_t gen = ++catalog_cache_generation_;
+    if (catalog_worker_.joinable()) {
+      catalog_worker_.request_stop();
+      catalog_worker_.join();
+    }
+    catalog_worker_ = std::jthread([this, gen](std::stop_token stop) {
+      (void)stop;
+      const std::filesystem::path path = directory::default_catalog_cache_path();
+      CatalogCacheLoad load;
+      const bool stale = directory::catalog_cache_is_stale(path, 24);
+      if (auto cached = directory::load_cached_catalog(path)) {
+        load.stations = std::move(*cached);
+        load.updated_ms = file_mtime_epoch_ms(path);
+      }
+      load.needs_refresh = stale || load.stations.empty();
+      CatalogCachePending pending;
+      pending.generation = gen;
+      pending.load = std::move(load);
+      std::scoped_lock dlock(async_mu_);
+      pending_catalog_cache_ = std::move(pending);
+    });
+  }
+
+  void start_refresh_catalog_locked() {
+    if (!initialized_ || catalog_syncing_) {
+      return;
+    }
+    catalog_syncing_ = true;
+    catalog_progress_.store(0);
+    catalog_error_.clear();
+    const std::uint64_t gen = ++catalog_generation_;
+    const std::string mirror = settings_.directory_mirror;
+    if (catalog_worker_.joinable()) {
+      catalog_worker_.request_stop();
+      catalog_worker_.join();
+    }
+    catalog_worker_ = std::jthread([this, gen, mirror](std::stop_token stop) {
+      auto all = directory::fetch_all_stations(
+          mirror, stop, &catalog_progress_callback, &catalog_progress_);
+      CatalogWorkerResult res;
+      if (all && !all->empty()) {
+        const auto saved = directory::save_cached_catalog(
+            *all, directory::default_catalog_cache_path());
+        res.ok = true;
+        res.stations = std::move(*all);
+        res.updated_ms = saved ? *saved : now_epoch_ms();
+      } else if (all) {
+        res.ok = false;
+        res.error = "catalog refresh returned no stations";
+      } else {
+        res.ok = false;
+        res.error = all.error();
+      }
+      CatalogPending pending;
+      pending.generation = gen;
+      pending.res = std::move(res);
+      std::scoped_lock dlock(async_mu_);
+      pending_catalog_ = std::move(pending);
+    });
+  }
+
+  void start_load_facets_locked() {
+    if (!initialized_ || facets_loaded_ || facets_loading_) {
+      return;
+    }
+    facets_loading_ = true;
+    const std::uint64_t gen = ++facets_generation_;
+    const std::string mirror = settings_.directory_mirror;
+    if (facets_worker_.joinable()) {
+      facets_worker_.request_stop();
+      facets_worker_.join();
+    }
+    facets_worker_ = std::jthread([this, gen, mirror](std::stop_token stop) {
+      FacetsResult res;
+      auto countries = directory::fetch_countries(mirror, stop);
+      if (countries && !stop.stop_requested()) {
+        res.countries = std::move(*countries);
+        sort_facets_desc(res.countries);
+        res.countries_ok = true;
+      }
+      auto languages = directory::fetch_languages(mirror, stop);
+      if (languages && !stop.stop_requested()) {
+        res.languages = std::move(*languages);
+        sort_facets_desc(res.languages);
+        res.languages_ok = true;
+      }
+      auto tags = directory::fetch_tags(mirror, stop);
+      if (tags && !stop.stop_requested()) {
+        res.tags = std::move(*tags);
+        sort_facets_desc(res.tags);
+        res.tags_ok = true;
+      }
+      res.ok = res.countries_ok || res.languages_ok || res.tags_ok;
+      FacetsPending pending;
+      pending.generation = gen;
+      pending.res = std::move(res);
+      std::scoped_lock dlock(async_mu_);
+      pending_facets_ = std::move(pending);
+    });
+  }
+
   std::mutex mu_;
   bool initialized_ = false;
   std::string app_version_;
@@ -1379,9 +1826,14 @@ class IosBridge {
 
   std::mutex async_mu_;
   std::jthread directory_worker_;
+  std::jthread catalog_worker_;
+  std::jthread facets_worker_;
   std::jthread llm_worker_;
   std::jthread audio_id_worker_;
-  std::optional<std::expected<std::vector<Station>, std::string>> pending_directory_;
+  std::optional<DirectoryFetchOutcome> pending_directory_;
+  std::optional<CatalogCachePending> pending_catalog_cache_;
+  std::optional<CatalogPending> pending_catalog_;
+  std::optional<FacetsPending> pending_facets_;
   std::optional<std::expected<UniquenessDecision, std::string>> pending_llm_;
   std::optional<AudioIdResult> pending_audio_id_;
 
@@ -1404,6 +1856,31 @@ class IosBridge {
   bool directory_loading_ = false;
   std::string directory_error_;
   std::vector<Station> directory_results_;
+  std::uint64_t directory_generation_ = 0;
+
+  std::string explore_query_;
+  std::string explore_tag_;
+  std::string explore_country_;
+  std::string explore_country_code_;
+  std::string explore_language_;
+  bool directory_has_more_ = false;
+  std::int32_t directory_offset_ = 0;
+
+  std::vector<Station> catalog_stations_;
+  bool catalog_loaded_ = false;
+  bool catalog_syncing_ = false;
+  std::atomic<std::int32_t> catalog_progress_{0};
+  std::string catalog_error_;
+  std::int64_t catalog_updated_ms_ = 0;
+  std::uint64_t catalog_cache_generation_ = 0;
+  std::uint64_t catalog_generation_ = 0;
+
+  std::vector<DirectoryCountry> directory_countries_;
+  std::vector<DirectoryFacet> directory_languages_;
+  std::vector<DirectoryFacet> directory_tags_;
+  bool facets_loaded_ = false;
+  bool facets_loading_ = false;
+  std::uint64_t facets_generation_ = 0;
 
   bool audio_id_in_flight_ = false;
   std::optional<AudioIdResult> last_audio_id_;
@@ -1540,6 +2017,21 @@ void pradio_ios_search_directory(const char* query, const char* tag, const char*
 
 void pradio_ios_fetch_top_directory(int by_votes) {
   bridge().fetch_top_directory(by_votes);
+}
+
+void pradio_ios_search_directory_ex(const char* query, const char* tag, const char* country,
+                                    const char* country_code, const char* language, int offset,
+                                    int limit, int append) {
+  bridge().search_directory_ex(query, tag, country, country_code, language, offset, limit,
+                               append);
+}
+
+void pradio_ios_refresh_catalog(void) {
+  bridge().refresh_catalog();
+}
+
+void pradio_ios_load_directory_facets(void) {
+  bridge().load_directory_facets();
 }
 
 void pradio_ios_update_settings_json(const char* settings_json) {

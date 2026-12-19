@@ -17,8 +17,14 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text);
 std::string serialize_library(const LibraryState& library);
 std::expected<LibraryState, std::string> parse_library(std::string_view text);
 
-std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(std::string_view text);
+std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(
+    std::string_view text, std::size_t* raw_count_out = nullptr);
 std::expected<std::vector<std::string>, std::string> parse_radio_browser_servers(std::string_view text);
+std::expected<std::vector<DirectoryCountry>, std::string> parse_radio_browser_countries(std::string_view text);
+std::expected<std::vector<DirectoryFacet>, std::string> parse_radio_browser_facets(std::string_view text);
+
+std::string serialize_catalog(const std::vector<Station>& stations, std::int64_t updated_epoch_ms = 0);
+std::expected<std::vector<Station>, std::string> parse_catalog(std::string_view text);
 
 }  // namespace pradio::json
 
@@ -247,6 +253,7 @@ struct station_doc {
   std::string homepage;
   std::string favicon_url;
   std::string country;
+  std::string country_code;
   std::string language;
   std::vector<std::string> tags;
   std::string codec;
@@ -288,6 +295,7 @@ struct station_read_doc {
   std::optional<std::string> homepage;
   std::optional<std::string> favicon_url;
   std::optional<std::string> country;
+  std::optional<std::string> country_code;
   std::optional<std::string> language;
   std::optional<std::vector<std::string>> tags;
   std::optional<std::string> codec;
@@ -330,6 +338,7 @@ struct rb_station_dto {
   std::optional<std::string> homepage;
   std::optional<std::string> favicon;
   std::optional<std::string> country;
+  std::optional<std::string> countrycode;
   std::optional<std::string> language;
   std::optional<std::string> tags;
   std::optional<std::string> codec;
@@ -337,6 +346,33 @@ struct rb_station_dto {
   std::optional<std::int32_t> votes;
 };
 consteval auto json_schema(knot::type<rb_station_dto>) { return knot::schema<rb_station_dto>(); }
+
+struct rb_country_dto {
+  std::optional<std::string> name;
+  std::optional<std::string> iso_3166_1;
+  std::optional<std::int32_t> stationcount;
+};
+consteval auto json_schema(knot::type<rb_country_dto>) { return knot::schema<rb_country_dto>(); }
+
+struct rb_facet_dto {
+  std::optional<std::string> name;
+  std::optional<std::int32_t> stationcount;
+};
+consteval auto json_schema(knot::type<rb_facet_dto>) { return knot::schema<rb_facet_dto>(); }
+
+struct catalog_doc {
+  std::int32_t version = 1;
+  std::int64_t updated_epoch_ms = 0;
+  std::vector<station_doc> stations;
+};
+consteval auto json_schema(knot::type<catalog_doc>) { return knot::schema<catalog_doc>(); }
+
+struct catalog_read_doc {
+  std::optional<std::int32_t> version;
+  std::optional<std::int64_t> updated_epoch_ms;
+  std::optional<std::vector<station_read_doc>> stations;
+};
+consteval auto json_schema(knot::type<catalog_read_doc>) { return knot::schema<catalog_read_doc>(); }
 
 [[nodiscard]] inline std::string format_knot_error(const knot::error& err) {
   return std::format("JSON error: {} at offset {}", err.message, err.offset);
@@ -390,6 +426,7 @@ consteval auto json_schema(knot::type<rb_station_dto>) { return knot::schema<rb_
       .homepage = s.homepage,
       .favicon_url = s.favicon_url,
       .country = s.country,
+      .country_code = s.country_code,
       .language = s.language,
       .tags = s.tags,
       .codec = s.codec,
@@ -407,6 +444,7 @@ consteval auto json_schema(knot::type<rb_station_dto>) { return knot::schema<rb_
   s.homepage = trim(d.homepage.value_or(""));
   s.favicon_url = trim(d.favicon_url.value_or(""));
   s.country = trim(d.country.value_or(""));
+  s.country_code = trim(d.country_code.value_or(""));
   s.language = trim(d.language.value_or(""));
   s.tags = d.tags.value_or(std::vector<std::string>{});
   s.codec = trim(d.codec.value_or(""));
@@ -806,11 +844,15 @@ std::expected<LibraryState, std::string> parse_library(std::string_view text) {
   return out;
 }
 
-std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(std::string_view text) {
+std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(
+    std::string_view text, std::size_t* raw_count_out) {
   using namespace detail;
   const auto parsed = knot::try_read<std::vector<rb_station_dto>>(text);
   if (!parsed) {
     return std::unexpected(format_knot_error(parsed.error()));
+  }
+  if (raw_count_out != nullptr) {
+    *raw_count_out = parsed->size();
   }
 
   std::vector<Station> stations;
@@ -833,6 +875,7 @@ std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(st
     st.homepage = trim(d.homepage.value_or(""));
     st.favicon_url = trim(d.favicon.value_or(""));
     st.country = trim(d.country.value_or(""));
+    st.country_code = trim(d.countrycode.value_or(""));
     st.language = trim(d.language.value_or(""));
     st.tags = split_tags(d.tags.value_or(""));
     st.codec = trim(d.codec.value_or(""));
@@ -876,6 +919,78 @@ std::expected<std::vector<std::string>, std::string> parse_radio_browser_servers
     }
   }
   return servers;
+}
+
+std::expected<std::vector<DirectoryCountry>, std::string> parse_radio_browser_countries(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<std::vector<rb_country_dto>>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+
+  std::vector<DirectoryCountry> out;
+  out.reserve(parsed->size());
+  for (const auto& d : *parsed) {
+    DirectoryCountry c;
+    c.name = trim(d.name.value_or(""));
+    c.iso_code = trim(d.iso_3166_1.value_or(""));
+    c.station_count = std::max<std::int32_t>(0, d.stationcount.value_or(0));
+    if (!c.name.empty() || !c.iso_code.empty()) {
+      out.push_back(std::move(c));
+    }
+  }
+  return out;
+}
+
+std::expected<std::vector<DirectoryFacet>, std::string> parse_radio_browser_facets(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<std::vector<rb_facet_dto>>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+
+  std::vector<DirectoryFacet> out;
+  out.reserve(parsed->size());
+  for (const auto& d : *parsed) {
+    DirectoryFacet f;
+    f.name = trim(d.name.value_or(""));
+    f.station_count = std::max<std::int32_t>(0, d.stationcount.value_or(0));
+    if (!f.name.empty()) {
+      out.push_back(std::move(f));
+    }
+  }
+  return out;
+}
+
+std::string serialize_catalog(const std::vector<Station>& stations, std::int64_t updated_epoch_ms) {
+  using namespace detail;
+  catalog_doc doc;
+  doc.version = 1;
+  doc.updated_epoch_ms = updated_epoch_ms;
+  doc.stations.reserve(stations.size());
+  for (const auto& s : stations) {
+    doc.stations.push_back(to_station_doc(s));
+  }
+  return knot::to_json_string(doc);
+}
+
+std::expected<std::vector<Station>, std::string> parse_catalog(std::string_view text) {
+  using namespace detail;
+  const auto parsed = knot::try_read<catalog_read_doc>(text);
+  if (!parsed) {
+    return std::unexpected(format_knot_error(parsed.error()));
+  }
+  std::vector<Station> out;
+  if (parsed->stations) {
+    out.reserve(parsed->stations->size());
+    for (const auto& item : *parsed->stations) {
+      Station st = from_station_read_doc(item);
+      if (!st.stream_url.empty()) {
+        out.push_back(std::move(st));
+      }
+    }
+  }
+  return out;
 }
 
 }  // namespace pradio::json

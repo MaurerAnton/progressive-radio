@@ -68,10 +68,21 @@ struct ViewState {
   std::string explore_query;
   std::string explore_tag;
   std::string explore_country;
+  std::string explore_language;
+  std::string explore_country_code;
   std::string active_explore_filter = "topvote";
   bool directory_loading = false;
   std::string directory_error;
   std::vector<Station> directory_results;
+  bool directory_has_more = false;
+  std::vector<Station> catalog_stations;
+  bool catalog_syncing = false;
+  std::int32_t catalog_progress = 0;
+  std::string catalog_error;
+  std::int64_t catalog_updated_ms = 0;
+  std::vector<DirectoryCountry> directory_countries;
+  std::vector<DirectoryFacet> directory_languages;
+  std::vector<DirectoryFacet> directory_tags;
 
   std::string custom_name_draft;
   std::string custom_url_draft;
