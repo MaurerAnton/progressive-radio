@@ -164,7 +164,7 @@ jobs:
           root="build-ios/${name}"
           app="${root}/Payload/ProgressiveRadio.app"
           rm -rf "$root"
-          mkdir -p "$app/Frameworks" "$app/Resources"
+          mkdir -p "$app/Frameworks" "$app/assets"
 
           # Compile the pure Objective-C UIKit shell with Apple Clang.
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
@@ -238,10 +238,10 @@ jobs:
             sips -z 167 167 android/icon-source.png --out "$app/AppIcon167.png" >/dev/null
             sips -z 180 180 android/icon-source.png --out "$app/AppIcon180.png" >/dev/null
           fi
-          cp LICENSE "$app/Resources/LICENSE"
-          cp fonts/OFL "$app/Resources/OFL" 2>/dev/null || true
+          cp LICENSE "$app/assets/LICENSE"
+          cp fonts/OFL "$app/assets/OFL" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
-            "$app/Resources/" 2>/dev/null || true
+            "$app/assets/" 2>/dev/null || true
 
           # Verify arm64 slice and iOS 15.0 minimum OS version.
           lipo -info "$app/progressive-radio"
