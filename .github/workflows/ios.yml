@@ -31,7 +31,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pradio-toolchain
-          key: toolchain-ios15-cmake-4.4.4-gn-libcxx-v1
+          key: toolchain-ios15-cmake-4.4.4-gn-libcxx-v2
       - name: Install LLVM 23, CMake 4.4.4, Ninja and gn
         shell: bash
         run: |
@@ -74,7 +74,7 @@ jobs:
           llvm="$PRADIO_LLVM_PREFIX"
           llvm_ver="$PRADIO_LLVM_VER"
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
-          libcxx_prefix="$HOME/.cache/pradio-toolchain/libcxx-ios15-arm64-${llvm_ver}"
+          libcxx_prefix="$HOME/.cache/pradio-toolchain/libcxx-ios15-arm64-${llvm_ver}-pradio"
           if [ ! -f "$libcxx_prefix/lib/libc++.a" ] || [ ! -f "$libcxx_prefix/lib/libc++abi.a" ]; then
             rm -rf /tmp/llvm-src /tmp/llvm-libcxx-build "$libcxx_prefix"
             git clone --depth 1 --branch "llvmorg-${llvm_ver}" \
@@ -97,6 +97,7 @@ jobs:
               -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
               -DLLVM_INCLUDE_TESTS=OFF \
               -DLIBCXX_CXX_ABI=libcxxabi \
+              -DLIBCXX_ABI_NAMESPACE=__pradio \
               -DLIBCXX_ENABLE_SHARED=OFF \
               -DLIBCXX_ENABLE_STATIC=ON \
               -DLIBCXX_ENABLE_ABI_LINKER_SCRIPT=OFF \
