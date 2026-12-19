@@ -277,6 +277,7 @@ struct Station {
   std::string codec;
   std::int32_t bitrate = 0;
   std::int32_t votes = 0;
+  std::int32_t click_count = 0;
   bool is_custom = false;
 
   friend bool operator==(const Station&, const Station&) = default;

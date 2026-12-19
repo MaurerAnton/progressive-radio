@@ -641,6 +641,10 @@ private:
                     state_.explore_country.clear();
                     state_.explore_country_code.clear();
                     state_.explore_language.clear();
+                    state_.explore_codec.clear();
+                    state_.explore_bitrate_min = 0;
+                    state_.explore_https_only = false;
+                    state_.explore_order = "votes";
                     state_.active_explore_filter = "topvote";
                     launch_directory_top(true);
                   }
@@ -723,6 +727,15 @@ private:
                 state_.explore_country = m.country;
                 state_.explore_country_code = m.country_code;
                 state_.explore_language = m.language;
+                state_.explore_codec = m.codec;
+                state_.explore_bitrate_min = m.bitrate_min;
+                state_.explore_https_only = m.https_only;
+                const std::string order = m.order.empty() ? std::string("votes") : m.order;
+                state_.explore_order = order;
+                const bool has_extra_filter = !m.codec.empty() || m.bitrate_min > 0 || m.https_only;
+                const bool has_any_filter = !m.query.empty() || !m.tag.empty() ||
+                                            !m.country.empty() || !m.country_code.empty() ||
+                                            !m.language.empty() || has_extra_filter;
                 if (!m.query.empty()) {
                   state_.active_explore_filter = "search";
                 } else if (!m.tag.empty()) {
@@ -731,11 +744,27 @@ private:
                   state_.active_explore_filter = "country";
                 } else if (!m.language.empty()) {
                   state_.active_explore_filter = "language";
-                } else {
+                } else if (has_any_filter) {
+                  state_.active_explore_filter = "filtered";
+                } else if (order == "clickcount" || order == "topclick") {
+                  state_.active_explore_filter = "topclick";
+                } else if (order == "votes" || order == "topvote") {
                   state_.active_explore_filter = "topvote";
+                } else {
+                  state_.active_explore_filter = order;
                 }
                 clear_focus_requested_ = true;
                 handle_directory_search(m);
+              },
+              [&](const req::ToggleExploreFacet& m) {
+                if (m.section == "countries") {
+                  state_.explore_expand_countries = m.expanded;
+                } else if (m.section == "languages") {
+                  state_.explore_expand_languages = m.expanded;
+                } else if (m.section == "tags") {
+                  state_.explore_expand_tags = m.expanded;
+                }
+                dirty_ = true;
               },
               [&](const req::RefreshCatalog&) {
                 if (state_.catalog_syncing) {
@@ -753,6 +782,10 @@ private:
                 state_.explore_country.clear();
                 state_.explore_country_code.clear();
                 state_.explore_language.clear();
+                state_.explore_codec.clear();
+                state_.explore_bitrate_min = 0;
+                state_.explore_https_only = false;
+                state_.explore_order = "votes";
                 state_.directory_has_more = false;
                 state_.active_explore_filter = "topvote";
                 clear_focus_requested_ = true;
@@ -764,6 +797,10 @@ private:
                 state_.explore_country.clear();
                 state_.explore_country_code.clear();
                 state_.explore_language.clear();
+                state_.explore_codec.clear();
+                state_.explore_bitrate_min = 0;
+                state_.explore_https_only = false;
+                state_.explore_order = "clickcount";
                 state_.directory_has_more = false;
                 state_.active_explore_filter = "topclick";
                 clear_focus_requested_ = true;
@@ -1344,6 +1381,9 @@ private:
     f.country_code = req_msg.country_code;
     f.language = req_msg.language;
     f.tag = req_msg.tag;
+    f.codec = req_msg.codec;
+    f.bitrate_min = req_msg.bitrate_min;
+    f.https_only = req_msg.https_only;
     f.order = order;
     f.limit = page_size;
     f.offset = offset;

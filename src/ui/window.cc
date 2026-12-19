@@ -119,6 +119,10 @@ public:
     explore_country_ = v.explore_country;
     explore_country_code_ = v.explore_country_code;
     explore_language_ = v.explore_language;
+    explore_codec_ = v.explore_codec;
+    explore_bitrate_min_ = v.explore_bitrate_min;
+    explore_https_only_ = v.explore_https_only;
+    explore_order_ = v.explore_order.empty() ? std::string("votes") : v.explore_order;
 
     const bool show_explore = (active_tab_ == NavTab::explore);
     const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
@@ -157,7 +161,10 @@ public:
       search_req.country = explore_country_;
       search_req.country_code = explore_country_code_;
       search_req.language = explore_language_;
-      search_req.order = "votes";
+      search_req.codec = explore_codec_;
+      search_req.bitrate_min = explore_bitrate_min_;
+      search_req.https_only = explore_https_only_;
+      search_req.order = explore_order_;
       search_req.offset = 0;
       search_req.limit = 40;
       search_req.append = false;
@@ -285,6 +292,10 @@ private:
   std::string explore_country_;
   std::string explore_country_code_;
   std::string explore_language_;
+  std::string explore_codec_;
+  std::int32_t explore_bitrate_min_ = 0;
+  bool explore_https_only_ = false;
+  std::string explore_order_ = "votes";
   LlmConfig current_llm_;
   AudioIdConfig current_audio_id_;
   TtsConfig current_tts_;
@@ -335,6 +346,13 @@ public:
             explore_scene_.explore_country != v.explore_country ||
             explore_scene_.explore_country_code != v.explore_country_code ||
             explore_scene_.explore_language != v.explore_language ||
+            explore_scene_.explore_codec != v.explore_codec ||
+            explore_scene_.explore_bitrate_min != v.explore_bitrate_min ||
+            explore_scene_.explore_https_only != v.explore_https_only ||
+            explore_scene_.explore_order != v.explore_order ||
+            explore_scene_.explore_expand_countries != v.explore_expand_countries ||
+            explore_scene_.explore_expand_languages != v.explore_expand_languages ||
+            explore_scene_.explore_expand_tags != v.explore_expand_tags ||
             explore_scene_.directory_loading != v.directory_loading ||
             explore_scene_.directory_error != v.directory_error ||
             explore_scene_.directory_has_more != v.directory_has_more ||
@@ -355,6 +373,13 @@ public:
           explore_scene_.explore_country = v.explore_country;
           explore_scene_.explore_country_code = v.explore_country_code;
           explore_scene_.explore_language = v.explore_language;
+          explore_scene_.explore_codec = v.explore_codec;
+          explore_scene_.explore_bitrate_min = v.explore_bitrate_min;
+          explore_scene_.explore_https_only = v.explore_https_only;
+          explore_scene_.explore_order = v.explore_order;
+          explore_scene_.explore_expand_countries = v.explore_expand_countries;
+          explore_scene_.explore_expand_languages = v.explore_expand_languages;
+          explore_scene_.explore_expand_tags = v.explore_expand_tags;
           explore_scene_.directory_loading = v.directory_loading;
           explore_scene_.directory_error = v.directory_error;
           explore_scene_.directory_has_more = v.directory_has_more;
@@ -420,6 +445,13 @@ private:
     std::string explore_country;
     std::string explore_country_code;
     std::string explore_language;
+    std::string explore_codec;
+    std::int32_t explore_bitrate_min = 0;
+    bool explore_https_only = false;
+    std::string explore_order = "votes";
+    bool explore_expand_countries = false;
+    bool explore_expand_languages = false;
+    bool explore_expand_tags = false;
     bool directory_loading = false;
     std::string directory_error;
     bool directory_has_more = false;

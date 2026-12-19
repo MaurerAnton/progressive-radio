@@ -259,6 +259,7 @@ struct station_doc {
   std::string codec;
   std::int32_t bitrate = 0;
   std::int32_t votes = 0;
+  std::int32_t click_count = 0;
   bool is_custom = false;
 };
 consteval auto json_schema(knot::type<station_doc>) { return knot::schema<station_doc>(); }
@@ -301,6 +302,7 @@ struct station_read_doc {
   std::optional<std::string> codec;
   std::optional<std::int32_t> bitrate;
   std::optional<std::int32_t> votes;
+  std::optional<std::int32_t> click_count;
   std::optional<bool> is_custom;
 };
 consteval auto json_schema(knot::type<station_read_doc>) { return knot::schema<station_read_doc>(); }
@@ -344,6 +346,7 @@ struct rb_station_dto {
   std::optional<std::string> codec;
   std::optional<std::int32_t> bitrate;
   std::optional<std::int32_t> votes;
+  std::optional<std::int32_t> clickcount;
 };
 consteval auto json_schema(knot::type<rb_station_dto>) { return knot::schema<rb_station_dto>(); }
 
@@ -432,6 +435,7 @@ consteval auto json_schema(knot::type<catalog_read_doc>) { return knot::schema<c
       .codec = s.codec,
       .bitrate = s.bitrate,
       .votes = s.votes,
+      .click_count = s.click_count,
       .is_custom = s.is_custom,
   };
 }
@@ -450,6 +454,7 @@ consteval auto json_schema(knot::type<catalog_read_doc>) { return knot::schema<c
   s.codec = trim(d.codec.value_or(""));
   s.bitrate = std::max<std::int32_t>(0, d.bitrate.value_or(0));
   s.votes = d.votes.value_or(0);
+  s.click_count = std::max<std::int32_t>(0, d.click_count.value_or(0));
   s.is_custom = d.is_custom.value_or(false);
   if (s.id.empty() && !s.stream_url.empty()) {
     s.id = make_station_id(s.stream_url);
@@ -879,8 +884,10 @@ std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(
     st.language = trim(d.language.value_or(""));
     st.tags = split_tags(d.tags.value_or(""));
     st.codec = trim(d.codec.value_or(""));
-    st.bitrate = std::max<std::int32_t>(0, d.bitrate.value_or(0));
+    const std::int32_t raw_bitrate = std::max<std::int32_t>(0, d.bitrate.value_or(0));
+    st.bitrate = raw_bitrate > 5000 ? raw_bitrate / 1000 : raw_bitrate;
     st.votes = d.votes.value_or(0);
+    st.click_count = std::max<std::int32_t>(0, d.clickcount.value_or(0));
     st.is_custom = false;
     stations.push_back(std::move(st));
   }

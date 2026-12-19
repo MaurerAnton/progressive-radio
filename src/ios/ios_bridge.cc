@@ -436,9 +436,8 @@ class IosBridge {
     root.emplace("directory_results", knot::value(std::move(dir_arr)));
 
     knot::value::array countries_arr;
-    countries_arr.reserve(std::min<std::size_t>(40, directory_countries_.size()));
+    countries_arr.reserve(directory_countries_.size());
     for (const DirectoryCountry& c : directory_countries_) {
-      if (countries_arr.size() >= 40) break;
       if (c.name.empty() || c.station_count <= 0) continue;
       knot::value::object c_obj;
       c_obj.emplace("name", knot::value(c.name));
@@ -449,9 +448,8 @@ class IosBridge {
     root.emplace("directory_countries", knot::value(std::move(countries_arr)));
 
     knot::value::array languages_arr;
-    languages_arr.reserve(std::min<std::size_t>(40, directory_languages_.size()));
+    languages_arr.reserve(directory_languages_.size());
     for (const DirectoryFacet& f : directory_languages_) {
-      if (languages_arr.size() >= 40) break;
       if (f.name.empty() || f.station_count <= 0) continue;
       knot::value::object l_obj;
       l_obj.emplace("name", knot::value(f.name));
@@ -461,9 +459,8 @@ class IosBridge {
     root.emplace("directory_languages", knot::value(std::move(languages_arr)));
 
     knot::value::array tags_arr;
-    tags_arr.reserve(std::min<std::size_t>(40, directory_tags_.size()));
+    tags_arr.reserve(directory_tags_.size());
     for (const DirectoryFacet& f : directory_tags_) {
-      if (tags_arr.size() >= 40) break;
       if (f.name.empty() || f.station_count <= 0) continue;
       if (f.name.front() == '"') continue;
       knot::value::object t_obj;
@@ -809,6 +806,14 @@ class IosBridge {
   void search_directory_ex(const char* query, const char* tag, const char* country,
                            const char* country_code, const char* language, int offset,
                            int limit, int append) {
+    search_directory_v2(query, tag, country, country_code, language, "", 0, 0, "votes",
+                        offset, limit, append);
+  }
+
+  void search_directory_v2(const char* query, const char* tag, const char* country,
+                           const char* country_code, const char* language,
+                           const char* codec, int bitrate_min, int https_only,
+                           const char* order, int offset, int limit, int append) {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
     const std::string q = safe_cstr(query);
@@ -816,6 +821,12 @@ class IosBridge {
     const std::string c = safe_cstr(country);
     const std::string cc = safe_cstr(country_code);
     const std::string lang = safe_cstr(language);
+    const std::string codec_str = trim(safe_cstr(codec));
+    const std::int32_t bitrate_min_val = std::max<std::int32_t>(0, bitrate_min);
+    const bool https_flag = https_only != 0;
+    const std::string order_raw = trim(safe_cstr(order));
+    const std::string order_str = order_raw.empty() ? std::string("votes") : order_raw;
+    const bool reverse_flag = order_str != "name";
     const std::int32_t page_size = static_cast<std::int32_t>(
         limit <= 0 ? 60 : std::clamp(limit, 1, 1000));
     const std::int32_t clamped_offset = std::max(0, offset);
@@ -826,6 +837,10 @@ class IosBridge {
     explore_country_ = c;
     explore_country_code_ = cc;
     explore_language_ = lang;
+    explore_codec_ = codec_str;
+    explore_bitrate_min_ = bitrate_min_val;
+    explore_https_only_ = https_flag;
+    explore_order_ = order_str;
     directory_offset_ = clamped_offset;
     start_load_facets_locked();
 
@@ -839,8 +854,11 @@ class IosBridge {
       f.country = c;
       f.country_code = cc;
       f.language = lang;
-      f.order = "votes";
-      f.reverse = true;
+      f.codec = codec_str;
+      f.bitrate_min = bitrate_min_val;
+      f.https_only = https_flag;
+      f.order = order_str;
+      f.reverse = reverse_flag;
       f.offset = clamped_offset;
       // Request one extra entry to detect whether another page exists.
       f.limit = std::min<std::int32_t>(1000, page_size + 1);
@@ -880,7 +898,8 @@ class IosBridge {
       directory_worker_.join();
     }
     directory_worker_ = std::jthread(
-        [this, q, t, c, cc, lang, page_size, clamped_offset, want_append, mirror, gen](
+        [this, q, t, c, cc, lang, codec_str, bitrate_min_val, https_flag, order_str,
+         reverse_flag, page_size, clamped_offset, want_append, mirror, gen](
             std::stop_token stop) {
           directory::SearchFilter f;
           f.query = q;
@@ -888,8 +907,11 @@ class IosBridge {
           f.country = c;
           f.country_code = cc;
           f.language = lang;
-          f.order = "votes";
-          f.reverse = true;
+          f.codec = codec_str;
+          f.bitrate_min = bitrate_min_val;
+          f.https_only = https_flag;
+          f.order = order_str;
+          f.reverse = reverse_flag;
           f.limit = page_size;
           f.offset = clamped_offset;
           auto res = directory::search_stations(f, mirror, stop);
@@ -912,6 +934,10 @@ class IosBridge {
     explore_country_.clear();
     explore_country_code_.clear();
     explore_language_.clear();
+    explore_codec_.clear();
+    explore_bitrate_min_ = 0;
+    explore_https_only_ = false;
+    explore_order_ = by_votes ? "votes" : "clickcount";
     directory_offset_ = 0;
     directory_has_more_ = false;
     directory_loading_ = true;
@@ -1041,6 +1067,7 @@ class IosBridge {
     obj.emplace("codec", knot::value(st.codec));
     obj.emplace("bitrate", knot::value(st.bitrate));
     obj.emplace("votes", knot::value(st.votes));
+    obj.emplace("click_count", knot::value(st.click_count));
     obj.emplace("is_custom", knot::value(st.is_custom));
     return knot::value(std::move(obj));
   }
@@ -1863,6 +1890,10 @@ class IosBridge {
   std::string explore_country_;
   std::string explore_country_code_;
   std::string explore_language_;
+  std::string explore_codec_;
+  std::int32_t explore_bitrate_min_ = 0;
+  bool explore_https_only_ = false;
+  std::string explore_order_ = "votes";
   bool directory_has_more_ = false;
   std::int32_t directory_offset_ = 0;
 
@@ -2024,6 +2055,14 @@ void pradio_ios_search_directory_ex(const char* query, const char* tag, const ch
                                     int limit, int append) {
   bridge().search_directory_ex(query, tag, country, country_code, language, offset, limit,
                                append);
+}
+
+void pradio_ios_search_directory_v2(const char* query, const char* tag, const char* country,
+                                    const char* country_code, const char* language,
+                                    const char* codec, int bitrate_min, int https_only,
+                                    const char* order, int offset, int limit, int append) {
+  bridge().search_directory_v2(query, tag, country, country_code, language, codec,
+                               bitrate_min, https_only, order, offset, limit, append);
 }
 
 void pradio_ios_refresh_catalog(void) {

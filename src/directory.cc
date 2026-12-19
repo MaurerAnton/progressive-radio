@@ -28,6 +28,9 @@ struct SearchFilter {
   std::string country_code;
   std::string language;
   std::string tag;
+  std::string codec;
+  std::int32_t bitrate_min = 0;
+  bool https_only = false;
   std::string order = "votes";
   std::int32_t limit = 40;
   std::int32_t offset = 0;
@@ -214,6 +217,15 @@ std::string build_search_url(std::string_view base_mirror, const SearchFilter& f
   }
   if (!filter.tag.empty()) {
     url += "&tag=" + net::url_encode(filter.tag) + "&tagExact=true";
+  }
+  if (!filter.codec.empty()) {
+    url += "&codec=" + net::url_encode(filter.codec);
+  }
+  if (filter.bitrate_min > 0) {
+    url += std::format("&bitrateMin={}", filter.bitrate_min);
+  }
+  if (filter.https_only) {
+    url += "&is_https=true";
   }
   if (!filter.order.empty()) {
     url += "&order=" + net::url_encode(filter.order);
@@ -500,7 +512,8 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
   const std::string country_lower = ascii_lower(trim_copy(filter.country));
   const std::string cc_lower = ascii_lower(trim_copy(filter.country_code));
   const std::string lang_lower = ascii_lower(trim_copy(filter.language));
-  const std::string tag_lower = ascii_lower(trim_copy(filter.tag));
+  const std::vector<std::string> required_tags = split_csv_lower(filter.tag);
+  const std::string codec_lower = ascii_lower(trim_copy(filter.codec));
 
   std::vector<Station> matched;
   matched.reserve(std::min<std::size_t>(catalog.size(), static_cast<std::size_t>(std::clamp<std::int32_t>(filter.limit, 1, 1000)) * 4u));
@@ -520,15 +533,35 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
         continue;
       }
     }
-    if (!tag_lower.empty()) {
-      bool has_tag = false;
-      for (const auto& t : st.tags) {
-        if (ascii_lower(t) == tag_lower) {
-          has_tag = true;
+    if (!required_tags.empty()) {
+      bool all_tags = true;
+      for (const auto& req_tag : required_tags) {
+        bool has_tag = false;
+        for (const auto& t : st.tags) {
+          if (ascii_lower(t) == req_tag) {
+            has_tag = true;
+            break;
+          }
+        }
+        if (!has_tag) {
+          all_tags = false;
           break;
         }
       }
-      if (!has_tag) {
+      if (!all_tags) {
+        continue;
+      }
+    }
+    if (!codec_lower.empty()) {
+      if (ascii_lower(st.codec) != codec_lower) {
+        continue;
+      }
+    }
+    if (filter.bitrate_min > 0 && st.bitrate < filter.bitrate_min) {
+      continue;
+    }
+    if (filter.https_only) {
+      if (ascii_lower(st.stream_url.substr(0, 8)) != "https://") {
         continue;
       }
     }
@@ -536,7 +569,10 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
       const std::string name_lower = ascii_lower(st.name);
       bool all_found = true;
       for (const auto& tok : query_tokens) {
-        if (name_lower.find(tok) == std::string::npos) {
+        if (name_lower.find(tok) == std::string::npos &&
+            ascii_lower(st.country).find(tok) == std::string::npos &&
+            ascii_lower(st.language).find(tok) == std::string::npos &&
+            ascii_lower(st.codec).find(tok) == std::string::npos) {
           all_found = false;
           break;
         }
@@ -548,11 +584,31 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
     matched.push_back(st);
   }
 
-  const bool by_name = (ascii_lower(filter.order) == "name");
-  if (by_name) {
+  const std::string order_lower = ascii_lower(trim_copy(filter.order));
+  if (order_lower == "name") {
     std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
       const int cmp = ascii_lower(a.name).compare(ascii_lower(b.name));
       return reverse ? cmp > 0 : cmp < 0;
+    });
+  } else if (order_lower == "bitrate") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      if (a.bitrate != b.bitrate) {
+        return reverse ? a.bitrate > b.bitrate : a.bitrate < b.bitrate;
+      }
+      if (a.votes != b.votes) {
+        return a.votes > b.votes;
+      }
+      return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "clickcount") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      if (a.click_count != b.click_count) {
+        return reverse ? a.click_count > b.click_count : a.click_count < b.click_count;
+      }
+      if (a.votes != b.votes) {
+        return a.votes > b.votes;
+      }
+      return ascii_lower(a.name) < ascii_lower(b.name);
     });
   } else {
     std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {

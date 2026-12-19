@@ -75,6 +75,12 @@ void pradio_ios_fetch_top_directory(int by_votes);
 void pradio_ios_search_directory_ex(const char* query, const char* tag, const char* country,
                                     const char* country_code, const char* language, int offset,
                                     int limit, int append);
+// Extended directory search with codec, minimum bitrate, HTTPS-only, and
+// sorting order ("votes", "clickcount", "name", "bitrate").
+void pradio_ios_search_directory_v2(const char* query, const char* tag, const char* country,
+                                    const char* country_code, const char* language,
+                                    const char* codec, int bitrate_min, int https_only,
+                                    const char* order, int offset, int limit, int append);
 void pradio_ios_refresh_catalog(void);
 void pradio_ios_load_directory_facets(void);
 

@@ -94,10 +94,18 @@ struct SearchDirectory {
   std::string country;
   std::string country_code;
   std::string language;
+  std::string codec;
+  std::int32_t bitrate_min = 0;
+  bool https_only = false;
   std::string order = "votes";
   std::int32_t offset = 0;
   std::int32_t limit = 40;
   bool append = false;
+};
+
+struct ToggleExploreFacet {
+  std::string section;
+  bool expanded = false;
 };
 
 struct RefreshCatalog {};
@@ -208,6 +216,7 @@ using Request = std::variant<
     req::RemoveStationFromFolder,
     req::AddCustomStation,
     req::SearchDirectory,
+    req::ToggleExploreFacet,
     req::RefreshCatalog,
     req::LoadDirectoryFacets,
     req::LoadTopVoted,

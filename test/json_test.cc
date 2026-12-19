@@ -382,6 +382,87 @@ PRADIO_TEST(json, parse_radio_browser_countries_and_facets) {
   EXPECT_FALSE(json::parse_radio_browser_facets("[broken").has_value());
 }
 
+PRADIO_TEST(json, parse_radio_browser_clickcount_and_bitrate_normalization) {
+  const std::string payload = R"([
+    {
+      "stationuuid": "uuid-normalized",
+      "name": "Normalized Bitrate Stream",
+      "url_resolved": "https://cdn.example/normalized.mp3",
+      "country": "Germany",
+      "countrycode": "DE",
+      "language": "german",
+      "tags": "ambient,chill",
+      "codec": "MP3",
+      "bitrate": 128000,
+      "votes": 510,
+      "clickcount": 4521
+    },
+    {
+      "stationuuid": "uuid-kbps",
+      "name": "Kbps Stream",
+      "url_resolved": "https://cdn.example/kbps.aac",
+      "country": "France",
+      "countrycode": "FR",
+      "language": "french",
+      "tags": "jazz",
+      "codec": "AAC",
+      "bitrate": 320,
+      "votes": 210,
+      "clickcount": 0
+    },
+    {
+      "stationuuid": "uuid-zero",
+      "name": "Zero Bitrate Stream",
+      "url_resolved": "https://cdn.example/zero.ogg",
+      "country": "Japan",
+      "countrycode": "JP",
+      "language": "japanese",
+      "tags": "rock",
+      "codec": "OGG",
+      "bitrate": 0,
+      "votes": 50
+    }
+  ])";
+
+  const auto stations = json::parse_radio_browser_stations(payload);
+  EXPECT_TRUE(stations.has_value());
+  if (!stations) return;
+  EXPECT_EQ(stations->size(), 3u);
+
+  // Bitrates above 10000 are interpreted as bps and normalized to kbps.
+  EXPECT_EQ((*stations)[0].bitrate, 128);
+  EXPECT_EQ((*stations)[0].click_count, 4521);
+  EXPECT_EQ((*stations)[1].bitrate, 320);
+  EXPECT_EQ((*stations)[1].click_count, 0);
+  EXPECT_EQ((*stations)[2].bitrate, 0);
+  EXPECT_EQ((*stations)[2].click_count, 0);
+}
+
+PRADIO_TEST(json, catalog_round_trip_click_count) {
+  Station st;
+  st.id = "uuid-clicks";
+  st.name = "Clicked Station";
+  st.stream_url = "https://stream.example/clicks.mp3";
+  st.homepage = "https://clicks.example";
+  st.favicon_url = "";
+  st.country = "Germany";
+  st.country_code = "DE";
+  st.language = "german";
+  st.tags = {"jazz", "chill"};
+  st.codec = "MP3";
+  st.bitrate = 128;
+  st.votes = 42;
+  st.click_count = 9876;
+  st.is_custom = false;
+
+  const std::string encoded = json::serialize_catalog({st}, 1700000000456LL);
+  const auto decoded = json::parse_catalog(encoded);
+  EXPECT_TRUE(decoded.has_value());
+  if (!decoded || decoded->size() != 1u) return;
+  EXPECT_EQ((*decoded)[0].click_count, 9876);
+  EXPECT_EQ((*decoded)[0], st);
+}
+
 PRADIO_TEST(json, catalog_round_trip) {
   std::vector<Station> input;
   Station first;

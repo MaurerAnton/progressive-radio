@@ -84,6 +84,26 @@ PRADIO_TEST(directory, search_url_exact_flags_and_ordering) {
   EXPECT_NE(clamped_url.find("offset=0"), std::string::npos);
 }
 
+PRADIO_TEST(directory, search_url_codec_bitrate_https) {
+  SearchFilter f;
+  f.codec = "AAC+";
+  f.bitrate_min = 128;
+  f.https_only = true;
+  f.order = "clickcount";
+
+  const std::string url = build_search_url("https://de1.api.radio-browser.info/", f);
+  EXPECT_NE(url.find("&codec=AAC%2B"), std::string::npos);
+  EXPECT_NE(url.find("&bitrateMin=128"), std::string::npos);
+  EXPECT_NE(url.find("&is_https=true"), std::string::npos);
+  EXPECT_NE(url.find("&order=clickcount"), std::string::npos);
+
+  SearchFilter defaults;
+  const std::string plain = build_search_url("https://de1.api.radio-browser.info", defaults);
+  EXPECT_EQ(plain.find("codec="), std::string::npos);
+  EXPECT_EQ(plain.find("bitrateMin="), std::string::npos);
+  EXPECT_EQ(plain.find("is_https="), std::string::npos);
+}
+
 PRADIO_TEST(directory, facet_url_builders) {
   EXPECT_EQ(build_countries_url("https://all.api.radio-browser.info/"),
             "https://all.api.radio-browser.info/json/countries?hidebroken=true");
@@ -206,6 +226,132 @@ PRADIO_TEST(directory, local_catalog_filter_and_pagination) {
             (std::vector<std::string>{"s6", "s4"}));
   page.offset = 100;
   EXPECT_TRUE(filter_catalog_local(catalog, page).empty());
+}
+
+PRADIO_TEST(directory, filter_catalog_codec_bitrate_https_sort_and_multitag) {
+  auto make_station = [](std::string id, std::string name, std::string country,
+                         std::string country_code, std::string language,
+                         std::vector<std::string> tags, std::string codec,
+                         std::int32_t bitrate, std::int32_t votes,
+                         std::int32_t click_count, std::string stream_url) {
+    Station st;
+    st.id = std::move(id);
+    st.name = std::move(name);
+    st.stream_url = std::move(stream_url);
+    st.country = std::move(country);
+    st.country_code = std::move(country_code);
+    st.language = std::move(language);
+    st.tags = std::move(tags);
+    st.codec = std::move(codec);
+    st.bitrate = bitrate;
+    st.votes = votes;
+    st.click_count = click_count;
+    return st;
+  };
+
+  const std::vector<Station> catalog = {
+      make_station("c1", "Alpha Jazz", "Germany", "DE", "german",
+                   {"jazz", "chill"}, "MP3", 128, 100, 500,
+                   "https://stream.example/c1"),
+      make_station("c2", "Beta Pulse", "France", "FR", "french",
+                   {"jazz", "electronic"}, "AAC", 256, 200, 900,
+                   "http://stream.example/c2"),
+      make_station("c3", "Gamma Quiet", "United States", "US", "english",
+                   {"ambient", "chill"}, "OGG", 64, 300, 100,
+                   "https://stream.example/c3"),
+      make_station("c4", "Delta Lounge", "Japan", "JP", "japanese",
+                   {"jazz", "chill"}, "AAC+", 192, 150, 700,
+                   "https://stream.example/c4"),
+      make_station("c5", "Epsilon Wave", "Germany", "DE", "german,english",
+                   {"chill"}, "mp3", 96, 120, 650,
+                   "https://stream.example/c5"),
+  };
+
+  auto ids = [](const std::vector<Station>& stations) {
+    std::vector<std::string> out;
+    out.reserve(stations.size());
+    for (const auto& st : stations) {
+      out.push_back(st.id);
+    }
+    return out;
+  };
+
+  // Codec is an exact case-insensitive match ("AAC" does not match "AAC+").
+  SearchFilter codec_mp3;
+  codec_mp3.codec = "mp3";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, codec_mp3)),
+            (std::vector<std::string>{"c5", "c1"}));
+  SearchFilter codec_aac;
+  codec_aac.codec = "AAC";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, codec_aac)),
+            (std::vector<std::string>{"c2"}));
+  SearchFilter codec_aac_plus;
+  codec_aac_plus.codec = "aac+";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, codec_aac_plus)),
+            (std::vector<std::string>{"c4"}));
+
+  // Minimum bitrate excludes stations below the threshold.
+  SearchFilter bitrate_128;
+  bitrate_128.bitrate_min = 128;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, bitrate_128)),
+            (std::vector<std::string>{"c2", "c4", "c1"}));
+  SearchFilter bitrate_200;
+  bitrate_200.bitrate_min = 200;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, bitrate_200)),
+            (std::vector<std::string>{"c2"}));
+
+  // HTTPS-only excludes plain http:// stream URLs.
+  SearchFilter https_only;
+  https_only.https_only = true;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, https_only)),
+            (std::vector<std::string>{"c3", "c4", "c5", "c1"}));
+
+  // Comma-separated tags use AND matching across all requested tags.
+  SearchFilter multi_tag;
+  multi_tag.tag = "JAZZ , chill";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, multi_tag)),
+            (std::vector<std::string>{"c4", "c1"}));
+  SearchFilter no_shared_tags;
+  no_shared_tags.tag = "jazz,ambient";
+  EXPECT_TRUE(filter_catalog_local(catalog, no_shared_tags).empty());
+
+  // Bitrate sorting descending and ascending.
+  SearchFilter by_bitrate;
+  by_bitrate.order = "bitrate";
+  by_bitrate.reverse = true;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, by_bitrate)),
+            (std::vector<std::string>{"c2", "c4", "c1", "c5", "c3"}));
+  by_bitrate.reverse = false;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, by_bitrate)),
+            (std::vector<std::string>{"c3", "c5", "c1", "c4", "c2"}));
+
+  // Click count sorting descending and ascending.
+  SearchFilter by_clicks;
+  by_clicks.order = "clickcount";
+  by_clicks.reverse = true;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, by_clicks)),
+            (std::vector<std::string>{"c2", "c4", "c5", "c1", "c3"}));
+  by_clicks.reverse = false;
+  EXPECT_EQ(ids(filter_catalog_local(catalog, by_clicks)),
+            (std::vector<std::string>{"c3", "c1", "c5", "c4", "c2"}));
+
+  // Free-text query also matches country, language, and codec when absent from name.
+  SearchFilter query_country;
+  query_country.query = "germany";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, query_country)),
+            (std::vector<std::string>{"c5", "c1"}));
+  SearchFilter query_language;
+  query_language.query = "japanese";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, query_language)),
+            (std::vector<std::string>{"c4"}));
+  SearchFilter query_codec;
+  query_codec.query = "ogg";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, query_codec)),
+            (std::vector<std::string>{"c3"}));
+  SearchFilter query_codec_mp3;
+  query_codec_mp3.query = "mp3";
+  EXPECT_EQ(ids(filter_catalog_local(catalog, query_codec_mp3)),
+            (std::vector<std::string>{"c5", "c1"}));
 }
 
 PRADIO_TEST(directory, default_catalog_cache_path_ends_with_expected_filename) {

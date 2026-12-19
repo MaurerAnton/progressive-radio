@@ -70,6 +70,13 @@ struct ViewState {
   std::string explore_country;
   std::string explore_language;
   std::string explore_country_code;
+  std::string explore_codec;
+  std::int32_t explore_bitrate_min = 0;
+  bool explore_https_only = false;
+  std::string explore_order = "votes";
+  bool explore_expand_countries = false;
+  bool explore_expand_languages = false;
+  bool explore_expand_tags = false;
   std::string active_explore_filter = "topvote";
   bool directory_loading = false;
   std::string directory_error;
