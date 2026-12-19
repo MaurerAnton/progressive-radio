@@ -228,6 +228,7 @@ jobs:
             -framework MediaPlayer \
             -framework QuartzCore \
             -framework CoreGraphics \
+            -framework CoreFoundation \
             -framework Security \
             -lz
 
