@@ -447,7 +447,7 @@ std::optional<std::vector<Station>> load_cached_catalog(const std::filesystem::p
   if (!parsed || parsed->empty()) {
     return std::nullopt;
   }
-  return parsed;
+  return std::move(*parsed);
 }
 
 std::expected<std::int64_t, std::string> save_cached_catalog(
