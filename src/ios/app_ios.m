@@ -453,11 +453,18 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, assign) NSInteger sleepRemainingSec;
 @property(nonatomic, assign) CFTimeInterval lastExternalVolumeChangeTime;
 @property(nonatomic, assign) float lastAppliedSystemVolume;
+@property(nonatomic, assign) BOOL volumeKvoActive;
 @end
 
 @implementation PRNowPlayingViewController
 
 - (void)dealloc {
+  if (self.volumeKvoActive) {
+    @try {
+      [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"];
+    } @catch (__unused NSException *e) {
+    }
+  }
   [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -499,9 +506,16 @@ static UIView *PRMakeCardView(void) {
   }
 }
 
-- (void)onExternalVolumeDidChange:(NSNotification *)notification {
-  (void)notification;
-  [self handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+  (void)object;
+  (void)change;
+  (void)context;
+  if ([keyPath isEqualToString:@"outputVolume"]) {
+    [self handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+  }
 }
 
 - (void)viewDidLoad {
@@ -509,10 +523,13 @@ static UIView *PRMakeCardView(void) {
   self.title = @"Now Playing";
   self.view.backgroundColor = PRGroupedBackgroundColor();
   self.lastAppliedSystemVolume = -1.0f;
-  [[NSNotificationCenter defaultCenter] addObserver:self
-                                           selector:@selector(onExternalVolumeDidChange:)
-                                               name:AVAudioSessionOutputVolumeDidChangeNotification
-                                             object:nil];
+  if (!self.volumeKvoActive) {
+    [[AVAudioSession sharedInstance] addObserver:self
+                                      forKeyPath:@"outputVolume"
+                                         options:NSKeyValueObservingOptionNew
+                                         context:NULL];
+    self.volumeKvoActive = YES;
+  }
 
   self.scrollView = [[UIScrollView alloc] init];
   self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3876,6 +3893,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 @property(nonatomic, strong) NSTimer *tickTimer;
 @property(nonatomic, assign) BOOL wasPlayingBeforeInterruption;
 @property(nonatomic, copy) NSString *lastNowPlayingSignature;
+@property(nonatomic, assign) BOOL volumeKvoActive;
 @end
 
 @implementation AppDelegate
@@ -4045,15 +4063,25 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
          selector:@selector(onRouteChange:)
              name:AVAudioSessionRouteChangeNotification
            object:nil];
-  [nc addObserver:self
-         selector:@selector(onOutputVolumeDidChange:)
-             name:AVAudioSessionOutputVolumeDidChangeNotification
-           object:nil];
+  if (!self.volumeKvoActive) {
+    [[AVAudioSession sharedInstance] addObserver:self
+                                      forKeyPath:@"outputVolume"
+                                         options:NSKeyValueObservingOptionNew
+                                         context:NULL];
+    self.volumeKvoActive = YES;
+  }
 }
 
-- (void)onOutputVolumeDidChange:(NSNotification *)notification {
-  (void)notification;
-  [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+  (void)object;
+  (void)change;
+  (void)context;
+  if ([keyPath isEqualToString:@"outputVolume"]) {
+    [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+  }
 }
 
 - (void)onInterruption:(NSNotification *)notification {
@@ -4213,6 +4241,13 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
 - (void)applicationWillTerminate:(UIApplication *)application {
   (void)application;
+  if (self.volumeKvoActive) {
+    @try {
+      [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"];
+    } @catch (__unused NSException *e) {
+    }
+    self.volumeKvoActive = NO;
+  }
   [self.tickTimer invalidate];
   [self.audioEngine stop];
   pradio_ios_shutdown();
