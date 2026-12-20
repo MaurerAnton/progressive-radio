@@ -23,6 +23,9 @@ struct ToggleMute {};
 struct SetVolume {
   double volume = 0.85;
 };
+struct AdjustVolume {
+  double delta = 0.05;
+};
 struct SetVolumeMode {
   VolumeControlMode mode = VolumeControlMode::system;
 };
@@ -33,6 +36,12 @@ struct ToggleFolderForm {
 struct ToggleCustomSleepForm {
   bool show = false;
 };
+struct AdjustSleepDraft {
+  std::int32_t delta_hours = 0;
+  std::int32_t delta_minutes = 0;
+};
+struct ConfirmCustomSleepTimer {};
+struct CancelCustomSleepTimer {};
 struct SetCustomSleepTimer {
   std::string minutes_text;
 };
@@ -196,9 +205,13 @@ using Request = std::variant<
     req::StopPlayback,
     req::ToggleMute,
     req::SetVolume,
+    req::AdjustVolume,
     req::SetVolumeMode,
     req::ToggleFolderForm,
     req::ToggleCustomSleepForm,
+    req::AdjustSleepDraft,
+    req::ConfirmCustomSleepTimer,
+    req::CancelCustomSleepTimer,
     req::SetCustomSleepTimer,
     req::AdjustSleepTimer,
     req::IdentifyCurrentTrack,

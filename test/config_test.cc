@@ -18,6 +18,7 @@ PRADIO_TEST(config, default_settings_baseline) {
   EXPECT_NEAR(defaults.audio.volume, 0.85, 1e-6);
   EXPECT_EQ(defaults.audio.muted, false);
   EXPECT_EQ(defaults.audio.volume_mode, VolumeControlMode::system);
+  EXPECT_EQ(defaults.audio.sleep_timer_minutes, 0);
   EXPECT_EQ(defaults.audio.buffer_ms, 450);
   EXPECT_EQ(defaults.audio.background_playback, true);
   EXPECT_EQ(defaults.audio.keep_screen_on, false);
@@ -98,6 +99,41 @@ PRADIO_TEST(config, starter_library_expanded_and_balanced) {
   EXPECT_TRUE(favorite_countries.contains("Germany"));
   EXPECT_TRUE(favorite_countries.contains("Japan"));
   EXPECT_TRUE(favorite_countries.contains("United States"));
+}
+
+PRADIO_TEST(config, sleep_timer_settings_clamp_and_default) {
+  // Default sleep timer is off (0) and defaults volume mode to system.
+  const AppSettings defaults = config::default_settings();
+  EXPECT_EQ(defaults.audio.sleep_timer_minutes, 0);
+  EXPECT_EQ(defaults.audio.volume_mode, VolumeControlMode::system);
+
+  // Valid alarm-clock durations round-trip through settings JSON.
+  for (const std::int32_t mins : {0, 15, 45, 330, 690, 720}) {
+    AppSettings s = defaults;
+    s.audio.sleep_timer_minutes = mins;
+    s.audio.volume_mode = VolumeControlMode::app;
+    const std::string encoded = json::serialize_settings(s);
+    const auto parsed = json::parse_settings(encoded);
+    EXPECT_TRUE(parsed.has_value());
+    if (parsed) {
+      EXPECT_EQ(parsed->audio.sleep_timer_minutes, mins);
+      EXPECT_EQ(parsed->audio.volume_mode, VolumeControlMode::app);
+    }
+  }
+
+  // Negative sleep_timer_minutes clamps to 0; absent field defaults to 0.
+  const auto negative = json::parse_settings(R"({"audio":{"sleep_timer_minutes":-30}})");
+  EXPECT_TRUE(negative.has_value());
+  if (negative) {
+    EXPECT_EQ(negative->audio.sleep_timer_minutes, 0);
+  }
+
+  const auto absent = json::parse_settings(R"({"audio":{"volume":0.75}})");
+  EXPECT_TRUE(absent.has_value());
+  if (absent) {
+    EXPECT_EQ(absent->audio.sleep_timer_minutes, 0);
+    EXPECT_EQ(absent->audio.volume_mode, VolumeControlMode::system);
+  }
 }
 
 PRADIO_TEST(config, starter_library_json_round_trip) {

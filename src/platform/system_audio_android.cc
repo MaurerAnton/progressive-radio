@@ -1009,7 +1009,8 @@ void set_system_media_volume(double fraction) noexcept {
       std::lround(clamped * static_cast<double>(max_volume)),
       0L, static_cast<long>(max_volume)));
   // Keep flags 0 (never FLAG_SHOW_UI) so adjusting the in-app slider does not
-  // pop up Android's system volume HUD over the slider.
+  // pop up Android's system volume HUD over the slider. Coarse hardware stream
+  // steps are compensated smoothly by the engine's software trim gain.
   env->CallVoidMethod(audio_manager, set_vol, kStreamMusic, target, 0);
   clear_exception(env);
 }

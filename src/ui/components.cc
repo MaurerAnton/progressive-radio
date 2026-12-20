@@ -46,6 +46,9 @@ struct ViewState {
   bool show_new_folder_form = false;
   bool show_add_station_form = false;
   bool show_custom_sleep_form = false;
+  bool show_custom_sleep_dialog = false;
+  std::int32_t sleep_draft_hours = 0;
+  std::int32_t sleep_draft_minutes = 30;
   bool keyboard_open = false;
 
   bool audio_id_in_flight = false;
@@ -96,7 +99,7 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.3.0";
+  std::string app_version = "0.4.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
@@ -432,6 +435,186 @@ private:
   double last_sent_ = -1.0;
   bool dragging_ = false;
   theme::Paints paints_;
+};
+
+class ToggleSwitch : public skiff::scene::Node {
+public:
+  ToggleSwitch(app::RequestQueue* queue,
+               app::Request action,
+               bool on,
+               const theme::Paints& p)
+      : queue_(queue), action_(std::move(action)), on_(on), paints_(p) {
+    skiff::scene::Spec spec;
+    spec.width = 46.0f;
+    spec.height = 26.0f;
+    this->apply(spec);
+    fState.setCursor(skiff::scene::cursor::hand{});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+
+  void drawSelf(skia::SkCanvas* canvas, float alpha) {
+    if (canvas == nullptr) return;
+    const skia::SkRect& b = fState.fBounds;
+    if (b.width() <= 1.0f || b.height() <= 1.0f) return;
+    const float eff_alpha = alpha * fState.fAlpha;
+    const float radius = b.height() * 0.5f;
+    skia::SkPaint track;
+    track.setAntiAlias(true);
+    const skia::SkColor track_colour = on_ ? paints_.accent : paints_.divider;
+    track.setColor(track_colour);
+    track.setAlphaf(((static_cast<float>((track_colour >> 24) & 0xFFu)) / 255.0f) * eff_alpha);
+    canvas->drawRRect(skia::SkRRect::MakeRectXY(b, radius, radius), track);
+    const float thumb_radius = radius - 3.0f;
+    const float thumb_x = on_ ? (b.fRight - radius) : (b.fLeft + radius);
+    const float thumb_y = b.centerY();
+    skia::SkPaint thumb;
+    thumb.setAntiAlias(true);
+    const skia::SkColor thumb_colour = on_ ? paints_.on_accent : paints_.card_bg;
+    thumb.setColor(thumb_colour);
+    thumb.setAlphaf(((static_cast<float>((thumb_colour >> 24) & 0xFFu)) / 255.0f) * eff_alpha);
+    canvas->drawCircle(thumb_x, thumb_y, thumb_radius, thumb);
+  }
+
+  [[nodiscard]] bool onClick(float x, float y) {
+    if (!fState.fBounds.contains(x, y)) return false;
+    if (queue_ != nullptr) queue_->push(action_);
+    return true;
+  }
+
+private:
+  app::RequestQueue* queue_ = nullptr;
+  app::Request action_;
+  bool on_ = false;
+  theme::Paints paints_;
+};
+
+class ToggleRow : public skiff::nodes::Stack {
+public:
+  ToggleRow(app::RequestQueue* queue,
+            const std::string& label,
+            app::Request action,
+            bool on,
+            const theme::Paints& p)
+      : label_(label, metrics::kFontLabel, p.text_primary, true, true),
+        toggle_(queue, std::move(action), on, p) {
+    this->setHorizontal();
+    this->setGap(12.0f);
+    fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec label_spec;
+    label_spec.grow = skiff::scene::axes::kX;
+    label_spec.autoSize = skiff::scene::axes::kY;
+    label_.apply(label_spec);
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.height = 44.0f;
+    spec.padding = {0.0f, 6.0f, 0.0f, 6.0f};
+    this->apply(spec);
+  }
+
+  void forEachChild(auto&& f) {
+    f(label_);
+    f(toggle_);
+  }
+
+private:
+  TextLabel label_;
+  ToggleSwitch toggle_;
+};
+
+class SegmentButton : public skiff::nodes::Stack {
+public:
+  SegmentButton(app::RequestQueue* queue,
+                app::Request action,
+                const std::string& label,
+                bool selected,
+                const theme::Paints& p)
+      : queue_(queue),
+        action_(std::move(action)),
+        label_(std::move(label), metrics::kFontCaption, selected ? p.on_accent : p.text_primary, true, true) {
+    this->setHorizontal();
+    this->setGap(4.0f);
+    fStack.crossAlign = skiff::scene::align::kMiddle;
+    fStack.justify = skiff::scene::justify::middle{};
+    skiff::scene::Spec spec;
+    spec.grow = skiff::scene::axes::kX;
+    spec.height = 38.0f;
+    spec.background = selected ? p.accent : p.button_bg;
+    spec.border = skiff::scene::Border{selected ? p.accent_hover : p.divider, 1.0f};
+    spec.cornerRadius = metrics::kChipRadius;
+    this->apply(spec);
+    fState.setCursor(skiff::scene::cursor::hand{});
+  }
+
+  void forEachChild(auto&& f) { f(label_); }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+
+  [[nodiscard]] bool onClick(float x, float y) {
+    if (!fState.fBounds.contains(x, y)) return false;
+    if (queue_ != nullptr) queue_->push(action_);
+    return true;
+  }
+
+private:
+  app::RequestQueue* queue_ = nullptr;
+  app::Request action_;
+  TextLabel label_;
+};
+
+class OptionGroup : public skiff::nodes::Stack {
+public:
+  OptionGroup(const std::string& title,
+              const theme::Paints& p,
+              float columns = 2.0f)
+      : title_(title, metrics::kFontCaption, p.text_secondary, true, false),
+        columns_(columns) {
+    this->setGap(6.0f);
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    this->apply(spec);
+  }
+
+  void add_option(app::RequestQueue* queue,
+                  app::Request action,
+                  const std::string& label,
+                  bool selected,
+                  const theme::Paints& p) {
+    const std::size_t per_row = static_cast<std::size_t>(std::max(1.0f, columns_));
+    if (row_map_.empty() || row_map_.back().size() >= per_row) {
+      rows_.emplace_back();
+      rows_.back().setHorizontal();
+      rows_.back().setGap(6.0f);
+      skiff::scene::Spec rs;
+      rs.fillX = true;
+      rs.autoSize = skiff::scene::axes::kY;
+      rows_.back().apply(rs);
+      row_map_.emplace_back();
+    }
+    options_.emplace_back(queue, std::move(action), label, selected, p);
+    row_map_.back().push_back(&options_.back());
+    rows_.back().items = row_map_.back();
+  }
+
+  void forEachChild(auto&& f) {
+    f(title_);
+    for (auto& r : rows_) f(r);
+  }
+
+private:
+  struct SegmentRow : public skiff::nodes::Stack {
+    std::vector<SegmentButton*> items;
+    void forEachChild(auto&& f) {
+      for (auto* it : items) f(*it);
+    }
+  };
+  TextLabel title_;
+  float columns_ = 2.0f;
+  std::vector<SegmentRow> rows_;
+  std::vector<std::vector<SegmentButton*>> row_map_;
+  std::deque<SegmentButton> options_;
 };
 
 class SpectrumVisualizer : public skiff::nodes::Stack {

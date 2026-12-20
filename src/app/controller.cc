@@ -118,7 +118,7 @@ public:
     if (state_.system_volume_supported &&
         state_.settings.audio.volume_mode == VolumeControlMode::system &&
         state_.active_tab == NavTab::now_playing) {
-      return 350.0;
+      return 80.0;
     }
     if (sleep_deadline_ms_ > 0 || playing) {
       return 1000.0;
@@ -350,6 +350,33 @@ private:
     engine_.set_volume(static_cast<float>(compute_engine_gain()));
   }
 
+  void apply_volume_set(double vol, std::int64_t now_ms) {
+    const double clamped = std::clamp(vol, 0.0, 1.0);
+    state_.settings.audio.volume = clamped;
+    state_.settings.audio.muted = false;
+    engine_.set_muted(false);
+    last_volume_request_ms_ = now_ms;
+    if (state_.system_volume_supported &&
+        state_.settings.audio.volume_mode == VolumeControlMode::system) {
+      // Keep clamped as the smooth software target; coarse Android hardware
+      // steps are bridged by the engine trim gain (clamped / hw).
+      state_.system_volume = clamped;
+      platform::set_system_media_volume(clamped);
+      last_hw_volume_ = platform::get_system_media_volume();
+      apply_engine_volume();
+    } else {
+      engine_.set_volume(static_cast<float>(clamped));
+    }
+    settings_save_due_ms_ = now_ms + 400;
+    if (state_.active_tab == NavTab::now_playing && !window_.is_volume_dragging()) {
+      window_.update_volume(effective_volume_value(),
+                            state_.paints,
+                            build_volume_sleep_summary());
+    } else {
+      dirty_ = true;
+    }
+  }
+
   void sync_background_service(bool active) {
     const bool enable = active && state_.settings.audio.background_playback;
     const std::string station =
@@ -466,6 +493,9 @@ private:
   void apply_sleep_minutes(std::int32_t minutes, std::int64_t now_ms) {
     const std::int32_t clamped = std::clamp<std::int32_t>(minutes, 0, 720);
     state_.settings.audio.sleep_timer_minutes = clamped;
+    state_.show_custom_sleep_dialog = false;
+    state_.show_custom_sleep_form = false;
+    clear_focus_requested_ = true;
     if (clamped <= 0) {
       sleep_deadline_ms_ = 0;
       state_.sleep_remaining_sec = 0;
@@ -512,33 +542,12 @@ private:
                 dirty_ = true;
               },
               [&](const req::SetVolume& m) {
-                const double vol = std::clamp(m.volume, 0.0, 1.0);
-                state_.settings.audio.volume = vol;
-                state_.settings.audio.muted = false;
-                engine_.set_muted(false);
-                last_volume_request_ms_ = now_ms;
-                if (state_.system_volume_supported &&
-                    state_.settings.audio.volume_mode == VolumeControlMode::system) {
-                  state_.system_volume = vol;
-                  platform::set_system_media_volume(vol);
-                  double hw = platform::get_system_media_volume();
-                  if (vol > 0.001 && hw < vol - 0.0005 && vol < 0.999) {
-                    platform::set_system_media_volume(std::min(1.0, vol + 0.04));
-                    hw = platform::get_system_media_volume();
-                  }
-                  last_hw_volume_ = hw;
-                  apply_engine_volume();
-                } else {
-                  engine_.set_volume(static_cast<float>(vol));
-                }
-                settings_save_due_ms_ = now_ms + 400;
-                if (state_.active_tab == NavTab::now_playing) {
-                  window_.update_volume(effective_volume_value(),
-                                        state_.paints,
-                                        build_volume_sleep_summary());
-                } else {
-                  dirty_ = true;
-                }
+                apply_volume_set(m.volume, now_ms);
+              },
+              [&](const req::AdjustVolume& m) {
+                const double cur = effective_volume_value();
+                const double next = std::clamp(cur + m.delta, 0.0, 1.0);
+                apply_volume_set(next, now_ms);
               },
               [&](const req::SetVolumeMode& m) {
                 state_.settings.audio.volume_mode = m.mode;
@@ -561,10 +570,50 @@ private:
                 dirty_ = true;
               },
               [&](const req::ToggleCustomSleepForm& m) {
-                state_.show_custom_sleep_form = m.show;
-                if (!m.show) {
+                state_.show_custom_sleep_form = false;
+                if (m.show) {
+                  state_.show_custom_sleep_dialog = true;
+                  if (state_.sleep_remaining_sec > 0) {
+                    const std::int32_t total_mins =
+                        (state_.sleep_remaining_sec + 59) / 60;
+                    const std::int32_t rounded_mins =
+                        ((total_mins + 2) / 5) * 5;
+                    state_.sleep_draft_hours =
+                        std::clamp<std::int32_t>(rounded_mins / 60, 0, 12);
+                    state_.sleep_draft_minutes =
+                        std::clamp<std::int32_t>((rounded_mins % 60) / 5 * 5, 0, 55);
+                  } else {
+                    state_.sleep_draft_hours = 0;
+                    state_.sleep_draft_minutes = 30;
+                  }
+                } else {
+                  state_.show_custom_sleep_dialog = false;
                   clear_focus_requested_ = true;
                 }
+                dirty_ = true;
+              },
+              [&](const req::AdjustSleepDraft& m) {
+                state_.sleep_draft_hours =
+                    std::clamp<std::int32_t>(state_.sleep_draft_hours + m.delta_hours, 0, 12);
+                std::int32_t mins = state_.sleep_draft_minutes + m.delta_minutes;
+                mins %= 60;
+                if (mins < 0) mins += 60;
+                state_.sleep_draft_minutes = (mins / 5) * 5;
+                dirty_ = true;
+              },
+              [&](const req::ConfirmCustomSleepTimer&) {
+                const std::int32_t mins =
+                    std::clamp<std::int32_t>(state_.sleep_draft_hours, 0, 12) * 60 +
+                    std::clamp<std::int32_t>(state_.sleep_draft_minutes, 0, 55);
+                state_.show_custom_sleep_dialog = false;
+                state_.show_custom_sleep_form = false;
+                clear_focus_requested_ = true;
+                apply_sleep_minutes(mins, now_ms);
+              },
+              [&](const req::CancelCustomSleepTimer&) {
+                state_.show_custom_sleep_dialog = false;
+                state_.show_custom_sleep_form = false;
+                clear_focus_requested_ = true;
                 dirty_ = true;
               },
               [&](const req::SetCustomSleepTimer& m) {
@@ -577,6 +626,7 @@ private:
                   show_toast("Enter sleep timer minutes between 0 and 720");
                   return;
                 }
+                state_.show_custom_sleep_dialog = false;
                 state_.show_custom_sleep_form = false;
                 clear_focus_requested_ = true;
                 apply_sleep_minutes(mins, now_ms);
@@ -630,6 +680,7 @@ private:
                   state_.show_new_folder_form = false;
                   state_.show_add_station_form = false;
                   state_.show_custom_sleep_form = false;
+                  state_.show_custom_sleep_dialog = false;
                 }
                 state_.active_tab = m.tab;
                 if (m.tab == NavTab::explore) {
@@ -1773,8 +1824,8 @@ private:
     if (state_.system_volume_supported &&
         state_.settings.audio.volume_mode == VolumeControlMode::system &&
         !window_.is_volume_dragging() &&
-        (now_ms - last_volume_request_ms_) >= 600 &&
-        (now_ms - last_sys_vol_poll_ms_) >= 350) {
+        (now_ms - last_volume_request_ms_) >= 90 &&
+        (now_ms - last_sys_vol_poll_ms_) >= 80) {
       last_sys_vol_poll_ms_ = now_ms;
       const double cur = platform::get_system_media_volume();
       if (std::fabs(cur - last_hw_volume_) > 0.015) {

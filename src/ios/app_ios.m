@@ -151,6 +151,273 @@ static UIView *PRMakeCardView(void) {
 }
 @end
 
+#pragma mark - Sleep Timer Picker View Controller
+
+@interface PRSleepTimerPickerViewController
+    : UIViewController <UIPickerViewDataSource, UIPickerViewDelegate>
+@property(nonatomic, assign) NSInteger initialRemainingSec;
+@property(nonatomic, assign) NSInteger selectedHours;
+@property(nonatomic, assign) NSInteger selectedMinutes;
+@property(nonatomic, strong) UILabel *readoutLabel;
+@property(nonatomic, strong) UIPickerView *pickerView;
+@property(nonatomic, copy) NSArray<UIButton *> *presetButtons;
+@property(nonatomic, copy) NSArray<NSNumber *> *presetMinutes;
+- (instancetype)initWithInitialRemainingSec:(NSInteger)remainingSec;
+@end
+
+@implementation PRSleepTimerPickerViewController
+
+- (instancetype)initWithInitialRemainingSec:(NSInteger)remainingSec {
+  self = [super initWithNibName:nil bundle:nil];
+  if (self) {
+    _initialRemainingSec = MAX(0, remainingSec);
+    if ([[UIDevice currentDevice] userInterfaceIdiom] == UIUserInterfaceIdiomPad) {
+      self.modalPresentationStyle = UIModalPresentationFormSheet;
+    } else {
+      self.modalPresentationStyle = UIModalPresentationPageSheet;
+    }
+    self.preferredContentSize = CGSizeMake(420.0, 490.0);
+
+    NSInteger totalMinutes = 30;
+    if (_initialRemainingSec > 0) {
+      // Round the live remaining duration to the nearest 5-minute step.
+      totalMinutes = ((_initialRemainingSec + 150) / 300) * 5;
+      if (totalMinutes < 5) {
+        totalMinutes = 5;
+      }
+    }
+    if (totalMinutes > 12 * 60 + 55) {
+      totalMinutes = 12 * 60 + 55;
+    }
+    _selectedHours = MIN((NSInteger)12, totalMinutes / 60);
+    _selectedMinutes = MIN((NSInteger)55, ((totalMinutes % 60) / 5) * 5);
+  }
+  return self;
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"Sleep Timer";
+  self.view.backgroundColor = PRGroupedBackgroundColor();
+
+  UIScrollView *scrollView = [[UIScrollView alloc] init];
+  scrollView.translatesAutoresizingMaskIntoConstraints = NO;
+  scrollView.alwaysBounceVertical = YES;
+  [self.view addSubview:scrollView];
+
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.alignment = UIStackViewAlignmentFill;
+  stack.spacing = 14.0;
+  [scrollView addSubview:stack];
+
+  UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
+    [scrollView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+    [scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+    [scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+    [stack.topAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.topAnchor constant:20.0],
+    [stack.bottomAnchor constraintEqualToAnchor:scrollView.contentLayoutGuide.bottomAnchor constant:-20.0],
+    [stack.leadingAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.leadingAnchor constant:20.0],
+    [stack.trailingAnchor constraintEqualToAnchor:scrollView.frameLayoutGuide.trailingAnchor constant:-20.0],
+  ]];
+
+  UILabel *titleLabel = PRMakeLabel([UIFont systemFontOfSize:22.0 weight:UIFontWeightBold],
+                                    [UIColor labelColor]);
+  titleLabel.text = @"Sleep Timer";
+  titleLabel.textAlignment = NSTextAlignmentCenter;
+
+  self.readoutLabel =
+      PRMakeLabel([UIFont monospacedDigitSystemFontOfSize:44.0 weight:UIFontWeightBold],
+                  PRAccentColor());
+  self.readoutLabel.textAlignment = NSTextAlignmentCenter;
+  self.readoutLabel.text = [NSString stringWithFormat:@"%02ld:%02ld",
+                                                     (long)self.selectedHours,
+                                                     (long)self.selectedMinutes];
+
+  UIView *pickerCard = [[UIView alloc] init];
+  pickerCard.translatesAutoresizingMaskIntoConstraints = NO;
+  pickerCard.backgroundColor = PRCardBackgroundColor();
+  pickerCard.layer.cornerRadius = 14.0;
+  pickerCard.layer.borderWidth = 1.0;
+  pickerCard.layer.borderColor = [UIColor separatorColor].CGColor;
+  pickerCard.clipsToBounds = YES;
+
+  self.pickerView = [[UIPickerView alloc] init];
+  self.pickerView.translatesAutoresizingMaskIntoConstraints = NO;
+  self.pickerView.backgroundColor = [UIColor clearColor];
+  self.pickerView.dataSource = self;
+  self.pickerView.delegate = self;
+  [pickerCard addSubview:self.pickerView];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [self.pickerView.topAnchor constraintEqualToAnchor:pickerCard.topAnchor],
+    [self.pickerView.bottomAnchor constraintEqualToAnchor:pickerCard.bottomAnchor],
+    [self.pickerView.leadingAnchor constraintEqualToAnchor:pickerCard.leadingAnchor],
+    [self.pickerView.trailingAnchor constraintEqualToAnchor:pickerCard.trailingAnchor],
+    [pickerCard.heightAnchor constraintEqualToConstant:216.0],
+  ]];
+
+  NSArray<NSString *> *presetTitles = @[ @"Off", @"15m", @"30m", @"45m", @"1h", @"2h" ];
+  self.presetMinutes = @[ @0, @15, @30, @45, @60, @120 ];
+
+  UIStackView *presetsRow = [[UIStackView alloc] init];
+  presetsRow.axis = UILayoutConstraintAxisHorizontal;
+  presetsRow.spacing = 6.0;
+  presetsRow.distribution = UIStackViewDistributionFillEqually;
+
+  NSMutableArray<UIButton *> *presets = [NSMutableArray array];
+  for (NSUInteger i = 0; i < presetTitles.count; i++) {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    [btn setTitle:presetTitles[i] forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    btn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.75;
+    btn.backgroundColor = [UIColor tertiarySystemFillColor];
+    btn.layer.cornerRadius = 10.0;
+    btn.tag = self.presetMinutes[i].integerValue;
+    [btn.heightAnchor constraintGreaterThanOrEqualToConstant:38.0].active = YES;
+    [btn addTarget:self
+                  action:@selector(onPresetTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [presets addObject:btn];
+    [presetsRow addArrangedSubview:btn];
+  }
+  self.presetButtons = [presets copy];
+
+  UIStackView *actionsRow = [[UIStackView alloc] init];
+  actionsRow.axis = UILayoutConstraintAxisHorizontal;
+  actionsRow.spacing = 12.0;
+  actionsRow.distribution = UIStackViewDistributionFillEqually;
+
+  UIButton *cancelBtn = PRMakePillButton(@"Cancel", [UIColor tertiarySystemFillColor],
+                                         [UIColor labelColor]);
+  [cancelBtn addTarget:self
+                 action:@selector(onCancelTapped)
+       forControlEvents:UIControlEventTouchUpInside];
+  [cancelBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+
+  UIButton *setBtn = PRMakePillButton(@"Set Timer", PRAccentColor(), [UIColor whiteColor]);
+  [setBtn addTarget:self
+                 action:@selector(onSetTimerTapped)
+       forControlEvents:UIControlEventTouchUpInside];
+  [setBtn.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
+
+  [actionsRow addArrangedSubview:cancelBtn];
+  [actionsRow addArrangedSubview:setBtn];
+
+  [stack addArrangedSubview:titleLabel];
+  [stack addArrangedSubview:self.readoutLabel];
+  [stack addArrangedSubview:pickerCard];
+  [stack addArrangedSubview:presetsRow];
+  [stack addArrangedSubview:actionsRow];
+
+  [self.pickerView selectRow:self.selectedHours inComponent:0 animated:NO];
+  [self.pickerView selectRow:self.selectedMinutes / 5 inComponent:1 animated:NO];
+  [self updateReadout];
+}
+
+- (void)updateReadout {
+  self.readoutLabel.text = [NSString stringWithFormat:@"%02ld:%02ld",
+                                                     (long)self.selectedHours,
+                                                     (long)self.selectedMinutes];
+  NSInteger totalMinutes = self.selectedHours * 60 + self.selectedMinutes;
+  for (NSUInteger i = 0; i < self.presetButtons.count; i++) {
+    UIButton *btn = self.presetButtons[i];
+    BOOL active = (self.presetMinutes[i].integerValue == totalMinutes);
+    btn.backgroundColor = active ? PRAccentColor() : [UIColor tertiarySystemFillColor];
+    [btn setTitleColor:(active ? [UIColor whiteColor] : [UIColor labelColor])
+              forState:UIControlStateNormal];
+  }
+}
+
+- (void)onPresetTapped:(UIButton *)sender {
+  int minutes = (int)sender.tag;
+  pradio_ios_set_sleep_timer_minutes(minutes);
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onCancelTapped {
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)onSetTimerTapped {
+  NSInteger hoursRow = [self.pickerView selectedRowInComponent:0];
+  NSInteger minutesRow = [self.pickerView selectedRowInComponent:1];
+  if (hoursRow < 0 || hoursRow > 12) {
+    hoursRow = self.selectedHours;
+  }
+  if (minutesRow < 0 || minutesRow > 11) {
+    minutesRow = self.selectedMinutes / 5;
+  }
+  int minutes = (int)(hoursRow * 60 + minutesRow * 5);
+  pradio_ios_set_sleep_timer_minutes(minutes);
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+#pragma mark UIPickerViewDataSource / UIPickerViewDelegate
+
+- (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pickerView {
+  (void)pickerView;
+  return 2;
+}
+
+- (NSInteger)pickerView:(UIPickerView *)pickerView numberOfRowsInComponent:(NSInteger)component {
+  (void)pickerView;
+  return component == 0 ? 13 : 12;
+}
+
+- (CGFloat)pickerView:(UIPickerView *)pickerView widthForComponent:(NSInteger)component {
+  (void)pickerView;
+  (void)component;
+  return 120.0;
+}
+
+- (NSString *)pickerView:(UIPickerView *)pickerView
+             titleForRow:(NSInteger)row
+            forComponent:(NSInteger)component {
+  (void)pickerView;
+  if (component == 0) {
+    return row == 1 ? @"1 hour" : [NSString stringWithFormat:@"%ld hours", (long)row];
+  }
+  return [NSString stringWithFormat:@"%02ld min", (long)(row * 5)];
+}
+
+- (NSAttributedString *)pickerView:(UIPickerView *)pickerView
+             attributedTitleForRow:(NSInteger)row
+                      forComponent:(NSInteger)component {
+  NSString *title =
+      [self pickerView:pickerView titleForRow:row forComponent:component] ?: @"";
+  NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+  style.alignment = NSTextAlignmentCenter;
+  return [[NSAttributedString alloc]
+      initWithString:title
+          attributes:@{
+            NSFontAttributeName :
+                [UIFont monospacedDigitSystemFontOfSize:19.0 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName : [UIColor labelColor],
+            NSParagraphStyleAttributeName : style,
+          }];
+}
+
+- (void)pickerView:(UIPickerView *)pickerView
+      didSelectRow:(NSInteger)row
+       inComponent:(NSInteger)component {
+  (void)pickerView;
+  if (component == 0) {
+    self.selectedHours = row;
+  } else {
+    self.selectedMinutes = row * 5;
+  }
+  [self updateReadout];
+}
+
+@end
+
 #pragma mark - Now Playing View Controller
 
 @interface PRNowPlayingViewController : PRStateViewController <UITextFieldDelegate>
@@ -183,14 +450,69 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, strong) UILabel *toastLabel;
 @property(nonatomic, copy) NSString *lastToast;
 @property(nonatomic, assign) BOOL sliderDragging;
+@property(nonatomic, assign) NSInteger sleepRemainingSec;
+@property(nonatomic, assign) CFTimeInterval lastExternalVolumeChangeTime;
+@property(nonatomic, assign) float lastAppliedSystemVolume;
 @end
 
 @implementation PRNowPlayingViewController
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)updateVolumeUI:(float)volume {
+  float clamped = MAX(0.0f, MIN(1.0f, volume));
+  self.volumeSlider.value = clamped;
+  NSInteger sleepSec = self.sleepRemainingSec;
+  NSString *sleepStr = sleepSec > 0
+                           ? [NSString stringWithFormat:@"%ldm %lds",
+                                                        (long)(sleepSec / 60),
+                                                        (long)(sleepSec % 60)]
+                           : @"Off";
+  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+                                                     (int)lround(clamped * 100.0), sleepStr];
+}
+
+- (void)handleSystemVolumeChange:(float)volume {
+  float clamped = MAX(0.0f, MIN(1.0f, volume));
+  __weak typeof(self) weakSelf = self;
+  void (^apply)(void) = ^{
+    __strong typeof(weakSelf) strongSelf = weakSelf;
+    if (!strongSelf) return;
+    strongSelf.lastExternalVolumeChangeTime = CACurrentMediaTime();
+    if (strongSelf.sliderDragging) {
+      return;
+    }
+    [strongSelf updateVolumeUI:clamped];
+    if (strongSelf.lastAppliedSystemVolume < 0.0f ||
+        fabs((double)clamped - (double)strongSelf.lastAppliedSystemVolume) > 0.001) {
+      strongSelf.lastAppliedSystemVolume = clamped;
+      // Synchronize in-app gain and state with hardware volume changes immediately.
+      pradio_ios_set_volume((double)clamped);
+    }
+  };
+  if ([NSThread isMainThread]) {
+    apply();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), apply);
+  }
+}
+
+- (void)onExternalVolumeDidChange:(NSNotification *)notification {
+  (void)notification;
+  [self handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+}
 
 - (void)viewDidLoad {
   [super viewDidLoad];
   self.title = @"Now Playing";
   self.view.backgroundColor = PRGroupedBackgroundColor();
+  self.lastAppliedSystemVolume = -1.0f;
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(onExternalVolumeDidChange:)
+                                               name:AVAudioSessionOutputVolumeDidChangeNotification
+                                             object:nil];
 
   self.scrollView = [[UIScrollView alloc] init];
   self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -703,16 +1025,26 @@ static UIView *PRMakeCardView(void) {
   NSInteger sleepSec = [state[@"sleep_remaining_sec"] isKindOfClass:[NSNumber class]]
                            ? [state[@"sleep_remaining_sec"] integerValue]
                            : 0;
+  self.sleepRemainingSec = sleepSec;
   NSString *sleepStr = sleepSec > 0
                            ? [NSString stringWithFormat:@"%ldm %lds",
                                                         (long)(sleepSec / 60),
                                                         (long)(sleepSec % 60)]
                            : @"Off";
+  float stateVolume = MAX(0.0f, MIN(1.0f, (float)volume));
+  float displayVolume = stateVolume;
+  if (self.sliderDragging) {
+    displayVolume = self.volumeSlider.value;
+  } else if (CACurrentMediaTime() - self.lastExternalVolumeChangeTime < 0.35 &&
+             fabs((double)stateVolume - (double)self.volumeSlider.value) > 0.005) {
+    // Avoid overwriting an immediate external hardware volume update with a
+    // slightly stale state snapshot from the 100 ms tick.
+    displayVolume = self.volumeSlider.value;
+  }
   self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
-                                                     (int)lround(volume * 100.0), sleepStr];
-
+                                                     (int)lround(displayVolume * 100.0), sleepStr];
   if (!self.sliderDragging) {
-    self.volumeSlider.value = (float)volume;
+    self.volumeSlider.value = displayVolume;
   }
 
   UIColor *activeSleepBg = [PRAccentColor() colorWithAlphaComponent:0.22];
@@ -784,12 +1116,23 @@ static UIView *PRMakeCardView(void) {
 }
 
 - (void)onVolumeTouchUp:(UISlider *)sender {
-  (void)sender;
   self.sliderDragging = NO;
+  self.lastAppliedSystemVolume = -1.0f;
+  pradio_ios_set_volume((double)sender.value);
+  [self updateVolumeUI:(float)sender.value];
 }
 
 - (void)onVolumeChanged:(UISlider *)sender {
   pradio_ios_set_volume((double)sender.value);
+  NSInteger sleepSec = self.sleepRemainingSec;
+  NSString *sleepStr = sleepSec > 0
+                           ? [NSString stringWithFormat:@"%ldm %lds",
+                                                        (long)(sleepSec / 60),
+                                                        (long)(sleepSec % 60)]
+                           : @"Off";
+  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+                                                     (int)lround((double)sender.value * 100.0),
+                                                     sleepStr];
 }
 
 - (void)onSleepOffTapped {
@@ -809,25 +1152,9 @@ static UIView *PRMakeCardView(void) {
 }
 
 - (void)onSleepCustomTapped {
-  UIAlertController *alert =
-      [UIAlertController alertControllerWithTitle:@"Custom Sleep Timer"
-                                          message:@"Enter minutes (0 to disable, max 720)"
-                                   preferredStyle:UIAlertControllerStyleAlert];
-  [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-    textField.placeholder = @"Minutes";
-    textField.keyboardType = UIKeyboardTypeNumberPad;
-  }];
-  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-  [alert addAction:[UIAlertAction actionWithTitle:@"Set"
-                                            style:UIAlertActionStyleDefault
-                                          handler:^(UIAlertAction *action) {
-    UITextField *tf = alert.textFields.firstObject;
-    int mins = tf.text.length > 0 ? tf.text.intValue : 0;
-    if (mins < 0) mins = 0;
-    if (mins > 720) mins = 720;
-    pradio_ios_set_sleep_timer_minutes(mins);
-  }]];
-  [self presentViewController:alert animated:YES completion:nil];
+  PRSleepTimerPickerViewController *picker =
+      [[PRSleepTimerPickerViewController alloc] initWithInitialRemainingSec:self.sleepRemainingSec];
+  [self presentViewController:picker animated:YES completion:nil];
 }
 
 @end
@@ -2843,6 +3170,9 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
     [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
     [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
   ]];
+  if (self.settings != nil) {
+    [self.tableView reloadData];
+  }
 }
 
 - (void)applyState:(NSDictionary *)state {
@@ -2853,8 +3183,15 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   if (self.settings != nil && [s isEqual:self.settings]) {
     return;
   }
+  BOOL wasNil = (self.settings == nil);
   self.settings = s;
-  [self.tableView reloadData];
+  if (wasNil && self.isViewLoaded) {
+    [self.tableView reloadData];
+  } else {
+    // Update visible cells in place instead of calling reloadData so any
+    // in-flight UISwitch animation is never interrupted or re-tagged.
+    [self refreshVisibleCells];
+  }
 }
 
 #pragma mark Helpers
@@ -2863,6 +3200,9 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   if (!self.settings) return;
   NSMutableDictionary *mutableSettings = [self.settings mutableCopy];
   mutator(mutableSettings);
+  // Keep local state synchronously in sync so the next 100 ms tick sees equal
+  // settings and skips refreshing the table mid-toggle.
+  self.settings = [mutableSettings copy];
   NSError *err = nil;
   NSData *data = [NSJSONSerialization dataWithJSONObject:mutableSettings options:0 error:&err];
   if (!err && data) {
@@ -2871,6 +3211,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       pradio_ios_update_settings_json(json.UTF8String);
     }
   }
+  [self refreshVisibleCells];
 }
 
 - (void)updateSubSection:(NSString *)sectionKey block:(void (^)(NSMutableDictionary *sub))mutator {
@@ -2934,23 +3275,170 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   [self presentViewController:sheet animated:YES completion:nil];
 }
 
-- (UITableViewCell *)switchCellWithTitle:(NSString *)title
-                                  value:(BOOL)value
-                                   tag:(NSInteger)tag {
-  static NSString *cellId = @"PRSwitchCell";
-  UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:cellId];
-  if (!cell) {
-    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellId];
-    cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    UISwitch *sw = [[UISwitch alloc] init];
-    [sw addTarget:self action:@selector(onSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    cell.accessoryView = sw;
-  }
+- (void)configureSwitchCell:(UITableViewCell *)cell
+                      title:(NSString *)title
+                      value:(BOOL)value
+                        tag:(NSInteger)tag {
+  cell.selectionStyle = UITableViewCellSelectionStyleNone;
   cell.textLabel.text = title;
   cell.textLabel.textColor = [UIColor labelColor];
   UISwitch *sw = (UISwitch *)cell.accessoryView;
-  sw.on = value;
+  if (![sw isKindOfClass:[UISwitch class]]) {
+    sw = [[UISwitch alloc] init];
+    [sw addTarget:self
+           action:@selector(onSwitchChanged:)
+ forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+  }
   sw.tag = tag;
+  if (sw.isOn != value) {
+    sw.on = value;
+  }
+}
+
+- (void)refreshVisibleCells {
+  if (!self.isViewLoaded || !self.tableView.window) return;
+  for (NSIndexPath *ip in [self.tableView indexPathsForVisibleRows]) {
+    UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
+    if (!cell) continue;
+    NSUInteger sec = (NSUInteger)ip.section;
+    NSUInteger row = (NSUInteger)ip.row;
+    // Rebuild only non-switch cells; switch cells update in place so an
+    // active UISwitch toggle animation is never disturbed.
+    if (sec == 0 && row == 0) {
+      [self refreshValueCell:cell atIndexPath:ip];
+    } else if ((sec == 0 && (row == 1 || row == 2 || row == 3)) ||
+               (sec == 1 && (row == 0 || row == 1 || row == 2)) ||
+               (sec == 4 && (row == 0 || row == 1 || row == 2))) {
+      [self refreshSwitchCell:cell atIndexPath:ip];
+    } else if ((sec == 1 && row == 3) || sec == 2 || sec == 3) {
+      [self refreshValueCell:cell atIndexPath:ip];
+    }
+  }
+}
+
+- (void)refreshSwitchCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath {
+  NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
+  NSDictionary *tts = self.settings[@"tts"] ?: @{};
+  NSUInteger sec = (NSUInteger)indexPath.section;
+  NSUInteger row = (NSUInteger)indexPath.row;
+  if (sec == 0) {
+    if (row == 1) {
+      BOOL on = [audio[@"auto_reconnect"] isKindOfClass:[NSNumber class]] &&
+                [audio[@"auto_reconnect"] boolValue];
+      [self configureSwitchCell:cell title:@"Auto-Reconnect" value:on tag:100];
+    } else if (row == 2) {
+      BOOL on = [audio[@"background_playback"] isKindOfClass:[NSNumber class]] &&
+                [audio[@"background_playback"] boolValue];
+      [self configureSwitchCell:cell title:@"Background Playback" value:on tag:101];
+    } else if (row == 3) {
+      BOOL on = [audio[@"keep_screen_on"] isKindOfClass:[NSNumber class]] &&
+                [audio[@"keep_screen_on"] boolValue];
+      [self configureSwitchCell:cell title:@"Keep Screen On" value:on tag:102];
+    }
+  } else if (sec == 1) {
+    if (row == 0) {
+      BOOL on = [uniq[@"silence_skip_enabled"] isKindOfClass:[NSNumber class]] &&
+                [uniq[@"silence_skip_enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"Silence Auto-Skip" value:on tag:110];
+    } else if (row == 1) {
+      BOOL on = [uniq[@"data_saver_mode"] isKindOfClass:[NSNumber class]] &&
+                [uniq[@"data_saver_mode"] boolValue];
+      [self configureSwitchCell:cell title:@"Data Saver (ICY-only)" value:on tag:111];
+    } else if (row == 2) {
+      BOOL on = [uniq[@"background_probe_enabled"] isKindOfClass:[NSNumber class]] &&
+                [uniq[@"background_probe_enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"Background Prober" value:on tag:112];
+    }
+  } else if (sec == 4) {
+    if (row == 0) {
+      BOOL on = [tts[@"enabled"] isKindOfClass:[NSNumber class]] &&
+                [tts[@"enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"Enabled" value:on tag:140];
+    } else if (row == 1) {
+      BOOL on = [tts[@"announce_station"] isKindOfClass:[NSNumber class]] &&
+                [tts[@"announce_station"] boolValue];
+      [self configureSwitchCell:cell title:@"Speak Station" value:on tag:141];
+    } else if (row == 2) {
+      BOOL on = [tts[@"announce_track"] isKindOfClass:[NSNumber class]] &&
+                [tts[@"announce_track"] boolValue];
+      [self configureSwitchCell:cell title:@"Speak Track" value:on tag:142];
+    }
+  }
+}
+
+- (void)refreshValueCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath {
+  NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
+  NSDictionary *llm = self.settings[@"llm"] ?: @{};
+  NSDictionary *aid = self.settings[@"audio_id"] ?: @{};
+  NSUInteger sec = (NSUInteger)indexPath.section;
+  NSUInteger row = (NSUInteger)indexPath.row;
+  if (sec == 0 && row == 0) {
+    NSInteger buf = [audio[@"buffer_ms"] isKindOfClass:[NSNumber class]]
+                        ? [audio[@"buffer_ms"] integerValue]
+                        : 600;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld ms", (long)buf];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 1 && row == 3) {
+    double th = [uniq[@"novelty_threshold"] isKindOfClass:[NSNumber class]]
+                    ? [uniq[@"novelty_threshold"] doubleValue]
+                    : 0.68;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%d%%", (int)lround(th * 100.0)];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 2) {
+    if (row == 0) {
+      NSString *prov = llm[@"provider"] ?: @"openai_compatible";
+      cell.detailTextLabel.text =
+          [prov isEqualToString:@"anthropic"] ? @"Anthropic" : @"OpenAI-Compatible";
+    } else if (row == 1) {
+      cell.detailTextLabel.text = llm[@"base_url"] ?: @"";
+    } else if (row == 2) {
+      NSString *key = llm[@"api_key"] ?: @"";
+      cell.detailTextLabel.text =
+          key.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)key.length]
+                         : @"Not set";
+    } else {
+      cell.detailTextLabel.text = llm[@"model"] ?: @"gpt-4o-mini";
+    }
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 3) {
+    if (row == 0) {
+      NSString *prov = aid[@"provider"] ?: @"off";
+      NSString *name = @"Off";
+      if ([prov isEqualToString:@"audd"]) name = @"AudD";
+      else if ([prov isEqualToString:@"acoustid"]) name = @"AcoustID";
+      else if ([prov isEqualToString:@"shazam_compatible"]) name = @"Shazam-Compatible";
+      cell.detailTextLabel.text = name;
+    } else if (row == 1) {
+      cell.detailTextLabel.text = aid[@"endpoint_url"] ?: @"";
+    } else {
+      NSString *key = aid[@"api_key"] ?: @"";
+      cell.detailTextLabel.text =
+          key.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)key.length]
+                         : @"Not set";
+    }
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  }
+}
+
+- (UITableViewCell *)switchCellWithTitle:(NSString *)title
+                                  value:(BOOL)value
+                                   tag:(NSInteger)tag {
+  // Unique reuse identifier per switch row prevents a reused UISwitch from
+  // being re-tagged for another setting while its toggle animation/event runs.
+  NSString *cellId = [NSString stringWithFormat:@"PRSwitchCell_%ld", (long)tag];
+  UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:cellId];
+  if (!cell) {
+    cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cellId];
+    UISwitch *sw = [[UISwitch alloc] init];
+    [sw addTarget:self
+           action:@selector(onSwitchChanged:)
+ forControlEvents:UIControlEventValueChanged];
+    cell.accessoryView = sw;
+  }
+  [self configureSwitchCell:cell title:title value:value tag:tag];
   return cell;
 }
 
@@ -3007,7 +3495,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.3.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.4.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3125,7 +3613,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 1) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.3.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.4.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];
@@ -3137,24 +3625,63 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (void)onSwitchChanged:(UISwitch *)sender {
   NSInteger tag = sender.tag;
   BOOL on = sender.isOn;
-  if (tag == 100) {
-    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"auto_reconnect"] = @(on); }];
-  } else if (tag == 101) {
-    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"background_playback"] = @(on); }];
-  } else if (tag == 102) {
-    [self updateSubSection:@"audio" block:^(NSMutableDictionary *sub) { sub[@"keep_screen_on"] = @(on); }];
-  } else if (tag == 110) {
-    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"silence_skip_enabled"] = @(on); }];
-  } else if (tag == 111) {
-    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"data_saver_mode"] = @(on); }];
-  } else if (tag == 112) {
-    [self updateSubSection:@"uniqueness" block:^(NSMutableDictionary *sub) { sub[@"background_probe_enabled"] = @(on); }];
-  } else if (tag == 140) {
-    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"enabled"] = @(on); }];
-  } else if (tag == 141) {
-    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"announce_station"] = @(on); }];
-  } else if (tag == 142) {
-    [self updateSubSection:@"tts" block:^(NSMutableDictionary *sub) { sub[@"announce_track"] = @(on); }];
+  switch (tag) {
+    case 100:
+      [self updateSubSection:@"audio"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"auto_reconnect"] = @(on);
+                       }];
+      break;
+    case 101:
+      [self updateSubSection:@"audio"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"background_playback"] = @(on);
+                       }];
+      break;
+    case 102:
+      [self updateSubSection:@"audio"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"keep_screen_on"] = @(on);
+                       }];
+      break;
+    case 110:
+      [self updateSubSection:@"uniqueness"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"silence_skip_enabled"] = @(on);
+                       }];
+      break;
+    case 111:
+      [self updateSubSection:@"uniqueness"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"data_saver_mode"] = @(on);
+                       }];
+      break;
+    case 112:
+      [self updateSubSection:@"uniqueness"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"background_probe_enabled"] = @(on);
+                       }];
+      break;
+    case 140:
+      [self updateSubSection:@"tts"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"enabled"] = @(on);
+                       }];
+      break;
+    case 141:
+      [self updateSubSection:@"tts"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"announce_station"] = @(on);
+                       }];
+      break;
+    case 142:
+      [self updateSubSection:@"tts"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"announce_track"] = @(on);
+                       }];
+      break;
+    default:
+      break;
   }
 }
 
@@ -3518,6 +4045,15 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
          selector:@selector(onRouteChange:)
              name:AVAudioSessionRouteChangeNotification
            object:nil];
+  [nc addObserver:self
+         selector:@selector(onOutputVolumeDidChange:)
+             name:AVAudioSessionOutputVolumeDidChangeNotification
+           object:nil];
+}
+
+- (void)onOutputVolumeDidChange:(NSNotification *)notification {
+  (void)notification;
+  [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
 }
 
 - (void)onInterruption:(NSNotification *)notification {
@@ -3668,6 +4204,11 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (void)applicationDidEnterBackground:(UIApplication *)application {
   (void)application;
   pradio_ios_on_backgrounded();
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application {
+  (void)application;
+  [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {

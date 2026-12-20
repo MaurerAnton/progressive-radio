@@ -180,7 +180,7 @@ public:
                       36.0f,
                       14.0f),
         vol_down_btn_(queue,
-                      app::req::SetVolume{.volume = std::clamp(effective_volume(v) - 0.05, 0.0, 1.0)},
+                      app::req::AdjustVolume{.delta = -0.05},
                       "-5%",
                       v.paints.button_bg,
                       v.paints.button_hover,
@@ -189,7 +189,7 @@ public:
                       36.0f,
                       14.0f),
         vol_up_btn_(queue,
-                    app::req::SetVolume{.volume = std::clamp(effective_volume(v) + 0.05, 0.0, 1.0)},
+                    app::req::AdjustVolume{.delta = 0.05},
                     "+5%",
                     v.paints.button_bg,
                     v.paints.button_hover,
@@ -252,11 +252,14 @@ public:
                          36.0f,
                          14.0f),
         sleep_custom_btn_(queue,
-                          app::req::ToggleCustomSleepForm{.show = !v.show_custom_sleep_form},
-                          v.show_custom_sleep_form ? "Custom (open)" : "Custom",
-                          v.show_custom_sleep_form ? v.paints.accent : v.paints.button_bg,
-                          v.show_custom_sleep_form ? v.paints.accent_hover : v.paints.button_hover,
-                          v.show_custom_sleep_form ? v.paints.on_accent : v.paints.text_primary,
+                          app::req::ToggleCustomSleepForm{.show = true},
+                          "Custom...",
+                          (v.show_custom_sleep_dialog || v.show_custom_sleep_form) ? v.paints.accent
+                                                                                    : v.paints.button_bg,
+                          (v.show_custom_sleep_dialog || v.show_custom_sleep_form) ? v.paints.accent_hover
+                                                                                    : v.paints.button_hover,
+                          (v.show_custom_sleep_dialog || v.show_custom_sleep_form) ? v.paints.on_accent
+                                                                                    : v.paints.text_primary,
                           std::nullopt,
                           36.0f,
                           14.0f) {

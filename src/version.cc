@@ -13,7 +13,7 @@ export namespace pradio {
 [[nodiscard]] std::string_view version_string_view() noexcept {
   const char* value = pradio_version_cstr();
   if (value == nullptr) {
-    return "0.3.0-dev";
+    return "0.4.0-dev";
   }
   return std::string_view(value);
 }

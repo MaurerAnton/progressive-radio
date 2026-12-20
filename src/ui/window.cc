@@ -31,7 +31,6 @@ public:
         folder_box_("New folder name..."),
         custom_name_box_("Custom station name..."),
         custom_url_box_("https://stream.example.org/radio.mp3"),
-        sleep_minutes_box_("Custom sleep timer in minutes (e.g. 45)"),
         llm_url_box_("LLM Base URL (e.g. https://api.openai.com/v1)"),
         llm_key_box_("API Key (stored locally, masked)"),
         llm_model_box_("Model ID (e.g. gpt-4o-mini / claude-3-5-haiku-latest)"),
@@ -58,7 +57,6 @@ public:
       folder_box_.setTheme(wt);
       custom_name_box_.setTheme(wt);
       custom_url_box_.setTheme(wt);
-      sleep_minutes_box_.setTheme(wt);
       llm_url_box_.setTheme(wt);
       llm_key_box_.setTheme(wt);
       llm_model_box_.setTheme(wt);
@@ -127,14 +125,13 @@ public:
     const bool show_explore = (active_tab_ == NavTab::explore);
     const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
     const bool show_add_station = (active_tab_ == NavTab::favorites && v.show_add_station_form);
-    const bool show_custom_sleep = (active_tab_ == NavTab::now_playing && v.show_custom_sleep_form);
     const bool show_llm = (active_tab_ == NavTab::settings && settings_section_ == 2);
     const bool show_llama_path =
         (show_llm && current_llm_.local_ai_profile == LocalAiProfile::embedded_llama);
     const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
     const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 4);
     const bool any_visible =
-        show_explore || show_new_folder || show_add_station || show_custom_sleep ||
+        show_explore || show_new_folder || show_add_station ||
         show_llm || show_audio_id || show_tts;
     this->setVisible(any_visible);
 
@@ -142,7 +139,6 @@ public:
     folder_box_.setVisible(show_new_folder);
     custom_name_box_.setVisible(show_add_station);
     custom_url_box_.setVisible(show_add_station);
-    sleep_minutes_box_.setVisible(show_custom_sleep);
     llm_url_box_.setVisible(show_llm);
     llm_key_box_.setVisible(show_llm);
     llm_model_box_.setVisible(show_llm);
@@ -204,17 +200,6 @@ public:
           icons::radio(),
           38.0f,
           16.0f);
-    } else if (show_custom_sleep) {
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::SetCustomSleepTimer{.minutes_text = sleep_minutes_box_.text()},
-          "Set Timer",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::timer(),
-          38.0f,
-          16.0f);
     } else if (show_llm) {
       LlmConfig updated = current_llm_;
       updated.base_url = llm_url_box_.text();
@@ -267,7 +252,6 @@ public:
     if (folder_box_.fState.fVisible) f(folder_box_);
     if (custom_name_box_.fState.fVisible) f(custom_name_box_);
     if (custom_url_box_.fState.fVisible) f(custom_url_box_);
-    if (sleep_minutes_box_.fState.fVisible) f(sleep_minutes_box_);
     if (llm_url_box_.fState.fVisible) f(llm_url_box_);
     if (llm_key_box_.fState.fVisible) f(llm_key_box_);
     if (llm_model_box_.fState.fVisible) f(llm_model_box_);
@@ -305,7 +289,6 @@ private:
   skiff::widgets::TextBox<> folder_box_;
   skiff::widgets::TextBox<> custom_name_box_;
   skiff::widgets::TextBox<> custom_url_box_;
-  skiff::widgets::TextBox<> sleep_minutes_box_;
   skiff::widgets::TextBox<> llm_url_box_;
   skiff::widgets::TextBox<> llm_key_box_;
   skiff::widgets::TextBox<> llm_model_box_;
@@ -474,6 +457,195 @@ private:
   std::unique_ptr<SettingsPage> settings_;
 };
 
+class SleepTimerModal : public skiff::nodes::Stack {
+public:
+  SleepTimerModal(app::RequestQueue* queue, const ViewState& v)
+      : SleepTimerModal(queue, v, v.paints) {}
+
+  SleepTimerModal(app::RequestQueue* queue,
+                  const ViewState& v,
+                  const theme::Paints& p)
+      : title_("Custom Sleep Timer", metrics::kFontHeadline, p.text_primary, true, false),
+        readout_(std::format("{:02d}:{:02d}", v.sleep_draft_hours, v.sleep_draft_minutes),
+                 metrics::kFontTitle,
+                 p.text_primary,
+                 true,
+                 false),
+        hours_label_(std::format("Hours: {}", v.sleep_draft_hours),
+                     metrics::kFontLabel,
+                     p.text_secondary,
+                     true,
+                     false),
+        minutes_label_(std::format("Minutes: {:02d}", v.sleep_draft_minutes),
+                       metrics::kFontLabel,
+                       p.text_secondary,
+                       true,
+                       false) {
+    fStack.crossAlign = skiff::scene::align::kMiddle;
+    fStack.justify = skiff::scene::justify::middle{};
+    skiff::scene::Spec overlay_spec;
+    overlay_spec.place = skiff::scene::anchor::kTopLeft;
+    overlay_spec.depth = 60.0f;
+    overlay_spec.width = v.viewport_width;
+    overlay_spec.height = v.viewport_height;
+    overlay_spec.background = skia::colorSetARGB(0x99, 0, 0, 0);
+    this->apply(overlay_spec);
+
+    card_.setGap(10.0f);
+    card_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec card_spec;
+    card_spec.width = 320.0f;
+    card_spec.autoSize = skiff::scene::axes::kY;
+    card_spec.padding = {18.0f, 18.0f, 18.0f, 18.0f};
+    card_spec.cornerRadius = 20.0f;
+    card_spec.background = p.card_bg;
+    card_spec.border = skiff::scene::Border{p.divider, 1.0f};
+    card_.apply(card_spec);
+
+    hours_row_.setHorizontal();
+    hours_row_.setGap(8.0f);
+    hours_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec hrs;
+    hrs.fillX = true;
+    hrs.autoSize = skiff::scene::axes::kY;
+    hours_row_.apply(hrs);
+
+    minutes_row_.setHorizontal();
+    minutes_row_.setGap(8.0f);
+    minutes_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec mns;
+    mns.fillX = true;
+    mns.autoSize = skiff::scene::axes::kY;
+    minutes_row_.apply(mns);
+
+    presets_row_.setHorizontal();
+    presets_row_.setGap(6.0f);
+    presets_row_.fStack.wrap = true;
+    presets_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec prs;
+    prs.fillX = true;
+    prs.autoSize = skiff::scene::axes::kY;
+    presets_row_.apply(prs);
+
+    actions_row_.setHorizontal();
+    actions_row_.setGap(8.0f);
+    actions_row_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    actions_row_.fStack.justify = skiff::scene::justify::middle{};
+    skiff::scene::Spec ars;
+    ars.fillX = true;
+    ars.autoSize = skiff::scene::axes::kY;
+    actions_row_.apply(ars);
+
+    auto mk_btn = [&](app::Request action, const char* label, bool accent) -> ActionPill* {
+      storage_.emplace_back(queue,
+                            std::move(action),
+                            label,
+                            accent ? p.accent : p.button_bg,
+                            accent ? p.accent_hover : p.button_hover,
+                            accent ? p.on_accent : p.text_primary,
+                            std::nullopt,
+                            38.0f,
+                            14.0f);
+      return &storage_.back();
+    };
+
+    hours_row_.left = mk_btn(app::req::AdjustSleepDraft{.delta_hours = -1}, "-1h", false);
+    hours_row_.label = &hours_label_;
+    hours_row_.right = mk_btn(app::req::AdjustSleepDraft{.delta_hours = 1}, "+1h", false);
+
+    minutes_row_.left = mk_btn(app::req::AdjustSleepDraft{.delta_minutes = -5}, "-5m", false);
+    minutes_row_.label = &minutes_label_;
+    minutes_row_.right = mk_btn(app::req::AdjustSleepDraft{.delta_minutes = 5}, "+5m", false);
+
+    make_preset(queue, p, 15, "15m");
+    make_preset(queue, p, 30, "30m");
+    make_preset(queue, p, 45, "45m");
+    make_preset(queue, p, 60, "1h");
+    make_preset(queue, p, 120, "2h");
+    make_preset(queue, p, 0, "Off");
+
+    actions_row_.items = {
+        mk_btn(app::req::CancelCustomSleepTimer{}, "Cancel", false),
+        mk_btn(app::req::ConfirmCustomSleepTimer{}, "Set Timer", true),
+    };
+
+    card_.title = &title_;
+    card_.readout = &readout_;
+    card_.hours = &hours_row_;
+    card_.minutes = &minutes_row_;
+    card_.presets = &presets_row_;
+    card_.actions = &actions_row_;
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool onClick(float, float) { return true; }
+
+  void forEachChild(auto&& f) { f(card_); }
+
+private:
+  struct LabeledRow : public skiff::nodes::Stack {
+    ActionPill* left = nullptr;
+    TextLabel* label = nullptr;
+    ActionPill* right = nullptr;
+    void forEachChild(auto&& f) {
+      if (left) f(*left);
+      if (label) f(*label);
+      if (right) f(*right);
+    }
+  };
+  struct ButtonsRow : public skiff::nodes::Stack {
+    std::deque<ActionPill*> items;
+    void forEachChild(auto&& f) {
+      for (auto* it : items) {
+        if (it) f(*it);
+      }
+    }
+  };
+
+  void make_preset(app::RequestQueue* queue,
+                   const theme::Paints& p,
+                   std::int32_t mins,
+                   const char* label) {
+    storage_.emplace_back(queue,
+                          app::req::SetSleepTimer{.minutes = mins},
+                          label,
+                          p.button_bg,
+                          p.button_hover,
+                          p.text_primary,
+                          std::nullopt,
+                          34.0f,
+                          12.0f);
+    presets_row_.items.push_back(&storage_.back());
+  }
+
+  TextLabel title_;
+  TextLabel readout_;
+  TextLabel hours_label_;
+  TextLabel minutes_label_;
+  struct Card : public skiff::nodes::Stack {
+    TextLabel* title = nullptr;
+    TextLabel* readout = nullptr;
+    LabeledRow* hours = nullptr;
+    LabeledRow* minutes = nullptr;
+    ButtonsRow* presets = nullptr;
+    ButtonsRow* actions = nullptr;
+    void forEachChild(auto&& f) {
+      if (title) f(*title);
+      if (readout) f(*readout);
+      if (hours) f(*hours);
+      if (minutes) f(*minutes);
+      if (presets) f(*presets);
+      if (actions) f(*actions);
+    }
+  };
+  Card card_;
+  LabeledRow hours_row_;
+  LabeledRow minutes_row_;
+  ButtonsRow presets_row_;
+  ButtonsRow actions_row_;
+  std::deque<ActionPill> storage_;
+};
+
 class RootView : public skiff::nodes::Stack {
 public:
   explicit RootView(app::RequestQueue* queue)
@@ -530,6 +702,11 @@ public:
       toast_ = std::make_unique<SnackbarBanner>(queue_, v.toast_message, v.paints);
     }
 
+    sleep_modal_.reset();
+    if (v.show_custom_sleep_dialog || v.show_custom_sleep_form) {
+      sleep_modal_ = std::make_unique<SleepTimerModal>(queue_, v);
+    }
+
     mini_player_.reset();
     if (v.active_tab != NavTab::now_playing && (wide || !v.keyboard_open)) {
       mini_player_ = std::make_unique<MiniPlayerBar>(queue_, v);
@@ -568,6 +745,7 @@ public:
       f(main_column_);
       if (nav_bar_ && !keyboard_open_) f(*nav_bar_);
     }
+    if (sleep_modal_) f(*sleep_modal_);
   }
 
 private:
@@ -590,6 +768,7 @@ private:
   NavTab nav_tab_ = NavTab::now_playing;
   theme::Paints nav_paints_;
   std::unique_ptr<SnackbarBanner> toast_;
+  std::unique_ptr<SleepTimerModal> sleep_modal_;
   InputBar inputs_;
   skiff::nodes::ScrollContainer<PageHost> scroll_;
   std::unique_ptr<MiniPlayerBar> mini_player_;

@@ -6,6 +6,7 @@ import skia;
 import skiff.scene;
 import skiff.nodes.flow;
 import pradio.core;
+import pradio.theme;
 import pradio.theme.palette;
 import pradio.app.requests;
 import :metrics;
@@ -74,13 +75,13 @@ public:
     card_spec.background = v.paints.card_bg;
     card_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
 
-    controls_row_.setHorizontal();
-    controls_row_.setGap(8.0f);
-    controls_row_.fStack.wrap = true;
-    controls_row_.apply(card_spec);
+    controls_column_.setGap(10.0f);
+    controls_column_.apply(card_spec);
+    controls_column_.toggles = &toggles_;
+    controls_column_.groups = &groups_;
+    controls_column_.primaries = &single_rows_;
 
     populate_section_controls(queue, v);
-    controls_row_.items = &control_btns_;
 
     footer_row_.setHorizontal();
     footer_row_.setGap(8.0f);
@@ -128,9 +129,9 @@ public:
 
   void forEachChild(auto&& f) {
     f(heading_);
-    f(section_row_);
     f(summary_);
-    f(controls_row_);
+    f(section_row_);
+    f(controls_column_);
     f(footer_row_);
     f(about_text_);
   }
@@ -138,160 +139,190 @@ public:
 private:
   void populate_section_controls(app::RequestQueue* queue, const ViewState& v) {
     const auto& p = v.paints;
-    auto add_btn = [&](app::Request r, std::string label, bool highlighted = false) {
-      control_btns_.emplace_back(queue,
-                                 std::move(r),
-                                 std::move(label),
-                                 highlighted ? p.accent : p.button_bg,
-                                 highlighted ? p.accent_hover : p.button_hover,
-                                 highlighted ? p.on_accent : p.text_primary,
-                                 std::nullopt,
-                                 38.0f,
-                                 16.0f);
+    auto add_toggle = [&](app::Request action, std::string label, bool on) {
+      toggles_.emplace_back(queue, std::move(label), std::move(action), on, p);
+      controls_column_.entries.push_back({ControlColumn::Kind::toggle, toggles_.size() - 1});
+    };
+    auto add_option = [&](app::Request action, std::string label, bool selected) {
+      if (active_group_ == nullptr) return;
+      active_group_->add_option(queue, std::move(action), std::move(label), selected, p);
+    };
+    auto begin_group = [&](const std::string& title) -> OptionGroup* {
+      groups_.emplace_back(title, p, 2.0f);
+      active_group_ = &groups_.back();
+      controls_column_.entries.push_back({ControlColumn::Kind::group, groups_.size() - 1});
+      return active_group_;
+    };
+    auto add_primary = [&](app::Request action, std::string label, bool highlighted = false) {
+      primary_.emplace_back(queue,
+                            std::move(action),
+                            std::move(label),
+                            highlighted ? p.accent : p.button_bg,
+                            highlighted ? p.accent_hover : p.button_hover,
+                            highlighted ? p.on_accent : p.text_primary,
+                            std::nullopt,
+                            38.0f,
+                            14.0f);
+      single_rows_.emplace_back();
+      auto& row = single_rows_.back();
+      row.setHorizontal();
+      row.setGap(8.0f);
+      row.fStack.wrap = true;
+      skiff::scene::Spec rs;
+      rs.fillX = true;
+      rs.autoSize = skiff::scene::axes::kY;
+      row.apply(rs);
+      row.items = {&primary_.back()};
+      controls_column_.entries.push_back({ControlColumn::Kind::primary, single_rows_.size() - 1});
     };
 
     switch (v.settings_section) {
       case 0: {  // Audio
         AudioConfig a = v.settings.audio;
+        begin_group("Volume Mode");
         {
           AudioConfig next = a;
           next.volume_mode = VolumeControlMode::system;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  "Volume Mode: System (default)",
-                  a.volume_mode == VolumeControlMode::system);
+          add_option(app::req::UpdateAudioConfig{next},
+                     "System (default)",
+                     a.volume_mode == VolumeControlMode::system);
         }
         {
           AudioConfig next = a;
           next.volume_mode = VolumeControlMode::app;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  "Volume Mode: App",
-                  a.volume_mode == VolumeControlMode::app);
+          add_option(app::req::UpdateAudioConfig{next},
+                     "App",
+                     a.volume_mode == VolumeControlMode::app);
         }
         {
           AudioConfig next = a;
           next.keep_screen_on = !a.keep_screen_on;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  a.keep_screen_on ? "Keep Screen On: ON" : "Keep Screen On: OFF (default)",
-                  a.keep_screen_on);
+          add_toggle(app::req::UpdateAudioConfig{next}, "Keep Screen On", a.keep_screen_on);
         }
         {
           AudioConfig next = a;
           next.background_playback = !a.background_playback;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  a.background_playback ? "Background Playback: ON (default)"
-                                        : "Background Playback: OFF",
-                  a.background_playback);
+          add_toggle(app::req::UpdateAudioConfig{next}, "Background Playback", a.background_playback);
         }
         {
           AudioConfig next = a;
           next.auto_reconnect = !a.auto_reconnect;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  a.auto_reconnect ? "Auto-Reconnect: ON (default)" : "Auto-Reconnect: OFF",
-                  a.auto_reconnect);
+          add_toggle(app::req::UpdateAudioConfig{next}, "Auto-Reconnect", a.auto_reconnect);
         }
         {
           AudioConfig next = a;
           next.sleep_fade_out = !a.sleep_fade_out;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  a.sleep_fade_out ? "Sleep Fade-Out: ON (default)" : "Sleep Fade-Out: OFF",
-                  a.sleep_fade_out);
+          add_toggle(app::req::UpdateAudioConfig{next}, "Sleep Fade-Out", a.sleep_fade_out);
         }
+        begin_group("Audio Buffer");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kBuffers = {{
-            {300, "Buffer 300 ms"},
-            {600, "Buffer 600 ms (default)"},
-            {900, "Buffer 900 ms"},
-            {1500, "Buffer 1500 ms"},
+            {300, "300 ms"},
+            {600, "600 ms (default)"},
+            {900, "900 ms"},
+            {1500, "1500 ms"},
         }};
         for (const auto& [ms, label] : kBuffers) {
           AudioConfig next = a;
           next.buffer_ms = ms;
-          add_btn(app::req::UpdateAudioConfig{next},
-                  std::string(label),
-                  a.buffer_ms == ms);
+          add_option(app::req::UpdateAudioConfig{next},
+                     std::string(label),
+                     a.buffer_ms == ms);
         }
         break;
       }
       case 1: {  // Uniqueness
         UniquenessConfig u = v.settings.uniqueness;
+        begin_group("Uniqueness Mode");
+        constexpr std::array<std::pair<UniquenessMode, std::string_view>, 4> kModes = {{
+            {UniquenessMode::off, "Off"},
+            {UniquenessMode::algorithmic, "Algorithmic"},
+            {UniquenessMode::llm, "LLM Agent"},
+            {UniquenessMode::hybrid, "Hybrid"},
+        }};
+        for (const auto& [mode, name] : kModes) {
+          add_option(app::req::SetUniquenessMode{.mode = mode},
+                     std::string(name),
+                     u.mode == mode);
+        }
         {
           UniquenessConfig next = u;
           next.auto_switch_enabled = !u.auto_switch_enabled;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  u.auto_switch_enabled ? "Auto-Switch: ON" : "Auto-Switch: OFF (default)",
-                  u.auto_switch_enabled);
+          add_toggle(app::req::UpdateUniquenessConfig{next}, "Auto-Switch", u.auto_switch_enabled);
         }
         {
           UniquenessConfig next = u;
           next.background_probe_enabled = !u.background_probe_enabled;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  u.background_probe_enabled ? "Background Prober: ON (default)"
-                                             : "Background Prober: OFF",
-                  u.background_probe_enabled);
+          add_toggle(app::req::UpdateUniquenessConfig{next},
+                     "Background Prober",
+                     u.background_probe_enabled);
         }
         {
           UniquenessConfig next = u;
           next.silence_skip_enabled = !u.silence_skip_enabled;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  u.silence_skip_enabled ? "Silence Auto-Skip: ON"
-                                         : "Silence Auto-Skip: OFF (default)",
-                  u.silence_skip_enabled);
+          add_toggle(app::req::UpdateUniquenessConfig{next},
+                     "Silence Auto-Skip",
+                     u.silence_skip_enabled);
         }
         {
           UniquenessConfig next = u;
           next.data_saver_mode = !u.data_saver_mode;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  u.data_saver_mode ? "Data Saver (ICY-only): ON" : "Data Saver: OFF (default)",
-                  u.data_saver_mode);
+          add_toggle(app::req::UpdateUniquenessConfig{next},
+                     "Data Saver (ICY-only)",
+                     u.data_saver_mode);
         }
         {
           UniquenessConfig next = u;
           next.persist_fingerprints = !u.persist_fingerprints;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  u.persist_fingerprints ? "Persist Vault: ON (default)" : "Persist Vault: OFF",
-                  u.persist_fingerprints);
+          add_toggle(app::req::UpdateUniquenessConfig{next},
+                     "Persist Fingerprint Vault",
+                     u.persist_fingerprints);
         }
+        begin_group("Novelty Threshold");
         constexpr std::array<std::pair<double, std::string_view>, 4> kThresholds = {{
-            {0.55, "Threshold 55%"},
-            {0.68, "Threshold 68% (default)"},
-            {0.78, "Threshold 78%"},
-            {0.85, "Threshold 85%"},
+            {0.55, "55%"},
+            {0.68, "68% (default)"},
+            {0.78, "78%"},
+            {0.85, "85%"},
         }};
         for (const auto& [th, label] : kThresholds) {
           UniquenessConfig next = u;
           next.novelty_threshold = th;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  std::string(label),
-                  std::fabs(u.novelty_threshold - th) < 0.02);
+          add_option(app::req::UpdateUniquenessConfig{next},
+                     std::string(label),
+                     std::fabs(u.novelty_threshold - th) < 0.02);
         }
+        begin_group("Check Interval");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kIntervals = {{
-            {15, "Check every 15s"},
-            {30, "Check every 30s (default)"},
-            {60, "Check every 60s"},
-            {120, "Check every 120s"},
+            {15, "15s"},
+            {30, "30s (default)"},
+            {60, "60s"},
+            {120, "120s"},
         }};
         for (const auto& [sec, label] : kIntervals) {
           UniquenessConfig next = u;
           next.check_interval_sec = sec;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  std::string(label),
-                  u.check_interval_sec == sec);
+          add_option(app::req::UpdateUniquenessConfig{next},
+                     std::string(label),
+                     u.check_interval_sec == sec);
         }
+        begin_group("Probe Audio");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 3> kProbes = {{
-            {3, "Probe Audio 3s"},
-            {6, "Probe Audio 6s (default)"},
-            {10, "Probe Audio 10s"},
+            {3, "3s"},
+            {6, "6s (default)"},
+            {10, "10s"},
         }};
         for (const auto& [sec, label] : kProbes) {
           UniquenessConfig next = u;
           next.probe_audio_sec = sec;
-          add_btn(app::req::UpdateUniquenessConfig{next},
-                  std::string(label),
-                  u.probe_audio_sec == sec);
+          add_option(app::req::UpdateUniquenessConfig{next},
+                     std::string(label),
+                     u.probe_audio_sec == sec);
         }
         break;
       }
       case 2: {  // LLM & Local AI
         LlmConfig l = v.settings.llm;
+        begin_group("LLM Provider");
         {
           LlmConfig next = l;
           next.provider = LlmProviderKind::openai_compatible;
@@ -299,9 +330,9 @@ private:
             next.base_url = "https://api.openai.com/v1";
             next.model = "gpt-4o-mini";
           }
-          add_btn(app::req::UpdateLlmConfig{next},
-                  "OpenAI-Compatible (default)",
-                  l.provider == LlmProviderKind::openai_compatible);
+          add_option(app::req::UpdateLlmConfig{next},
+                     "OpenAI-Compatible (default)",
+                     l.provider == LlmProviderKind::openai_compatible);
         }
         {
           LlmConfig next = l;
@@ -310,49 +341,52 @@ private:
             next.base_url = "https://api.anthropic.com/v1";
             next.model = "claude-3-5-haiku-latest";
           }
-          add_btn(app::req::UpdateLlmConfig{next},
-                  "Anthropic-Compatible",
-                  l.provider == LlmProviderKind::anthropic);
+          add_option(app::req::UpdateLlmConfig{next},
+                     "Anthropic-Compatible",
+                     l.provider == LlmProviderKind::anthropic);
         }
+        begin_group("LLM Presets");
         {
           LlmConfig next = l;
           next.provider = LlmProviderKind::openai_compatible;
           next.base_url = "http://127.0.0.1:11434/v1";
           next.model = "llama3.2";
-          add_btn(app::req::UpdateLlmConfig{next}, "Preset: Local Ollama", false);
+          add_option(app::req::UpdateLlmConfig{next}, "Local Ollama", false);
         }
         {
           LlmConfig next = l;
           next.provider = LlmProviderKind::openai_compatible;
           next.base_url = "https://openrouter.ai/api/v1";
           next.model = "google/gemini-2.5-flash";
-          add_btn(app::req::UpdateLlmConfig{next}, "Preset: OpenRouter", false);
+          add_option(app::req::UpdateLlmConfig{next}, "OpenRouter", false);
         }
-        add_btn(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::off},
-                "Local AI: Off (default)",
-                l.local_ai_profile == LocalAiProfile::off);
-        add_btn(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::embedded_llama},
-                "Embedded llama.cpp",
-                l.local_ai_profile == LocalAiProfile::embedded_llama);
-        add_btn(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::local_server},
-                "Local Server (Ollama)",
-                l.local_ai_profile == LocalAiProfile::local_server);
-        add_btn(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::low_ram_compat},
-                "Low-RAM Compat",
-                l.local_ai_profile == LocalAiProfile::low_ram_compat);
-        add_btn(app::req::PickLocalModelDialog{}, "Load .gguf Model", false);
+        begin_group("Local AI Profile");
+        add_option(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::off},
+                   "Off (default)",
+                   l.local_ai_profile == LocalAiProfile::off);
+        add_option(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::embedded_llama},
+                   "Embedded llama.cpp",
+                   l.local_ai_profile == LocalAiProfile::embedded_llama);
+        add_option(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::local_server},
+                   "Local Server (Ollama)",
+                   l.local_ai_profile == LocalAiProfile::local_server);
+        add_option(app::req::ApplyLocalAiProfile{.profile = LocalAiProfile::low_ram_compat},
+                   "Low-RAM Compat",
+                   l.local_ai_profile == LocalAiProfile::low_ram_compat);
+        add_primary(app::req::PickLocalModelDialog{}, "Load .gguf Model", false);
+        begin_group("LLM Request Limit");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kLimits = {{
-            {10, "Limit 10/hr"},
-            {30, "Limit 30/hr (default)"},
-            {60, "Limit 60/hr"},
-            {120, "Limit 120/hr"},
+            {10, "10/hr"},
+            {30, "30/hr (default)"},
+            {60, "60/hr"},
+            {120, "120/hr"},
         }};
         for (const auto& [cap, label] : kLimits) {
           LlmConfig next = l;
           next.max_requests_per_hour = cap;
-          add_btn(app::req::UpdateLlmConfig{next},
-                  std::string(label),
-                  l.max_requests_per_hour == cap);
+          add_option(app::req::UpdateLlmConfig{next},
+                     std::string(label),
+                     l.max_requests_per_hour == cap);
         }
         break;
       }
@@ -369,77 +403,72 @@ private:
               id.endpoint_url.find("shazam") != std::string::npos) {
             next.endpoint_url = std::string(fallback_url);
           }
-          add_btn(app::req::UpdateAudioIdConfig{next}, std::string(label), id.provider == kind);
+          add_option(app::req::UpdateAudioIdConfig{next}, std::string(label), id.provider == kind);
         };
-        set_provider(AudioIdProviderKind::off, "Audio ID: Off (default)", "https://api.audd.io/");
+        begin_group("Audio ID Provider");
+        set_provider(AudioIdProviderKind::off, "Off (default)", "https://api.audd.io/");
         set_provider(AudioIdProviderKind::audd, "AudD API", "https://api.audd.io/");
         set_provider(AudioIdProviderKind::acoustid, "AcoustID API", "https://api.acoustid.org/v2/lookup");
         set_provider(AudioIdProviderKind::shazam_compatible, "Shazam-Compatible API", "https://api.shazam.example/identify");
         {
           AudioIdConfig next = id;
           next.auto_identify_on_unknown = !id.auto_identify_on_unknown;
-          add_btn(app::req::UpdateAudioIdConfig{next},
-                  id.auto_identify_on_unknown ? "Auto-Identify Unknown Tracks: ON"
-                                              : "Auto-Identify Unknown Tracks: OFF (default)",
-                  id.auto_identify_on_unknown);
+          add_toggle(app::req::UpdateAudioIdConfig{next},
+                     "Auto-Identify Unknown Tracks",
+                     id.auto_identify_on_unknown);
         }
+        begin_group("Audio ID Sample Length");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 3> kSamples = {{
-            {4, "Sample 4s"},
-            {6, "Sample 6s (default)"},
-            {10, "Sample 10s"},
+            {4, "4s"},
+            {6, "6s (default)"},
+            {10, "10s"},
         }};
         for (const auto& [sec, label] : kSamples) {
           AudioIdConfig next = id;
           next.sample_seconds = sec;
-          add_btn(app::req::UpdateAudioIdConfig{next},
-                  std::string(label),
-                  id.sample_seconds == sec);
+          add_option(app::req::UpdateAudioIdConfig{next},
+                     std::string(label),
+                     id.sample_seconds == sec);
         }
-        add_btn(app::req::IdentifyCurrentTrack{},
-                v.audio_id_in_flight ? "Identifying..." : "Test Identify Now",
-                true);
+        add_primary(app::req::IdentifyCurrentTrack{},
+                    v.audio_id_in_flight ? "Identifying..." : "Test Identify Now",
+                    true);
         break;
       }
       case 4: {  // Announcer (TTS)
         TtsConfig t = v.settings.tts;
-        add_btn(app::req::ToggleTts{.enabled = !t.enabled},
-                t.enabled ? "Announcer: ON" : "Announcer: OFF (default)",
-                t.enabled);
+        add_toggle(app::req::ToggleTts{.enabled = !t.enabled}, "Announcer", t.enabled);
+        begin_group("TTS Backend");
         {
           TtsConfig next = t;
           next.backend = TtsBackendKind::system;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  "System Native TTS (default)",
-                  t.backend == TtsBackendKind::system);
+          add_option(app::req::UpdateTtsConfig{next},
+                     "System Native TTS (default)",
+                     t.backend == TtsBackendKind::system);
         }
         {
           TtsConfig next = t;
           next.backend = TtsBackendKind::remote_openai;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  "Remote OpenAI TTS",
-                  t.backend == TtsBackendKind::remote_openai);
+          add_option(app::req::UpdateTtsConfig{next},
+                     "Remote OpenAI TTS",
+                     t.backend == TtsBackendKind::remote_openai);
         }
         {
           TtsConfig next = t;
           next.announce_station = !t.announce_station;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  t.announce_station ? "Speak Station: ON (default)" : "Speak Station: OFF",
-                  t.announce_station);
+          add_toggle(app::req::UpdateTtsConfig{next}, "Speak Station", t.announce_station);
         }
         {
           TtsConfig next = t;
           next.announce_track = !t.announce_track;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  t.announce_track ? "Speak Track: ON (default)" : "Speak Track: OFF",
-                  t.announce_track);
+          add_toggle(app::req::UpdateTtsConfig{next}, "Speak Track", t.announce_track);
         }
         {
           TtsConfig next = t;
           next.quiet_hours_enabled = !t.quiet_hours_enabled;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  t.quiet_hours_enabled ? "Quiet Hours (23-07): ON" : "Quiet Hours: OFF (default)",
-                  t.quiet_hours_enabled);
+          add_toggle(app::req::UpdateTtsConfig{next}, "Quiet Hours (23-07)", t.quiet_hours_enabled);
         }
+        begin_group("TTS Ducking");
         constexpr std::array<std::pair<double, std::string_view>, 4> kDucks = {{
             {0.0, "Duck 0%"},
             {0.22, "Duck 22% (default)"},
@@ -449,34 +478,37 @@ private:
         for (const auto& [duck, label] : kDucks) {
           TtsConfig next = t;
           next.duck_ratio = duck;
-          add_btn(app::req::UpdateTtsConfig{next},
-                  std::string(label),
-                  std::fabs(t.duck_ratio - duck) < 0.03);
+          add_option(app::req::UpdateTtsConfig{next},
+                     std::string(label),
+                     std::fabs(t.duck_ratio - duck) < 0.03);
         }
-        add_btn(app::req::AnnounceNow{}, "Test Announce Now", false);
+        add_primary(app::req::AnnounceNow{}, "Test Announce Now", false);
         break;
       }
       case 5: {  // Appearance
         const auto& ap = v.settings.appearance;
-        add_btn(app::req::SetThemeMode{.mode = ThemeMode::dark},
-                "Dark Mode (default)",
-                ap.theme_mode == ThemeMode::dark);
-        add_btn(app::req::SetThemeMode{.mode = ThemeMode::light},
-                "Light Mode",
-                ap.theme_mode == ThemeMode::light);
-        add_btn(app::req::ToggleVisualizer{.enabled = !ap.show_visualizer},
-                ap.show_visualizer ? "Visualizer: ON (default)" : "Visualizer: OFF",
-                ap.show_visualizer);
-        add_btn(app::req::ToggleReducedMotion{.enabled = !ap.reduced_motion},
-                ap.reduced_motion ? "Reduced Motion: ON" : "Reduced Motion: OFF (default)",
-                ap.reduced_motion);
+        begin_group("Theme");
+        add_option(app::req::SetThemeMode{.mode = ThemeMode::dark},
+                   "Dark Mode (default)",
+                   ap.theme_mode == ThemeMode::dark);
+        add_option(app::req::SetThemeMode{.mode = ThemeMode::light},
+                   "Light Mode",
+                   ap.theme_mode == ThemeMode::light);
+        add_toggle(app::req::ToggleVisualizer{.enabled = !ap.show_visualizer},
+                   "Visualizer",
+                   ap.show_visualizer);
+        add_toggle(app::req::ToggleReducedMotion{.enabled = !ap.reduced_motion},
+                   "Reduced Motion",
+                   ap.reduced_motion);
+        begin_group("Seed Preset");
         for (std::size_t i = 0; i < theme::kSeedPresets.size(); ++i) {
           std::string label(theme::kSeedPresets[i].name);
           if (i == 0) label += " (default)";
-          add_btn(app::req::SetSeedPreset{.preset_index = static_cast<std::int32_t>(i)},
-                  std::move(label),
-                  ap.seed_preset == static_cast<std::int32_t>(i));
+          add_option(app::req::SetSeedPreset{.preset_index = static_cast<std::int32_t>(i)},
+                     std::move(label),
+                     ap.seed_preset == static_cast<std::int32_t>(i));
         }
+        begin_group("Palette Style");
         constexpr std::array<std::pair<PaletteStyle, std::string_view>, 4> kStyles = {{
             {PaletteStyle::tonal_spot, "Tonal Spot (default)"},
             {PaletteStyle::vibrant, "Vibrant"},
@@ -484,27 +516,30 @@ private:
             {PaletteStyle::neutral, "Neutral"},
         }};
         for (const auto& [st, name] : kStyles) {
-          add_btn(app::req::SetPaletteStyle{.style = st}, std::string(name), ap.palette_style == st);
+          add_option(app::req::SetPaletteStyle{.style = st},
+                     std::string(name),
+                     ap.palette_style == st);
         }
+        begin_group("UI Scale");
         constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kScales = {{
-            {90, "Scale 90%"},
-            {100, "Scale 100% (default)"},
-            {115, "Scale 115%"},
-            {130, "Scale 130%"},
+            {90, "90%"},
+            {100, "100% (default)"},
+            {115, "115%"},
+            {130, "130%"},
         }};
         for (const auto& [sc, label] : kScales) {
-          add_btn(app::req::SetUiScale{.percent = sc},
-                  std::string(label),
-                  ap.ui_scale_percent == sc);
+          add_option(app::req::SetUiScale{.percent = sc},
+                     std::string(label),
+                     ap.ui_scale_percent == sc);
         }
         break;
       }
       default: {  // Data & About
-        add_btn(app::req::ImportPlaylistDialog{}, "Import M3U / PLS", false);
-        add_btn(app::req::ExportPlaylistDialog{}, "Export Active Folder M3U", false);
-        add_btn(app::req::SaveFingerprintVault{}, "Save Fingerprint Vault", false);
-        add_btn(app::req::ClearFingerprintVault{}, "Clear Fingerprint Vault", false);
-        add_btn(app::req::ResetSettings{}, "Reset All Settings", false);
+        add_primary(app::req::ImportPlaylistDialog{}, "Import M3U / PLS", false);
+        add_primary(app::req::ExportPlaylistDialog{}, "Export Active Folder M3U", false);
+        add_primary(app::req::SaveFingerprintVault{}, "Save Fingerprint Vault", false);
+        add_primary(app::req::ClearFingerprintVault{}, "Clear Fingerprint Vault", false);
+        add_primary(app::req::ResetSettings{}, "Reset All Settings", false);
         break;
       }
     }
@@ -563,7 +598,7 @@ private:
     }
   }
 
-  struct BtnRow : public skiff::nodes::Stack {
+  struct ValueRow : public skiff::nodes::Stack {
     std::vector<ActionPill>* items = nullptr;
     void forEachChild(auto&& f) {
       if (items) {
@@ -571,21 +606,53 @@ private:
       }
     }
   };
+  struct BtnRow : public skiff::nodes::Stack {
+    std::vector<ActionPill*> items;
+    void forEachChild(auto&& f) {
+      for (auto* it : items) {
+        if (it) f(*it);
+      }
+    }
+  };
   struct PtrVecRow : public skiff::nodes::Stack {
     std::vector<ActionPill*>* items = nullptr;
     void forEachChild(auto&& f) {
       if (items) {
-        for (auto* it : *items) f(*it);
+        for (auto* it : *items) {
+          if (it) f(*it);
+        }
+      }
+    }
+  };
+  struct ControlColumn : public skiff::nodes::Stack {
+    enum class Kind { toggle, group, primary };
+    struct Entry {
+      Kind kind;
+      std::size_t index;
+    };
+    std::deque<ToggleRow>* toggles = nullptr;
+    std::deque<OptionGroup>* groups = nullptr;
+    std::deque<BtnRow>* primaries = nullptr;
+    std::vector<Entry> entries;
+    void forEachChild(auto&& f) {
+      for (const auto& e : entries) {
+        if (e.kind == Kind::toggle && toggles) f((*toggles)[e.index]);
+        else if (e.kind == Kind::group && groups) f((*groups)[e.index]);
+        else if (e.kind == Kind::primary && primaries) f((*primaries)[e.index]);
       }
     }
   };
 
   TextLabel heading_;
-  std::vector<ActionPill> section_btns_;
-  BtnRow section_row_;
   TextLabel summary_;
-  std::vector<ActionPill> control_btns_;
-  BtnRow controls_row_;
+  std::vector<ActionPill> section_btns_;
+  ValueRow section_row_;
+  ControlColumn controls_column_;
+  std::deque<ToggleRow> toggles_;
+  std::deque<OptionGroup> groups_;
+  OptionGroup* active_group_ = nullptr;
+  std::deque<ActionPill> primary_;
+  std::deque<BtnRow> single_rows_;
   std::unique_ptr<ActionPill> save_btn_;
   std::unique_ptr<ActionPill> reset_section_btn_;
   std::unique_ptr<ActionPill> reset_all_btn_;
