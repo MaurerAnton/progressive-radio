@@ -3053,7 +3053,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                        forState:UIControlStateNormal];
   BOOL checkingAI = [state[@"llm_check_in_flight"] isKindOfClass:[NSNumber class]] &&
                     [state[@"llm_check_in_flight"] boolValue];
-  [self.checkButton setTitle:(checkingAI ? @"Checking..." : @"Check AI")
+  [self.checkNowButton setTitle:(checkingAI ? @"Checking..." : @"Check AI")
                     forState:UIControlStateNormal];
 
   // Rebuild recent decisions list only when changed.
