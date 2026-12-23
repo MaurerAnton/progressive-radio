@@ -1000,12 +1000,22 @@ static UIView *PRMakeCardView(void) {
                      [state[@"audio_id_in_flight"] boolValue];
   [self.identifyButton setTitle:(identifying ? @"Identifying..." : @"Identify Song")
                        forState:UIControlStateNormal];
+  BOOL checkingAI = [state[@"llm_check_in_flight"] isKindOfClass:[NSNumber class]] &&
+                    [state[@"llm_check_in_flight"] boolValue];
+  [self.checkButton setTitle:(checkingAI ? @"Checking..." : @"Check AI")
+                    forState:UIControlStateNormal];
 
+  NSString *audioIdStatus = [state[@"audio_id_status"] isKindOfClass:[NSString class]]
+                                ? state[@"audio_id_status"]
+                                : @"";
   NSDictionary *lastAudioId = [state[@"last_audio_id"] isKindOfClass:[NSDictionary class]]
                                   ? state[@"last_audio_id"]
                                   : nil;
   if (identifying) {
     self.audioIdNote.text = @"Audio identification in progress...";
+    self.audioIdNote.textColor = [UIColor secondaryLabelColor];
+  } else if (audioIdStatus.length > 0 && lastAudioId == nil) {
+    self.audioIdNote.text = audioIdStatus;
     self.audioIdNote.textColor = [UIColor secondaryLabelColor];
   } else if (lastAudioId) {
     BOOL matched = [lastAudioId[@"matched"] isKindOfClass:[NSNumber class]] &&
@@ -1775,6 +1785,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 @property(nonatomic, copy) NSString *activeCodec;
 @property(nonatomic, copy) NSString *activeOrder;
 @property(nonatomic, assign) NSInteger bitrateMin;
+@property(nonatomic, assign) NSInteger votesMin;
 @property(nonatomic, assign) BOOL httpsOnly;
 @property(nonatomic, copy) NSString *currentQuery;
 @property(nonatomic, strong) NSArray<NSDictionary *> *countries;
@@ -1811,6 +1822,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   self.activeCodec = @"";
   self.activeOrder = @"votes";
   self.bitrateMin = 0;
+  self.votesMin = 0;
   self.httpsOnly = NO;
   self.currentQuery = @"";
   self.catalogSyncing = NO;
@@ -1920,7 +1932,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       self.activeOrder.length > 0 && ![self.activeOrder isEqualToString:@"votes"];
   return query.length > 0 || self.activeTag.length > 0 || self.activeCountry.length > 0 ||
          self.activeCountryCode.length > 0 || self.activeLanguage.length > 0 ||
-         self.activeCodec.length > 0 || self.bitrateMin > 0 || self.httpsOnly ||
+         self.activeCodec.length > 0 || self.bitrateMin > 0 || self.votesMin > 0 || self.httpsOnly ||
          nonDefaultSort;
 }
 
@@ -1932,22 +1944,31 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   self.activeCodec = @"";
   self.activeOrder = @"votes";
   self.bitrateMin = 0;
+  self.votesMin = 0;
   self.httpsOnly = NO;
   self.currentQuery = @"";
   self.searchBar.text = @"";
 }
 
 - (NSString *)sortButtonTitleForOrder:(NSString *)order {
-  if ([order isEqualToString:@"clickcount"]) return @"Trending";
+  if ([order isEqualToString:@"clickcount"]) return @"Most Clicked";
   if ([order isEqualToString:@"name"]) return @"Name A-Z";
-  if ([order isEqualToString:@"bitrate"]) return @"Bitrate";
-  return @"Votes";
+  if ([order isEqualToString:@"bitrate"]) return @"Bitrate High";
+  if ([order isEqualToString:@"country"]) return @"Country A-Z";
+  if ([order isEqualToString:@"language"]) return @"Language A-Z";
+  if ([order isEqualToString:@"codec"]) return @"Codec A-Z";
+  if ([order isEqualToString:@"random"]) return @"Surprise";
+  return @"Most Voted";
 }
 
 - (NSString *)sortSummaryNameForOrder:(NSString *)order {
-  if ([order isEqualToString:@"clickcount"]) return @"Trending";
+  if ([order isEqualToString:@"clickcount"]) return @"Most Clicked";
   if ([order isEqualToString:@"name"]) return @"Name";
   if ([order isEqualToString:@"bitrate"]) return @"Bitrate";
+  if ([order isEqualToString:@"country"]) return @"Country A-Z";
+  if ([order isEqualToString:@"language"]) return @"Language A-Z";
+  if ([order isEqualToString:@"codec"]) return @"Codec A-Z";
+  if ([order isEqualToString:@"random"]) return @"Surprise";
   return @"Votes";
 }
 
@@ -1974,6 +1995,9 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   if (self.bitrateMin > 0) {
     [parts addObject:[NSString stringWithFormat:@"Bitrate≥%ld", (long)self.bitrateMin]];
   }
+  if (self.votesMin > 0) {
+    [parts addObject:[NSString stringWithFormat:@"Votes≥%ld", (long)self.votesMin]];
+  }
   if (self.httpsOnly) {
     [parts addObject:@"HTTPS"];
   }
@@ -1994,7 +2018,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                      self.activeCountry ?: @"", self.activeCountryCode ?: @"",
                      self.activeLanguage ?: @"", self.activeTag ?: @"",
                      self.activeCodec ?: @"", self.activeOrder ?: @"",
-                     (long)self.bitrateMin, self.httpsOnly ? 1 : 0,
+                     (long)self.bitrateMin, (long)self.votesMin, self.httpsOnly ? 1 : 0,
                      (long)self.catalogProgress, self.catalogSyncing ? 1 : 0,
                      (long)self.countries.count, (long)self.languages.count,
                      (long)self.tags.count, hasFilters ? 1 : 0,
@@ -2050,6 +2074,15 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                   action:@selector(onBitrateFilterTapped)
         forControlEvents:UIControlEventTouchUpInside];
   [self.filterStack addArrangedSubview:bitrateBtn];
+
+  NSString *votesTitle = self.votesMin > 0
+                             ? [NSString stringWithFormat:@"Votes: %ld+", (long)self.votesMin]
+                             : @"Votes: Any";
+  UIButton *votesBtn = PRMakeExploreChip(votesTitle, self.votesMin > 0);
+  [votesBtn addTarget:self
+                action:@selector(onVotesFilterTapped)
+      forControlEvents:UIControlEventTouchUpInside];
+  [self.filterStack addArrangedSubview:votesBtn];
 
   BOOL nonDefaultSort =
       self.activeOrder.length > 0 && ![self.activeOrder isEqualToString:@"votes"];
@@ -2263,7 +2296,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 }
 
 - (NSArray<PRFilterPickerItem *> *)sortPickerItems {
-  NSArray<NSString *> *orders = @[ @"votes", @"clickcount", @"name", @"bitrate" ];
+  NSArray<NSString *> *orders = @[ @"votes", @"clickcount", @"name", @"bitrate", @"country", @"language", @"codec", @"random" ];
   NSMutableArray<PRFilterPickerItem *> *out = [NSMutableArray array];
   for (NSString *order in orders) {
     PRFilterPickerItem *item = [[PRFilterPickerItem alloc] init];
@@ -2392,6 +2425,36 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                          }];
 }
 
+- (void)onVotesFilterTapped {
+  NSArray<NSNumber *> *values = @[@0, @50, @200, @500, @1000];
+  NSMutableArray<PRFilterPickerItem *> *items = [NSMutableArray array];
+  for (NSNumber *num in values) {
+    NSInteger v = num.integerValue;
+    PRFilterPickerItem *item = [[PRFilterPickerItem alloc] init];
+    item.title = v == 0 ? @"Any votes" : [NSString stringWithFormat:@"%ld+ votes", (long)v];
+    item.value = item.title;
+    item.selected = (self.votesMin == v);
+    [items addObject:item];
+  }
+  __weak typeof(self) weakSelf = self;
+  [self presentPickerWithTitle:@"Minimum Votes"
+                         items:items
+                    showSearch:NO
+                    headerNote:@"Tap active value to clear to Any"
+                         block:^(PRFilterPickerItem *item) {
+                           PRExploreViewController *strongSelf = weakSelf;
+                           if (!strongSelf) return;
+                           NSInteger chosen = 0;
+                           if ([item.title isEqualToString:@"50+ votes"]) chosen = 50;
+                           else if ([item.title isEqualToString:@"200+ votes"]) chosen = 200;
+                           else if ([item.title isEqualToString:@"500+ votes"]) chosen = 500;
+                           else if ([item.title isEqualToString:@"1000+ votes"]) chosen = 1000;
+                           strongSelf.votesMin = (chosen == strongSelf.votesMin) ? 0 : chosen;
+                           [strongSelf triggerSearchWithOffset:0 append:0];
+                           [strongSelf rebuildFilterBarIfNeeded];
+                         }];
+}
+
 - (void)onSortFilterTapped {
   NSArray<PRFilterPickerItem *> *items = [self sortPickerItems];
   __weak typeof(self) weakSelf = self;
@@ -2445,7 +2508,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   const char *coC = codec.length > 0 ? codec.UTF8String : "";
   const char *oC = order.UTF8String;
   pradio_ios_search_directory_v2(qC, tC, cC, ccC, lC, coC, (int)self.bitrateMin,
-                                 self.httpsOnly ? 1 : 0, oC, offset, 60, append);
+                                 (int)self.votesMin, self.httpsOnly ? 1 : 0, oC, offset, 60, append);
 }
 
 - (void)performCurrentFilterSearch {
@@ -2988,6 +3051,10 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                      [state[@"audio_id_in_flight"] boolValue];
   [self.identifyButton setTitle:(identifying ? @"Identifying..." : @"Identify Song")
                        forState:UIControlStateNormal];
+  BOOL checkingAI = [state[@"llm_check_in_flight"] isKindOfClass:[NSNumber class]] &&
+                    [state[@"llm_check_in_flight"] boolValue];
+  [self.checkButton setTitle:(checkingAI ? @"Checking..." : @"Check AI")
+                    forState:UIControlStateNormal];
 
   // Rebuild recent decisions list only when changed.
   NSArray *recent = [state[@"recent_decisions"] isKindOfClass:[NSArray class]]
@@ -3512,7 +3579,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.4.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.5.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3630,7 +3697,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 1) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.4.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.5.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];

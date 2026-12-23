@@ -372,7 +372,7 @@ class AcousticAnalyzer {
         compute_loop_periodicity(out.sub_fps, out.features.silence_ratio);
 
     // Preliminary heuristic content type from acoustic features.
-    if (out.features.silence_ratio > 0.90) {
+    if (out.features.silence_ratio > 0.95 && out.features.rms_db < -52.0) {
       out.features.heuristic_type = ContentType::silence;
     } else {
       out.features.heuristic_type = ContentType::unknown;
@@ -438,7 +438,7 @@ class AcousticAnalyzer {
     const double rms = std::sqrt(mean_sq);
     af.rms_db =
         std::clamp(20.0 * std::log10(std::max(rms, 1e-3)), -60.0, 0.0);
-    af.is_silent = (af.rms_db < -50.0);
+    af.is_silent = (af.rms_db < -55.0);
     af.zcr = static_cast<double>(crossings) /
              static_cast<double>(kFftSize - 1);
 

@@ -59,6 +59,9 @@ struct ViewState {
   AcousticFeatures acoustic;
   UniquenessDecision last_decision;
   std::vector<UniquenessDecision> recent_decisions;
+  std::vector<HistoryEntry> history;
+  std::string audio_id_status;
+  std::string last_action_note;
   std::vector<ProbeResult> probe_results;
   std::size_t vault_blocks = 0;
   std::size_t vault_landmarks = 0;
@@ -75,6 +78,7 @@ struct ViewState {
   std::string explore_country_code;
   std::string explore_codec;
   std::int32_t explore_bitrate_min = 0;
+  std::int32_t explore_votes_min = 0;
   bool explore_https_only = false;
   std::string explore_order = "votes";
   bool explore_expand_countries = false;
@@ -99,7 +103,7 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.4.0";
+  std::string app_version = "0.5.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
@@ -176,6 +180,31 @@ public:
     }
   }
 
+  // A pill whose request is built at press time from live input fields, so
+  // editing a text box and immediately pressing Apply never sends stale text.
+  ActionPill(app::RequestQueue* queue,
+             std::function<app::Request()> action_provider,
+             std::string label,
+             skia::SkColor bg,
+             skia::SkColor hover_bg,
+             skia::SkColor fg,
+             std::optional<skiff::nodes::IconShape> icon_shape = std::nullopt,
+             float height = 40.0f,
+             float radius = metrics::kPillRadius,
+             float min_width = 0.0f)
+      : ActionPill(queue,
+                   app::Request{app::req::DismissToast{}},
+                   std::move(label),
+                   bg,
+                   hover_bg,
+                   fg,
+                   std::move(icon_shape),
+                   height,
+                   radius,
+                   min_width) {
+    action_provider_ = std::move(action_provider);
+  }
+
   void forEachChild(auto&& f) {
     if (icon_) f(*icon_);
     f(text_);
@@ -193,13 +222,16 @@ public:
 
   [[nodiscard]] bool onClick(float x, float y) {
     if (!fState.fBounds.contains(x, y)) return false;
-    if (queue_ != nullptr) queue_->push(action_);
+    if (queue_ != nullptr) {
+      queue_->push(action_provider_ ? action_provider_() : action_);
+    }
     return true;
   }
 
 private:
   app::RequestQueue* queue_ = nullptr;
   app::Request action_;
+  std::function<app::Request()> action_provider_;
   std::string label_str_;
   std::optional<skiff::nodes::Icon> icon_;
   TextLabel text_;
@@ -496,31 +528,48 @@ public:
             app::Request action,
             bool on,
             const theme::Paints& p)
-      : label_(label, metrics::kFontLabel, p.text_primary, true, true),
+      : label_(label, metrics::kFontLabel, p.text_primary, true, false),
         toggle_(queue, std::move(action), on, p) {
     this->setHorizontal();
     this->setGap(12.0f);
+    this->fStack.wrap = false;
     fStack.crossAlign = skiff::scene::align::kMiddle;
+    label_col_.setHorizontal();
+    label_col_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec col_spec;
+    col_spec.grow = skiff::scene::axes::kX;
+    col_spec.fillY = true;
+    label_col_.apply(col_spec);
     skiff::scene::Spec label_spec;
-    label_spec.grow = skiff::scene::axes::kX;
+    label_spec.fillX = true;
     label_spec.autoSize = skiff::scene::axes::kY;
     label_.apply(label_spec);
+    label_col_.item = &label_;
     skiff::scene::Spec spec;
     spec.fillX = true;
     spec.height = 44.0f;
+    spec.autoSize = skiff::scene::axes::kNone;
     spec.padding = {0.0f, 6.0f, 0.0f, 6.0f};
     this->apply(spec);
   }
 
   void forEachChild(auto&& f) {
-    f(label_);
+    f(label_col_);
     f(toggle_);
   }
 
 private:
+  struct LabelCol : public skiff::nodes::Stack {
+    TextLabel* item = nullptr;
+    void forEachChild(auto&& f) {
+      if (item) f(*item);
+    }
+  };
   TextLabel label_;
+  LabelCol label_col_;
   ToggleSwitch toggle_;
 };
+
 
 class SegmentButton : public skiff::nodes::Stack {
 public:

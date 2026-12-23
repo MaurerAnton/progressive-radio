@@ -106,6 +106,7 @@ public:
                      false),
         codec_section_("Codec", v.paints),
         bitrate_section_("Bitrate", v.paints),
+        votes_section_("Min Votes", v.paints),
         countries_section_("Countries", v.paints),
         languages_section_("Languages", v.paints),
         tags_section_("Tags", v.paints) {
@@ -137,6 +138,7 @@ public:
       r.language = std::move(language);
       r.codec = std::move(codec);
       r.bitrate_min = bitrate_min;
+      r.votes_min = v.explore_votes_min;
       r.https_only = https_only;
       r.order = order.empty() ? std::string("votes") : std::move(order);
       r.offset = offset;
@@ -206,6 +208,35 @@ public:
         std::nullopt,
         36.0f,
         16.0f);
+    {
+      constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kMoreOrders = {{
+          {"clickcount", "Most Clicked"},
+          {"country", "Country A-Z"},
+          {"language", "Language A-Z"},
+          {"codec", "Codec A-Z"},
+          {"random", "Surprise"},
+      }};
+      for (const auto& [order_key, label] : kMoreOrders) {
+        const bool active = (current_order == order_key);
+        action_btns_.emplace_back(
+            queue,
+            make_search_req(v.explore_tag,
+                            v.explore_country,
+                            v.explore_country_code,
+                            v.explore_language,
+                            v.explore_codec,
+                            v.explore_bitrate_min,
+                            v.explore_https_only,
+                            std::string(order_key)),
+            std::string(label),
+            active ? v.paints.accent : v.paints.button_bg,
+            active ? v.paints.accent_hover : v.paints.button_hover,
+            active ? v.paints.on_accent : v.paints.text_primary,
+            std::nullopt,
+            36.0f,
+            16.0f);
+      }
+    }
     action_btns_.emplace_back(
         queue,
         make_search_req(v.explore_tag,
@@ -244,7 +275,7 @@ public:
         !v.explore_query.empty() || !v.explore_tag.empty() ||
         !v.explore_country.empty() || !v.explore_country_code.empty() ||
         !v.explore_language.empty() || !v.explore_codec.empty() ||
-        v.explore_bitrate_min > 0 || v.explore_https_only ||
+        v.explore_bitrate_min > 0 || v.explore_votes_min > 0 || v.explore_https_only ||
         (!current_order.empty() && current_order != "votes");
     if (has_active_filter) {
       app::req::SearchDirectory clear_req;
@@ -326,6 +357,39 @@ public:
     }
     bitrate_section_.pills.items = &bitrate_btns_;
 
+    constexpr std::array<std::pair<std::int32_t, std::string_view>, 5> kVotes = {{
+        {0, "Any"},
+        {50, "50+"},
+        {200, "200+"},
+        {500, "500+"},
+        {1000, "1000+"},
+    }};
+    votes_btns_.reserve(kVotes.size());
+    for (const auto& [threshold, label] : kVotes) {
+      const bool active = (threshold == 0) ? (v.explore_votes_min <= 0)
+                                           : (v.explore_votes_min == threshold);
+      auto r = make_search_req(v.explore_tag,
+                               v.explore_country,
+                               v.explore_country_code,
+                               v.explore_language,
+                               v.explore_codec,
+                               v.explore_bitrate_min,
+                               v.explore_https_only,
+                               current_order);
+      r.votes_min = active ? 0 : threshold;
+      votes_btns_.emplace_back(
+          queue,
+          std::move(r),
+          std::string(label),
+          active ? v.paints.accent_soft : v.paints.card_elevated,
+          active ? v.paints.accent_soft : v.paints.button_hover,
+          active ? v.paints.on_accent_soft : v.paints.text_primary,
+          std::nullopt,
+          34.0f,
+          16.0f);
+    }
+    votes_section_.pills.items = &votes_btns_;
+
     constexpr std::size_t kCollapsedFacetLimit = 12;
 
     struct CountryEntry {
@@ -350,18 +414,6 @@ public:
     if (v.explore_expand_countries) {
       visible_countries.reserve(country_entries.size());
       for (const auto& e : country_entries) visible_countries.push_back(&e);
-    } else {
-      for (std::size_t i = kCollapsedFacetLimit; i < country_entries.size(); ++i) {
-        if (country_entries[i].active) {
-          visible_countries.push_back(&country_entries[i]);
-          break;
-        }
-      }
-      std::size_t added = 0;
-      for (std::size_t i = 0; i < country_entries.size() && added < kCollapsedFacetLimit; ++i) {
-        visible_countries.push_back(&country_entries[i]);
-        ++added;
-      }
     }
 
     country_btns_.reserve(visible_countries.size());
@@ -389,11 +441,17 @@ public:
           16.0f);
     }
     countries_section_.pills.items = &country_btns_;
-    if (country_entries.size() > kCollapsedFacetLimit) {
+    {
+      const std::string active_label =
+          !v.explore_country.empty() ? v.explore_country
+          : (!v.explore_country_code.empty() ? v.explore_country_code : std::string{});
       const std::string toggle_label =
           v.explore_expand_countries
-              ? std::string("Show top")
-              : std::format("Show all ({})", country_entries.size());
+              ? (active_label.empty() ? std::string("Hide countries")
+                                      : "Country: " + active_label + " (hide)")
+              : (active_label.empty()
+                     ? std::format("Select country ({})", country_entries.size())
+                     : "Country: " + active_label);
       countries_section_.header.toggle = std::make_unique<ActionPill>(
           queue,
           app::req::ToggleExploreFacet{.section = "countries",
@@ -425,18 +483,6 @@ public:
     if (v.explore_expand_languages) {
       visible_languages.reserve(language_entries.size());
       for (const auto& e : language_entries) visible_languages.push_back(&e);
-    } else {
-      for (std::size_t i = kCollapsedFacetLimit; i < language_entries.size(); ++i) {
-        if (language_entries[i].active) {
-          visible_languages.push_back(&language_entries[i]);
-          break;
-        }
-      }
-      std::size_t added = 0;
-      for (std::size_t i = 0; i < language_entries.size() && added < kCollapsedFacetLimit; ++i) {
-        visible_languages.push_back(&language_entries[i]);
-        ++added;
-      }
     }
 
     language_btns_.reserve(visible_languages.size());
@@ -463,11 +509,14 @@ public:
           16.0f);
     }
     languages_section_.pills.items = &language_btns_;
-    if (language_entries.size() > kCollapsedFacetLimit) {
+    {
       const std::string toggle_label =
           v.explore_expand_languages
-              ? std::string("Show top")
-              : std::format("Show all ({})", language_entries.size());
+              ? (v.explore_language.empty() ? std::string("Hide languages")
+                                            : "Language: " + v.explore_language + " (hide)")
+              : (v.explore_language.empty()
+                     ? std::format("Select language ({})", language_entries.size())
+                     : "Language: " + v.explore_language);
       languages_section_.header.toggle = std::make_unique<ActionPill>(
           queue,
           app::req::ToggleExploreFacet{.section = "languages",
@@ -496,18 +545,6 @@ public:
       if (v.explore_expand_tags) {
         visible_tags.reserve(tag_entries.size());
         for (const auto& e : tag_entries) visible_tags.push_back(&e);
-      } else {
-        for (std::size_t i = kCollapsedFacetLimit; i < tag_entries.size(); ++i) {
-          if (tag_entries[i].active) {
-            visible_tags.push_back(&tag_entries[i]);
-            break;
-          }
-        }
-        std::size_t added = 0;
-        for (std::size_t i = 0; i < tag_entries.size() && added < kCollapsedFacetLimit; ++i) {
-          visible_tags.push_back(&tag_entries[i]);
-          ++added;
-        }
       }
       tag_btns_.reserve(visible_tags.size());
       for (const FacetEntry* e : visible_tags) {
@@ -533,27 +570,29 @@ public:
             16.0f);
       }
       tags_section_.pills.items = &tag_btns_;
-      if (tag_entries.size() > kCollapsedFacetLimit) {
-        const std::string toggle_label =
-            v.explore_expand_tags
-                ? std::string("Show top")
-                : std::format("Show all ({})", tag_entries.size());
-        tags_section_.header.toggle = std::make_unique<ActionPill>(
-            queue,
-            app::req::ToggleExploreFacet{.section = "tags",
-                                         .expanded = !v.explore_expand_tags},
-            toggle_label,
-            v.paints.button_bg,
-            v.paints.button_hover,
-            v.paints.text_primary,
-            std::nullopt,
-            30.0f,
-            14.0f);
-      }
+      const std::string toggle_label =
+          v.explore_expand_tags
+              ? (v.explore_tag.empty() ? std::string("Hide tags")
+                                       : "Tag: " + v.explore_tag + " (hide)")
+              : (v.explore_tag.empty()
+                     ? std::format("Select tag ({})", tag_entries.size())
+                     : "Tag: " + v.explore_tag);
+      tags_section_.header.toggle = std::make_unique<ActionPill>(
+          queue,
+          app::req::ToggleExploreFacet{.section = "tags",
+                                       .expanded = !v.explore_expand_tags},
+          toggle_label,
+          v.paints.button_bg,
+          v.paints.button_hover,
+          v.paints.text_primary,
+          std::nullopt,
+          30.0f,
+          14.0f);
     } else {
       constexpr std::array<std::string_view, 8> kTags = {
           "jazz", "rock", "pop", "news", "classical", "electronic", "lofi", "ambient",
       };
+      if (v.explore_expand_tags) {
       tag_btns_.reserve(kTags.size());
       for (const auto tag : kTags) {
         const bool active = !active_tag_lower.empty() && active_tag_lower == tag;
@@ -577,6 +616,25 @@ public:
             16.0f);
       }
       tags_section_.pills.items = &tag_btns_;
+      }
+      const std::string toggle_label =
+          v.explore_expand_tags
+              ? (v.explore_tag.empty() ? std::string("Hide tags")
+                                       : "Tag: " + v.explore_tag + " (hide)")
+              : (v.explore_tag.empty()
+                     ? std::format("Select tag ({})", kTags.size())
+                     : "Tag: " + v.explore_tag);
+      tags_section_.header.toggle = std::make_unique<ActionPill>(
+          queue,
+          app::req::ToggleExploreFacet{.section = "tags",
+                                       .expanded = !v.explore_expand_tags},
+          toggle_label,
+          v.paints.button_bg,
+          v.paints.button_hover,
+          v.paints.text_primary,
+          std::nullopt,
+          30.0f,
+          14.0f);
     }
 
     rows_.reserve(v.directory_results.size());
@@ -613,15 +671,10 @@ public:
     f(top_row_);
     f(codec_section_);
     f(bitrate_section_);
-    if (!country_btns_.empty()) {
-      f(countries_section_);
-    }
-    if (!language_btns_.empty()) {
-      f(languages_section_);
-    }
-    if (!tag_btns_.empty()) {
-      f(tags_section_);
-    }
+    f(votes_section_);
+    f(countries_section_);
+    f(languages_section_);
+    f(tags_section_);
     f(status_note_);
     for (auto& r : rows_) f(r);
     if (load_more_btn_) f(*load_more_btn_);
@@ -636,6 +689,7 @@ private:
     if (!v.explore_language.empty()) ++count;
     if (!v.explore_codec.empty()) ++count;
     if (v.explore_bitrate_min > 0) ++count;
+    if (v.explore_votes_min > 0) ++count;
     if (v.explore_https_only) ++count;
     return count;
   }
@@ -765,6 +819,7 @@ private:
   TextLabel status_note_;
   FacetSection codec_section_;
   FacetSection bitrate_section_;
+  FacetSection votes_section_;
   FacetSection countries_section_;
   FacetSection languages_section_;
   FacetSection tags_section_;
@@ -772,6 +827,7 @@ private:
   PillWrap top_row_;
   std::vector<ActionPill> codec_btns_;
   std::vector<ActionPill> bitrate_btns_;
+  std::vector<ActionPill> votes_btns_;
   std::vector<ActionPill> country_btns_;
   std::vector<ActionPill> language_btns_;
   std::vector<ActionPill> tag_btns_;

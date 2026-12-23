@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+diff --git a/src/platform/window.cc b/src/platform/window.cc
+index 2314d88..ba32cea 100644
+--- a/src/platform/window.cc
++++ b/src/platform/window.cc
+@@ -606,6 +606,9 @@ int run(App& app, const options& how, const events::kinds& kinds) {
+               break;
+             on_screen = true;
+             hooks::shown_changed(app, true);
++            kept_frame.reset();
++            kept_frame_for = nullptr;
++            overlays.clear();
+             scene.state().invalidateLayout();
+             redraw = true;
+             break;
+@@ -614,6 +617,9 @@ int run(App& app, const options& how, const events::kinds& kinds) {
+               break;
+             on_screen = true;
+             hooks::shown_changed(app, true);
++            kept_frame.reset();
++            kept_frame_for = nullptr;
++            overlays.clear();
+             scene.state().invalidateLayout();
+             redraw = true;
+             break;

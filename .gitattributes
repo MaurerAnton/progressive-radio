@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Patch files are content-hashed by cme-lock.json, so Git must keep their LF bytes on every platform.
+*.patch -text
+fonts/*.ttf binary

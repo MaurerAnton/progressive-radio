@@ -163,8 +163,9 @@ jobs:
           Get-ChildItem build-windows -Recurse -Filter "*.dll" | ForEach-Object { Copy-Item $_.FullName $staging\ -ErrorAction SilentlyContinue }
           Copy-Item LICENSE "$staging\LICENSE"
           New-Item -ItemType Directory -Force -Path "$staging\fonts" | Out-Null
-          Copy-Item fonts\OpenSans-Regular.ttf,fonts\OpenSans-SemiBold.ttf "$staging\fonts\" -ErrorAction SilentlyContinue
+          Copy-Item fonts\OpenSans-Regular.ttf,fonts\OpenSans-SemiBold.ttf,fonts\NotoSansArabic-Regular.ttf,fonts\NotoSansTifinagh-Regular.ttf "$staging\fonts\" -ErrorAction SilentlyContinue
           Copy-Item fonts\OFL "$staging\fonts\OFL" -ErrorAction SilentlyContinue
+          Copy-Item fonts\OFL-Noto "$staging\fonts\OFL-Noto" -ErrorAction SilentlyContinue
           Compress-Archive -Path "$staging\*" -DestinationPath "dist-windows\progressive-radio-windows-${{ matrix.arch }}.zip" -Force
       - name: Upload
         uses: actions/upload-artifact@v4

@@ -501,7 +501,7 @@ UniquenessDecision compute_low_ram_heuristic_decision(
   decision.confidence = std::clamp(1.0 - novelty, 0.05, 0.95);
   decision.reason = "deterministic low-RAM acoustic heuristic";
 
-  if (a.silence_ratio >= 0.85 || a.rms_db <= -55.0) {
+  if (a.silence_ratio > 0.95 && a.rms_db < -52.0) {
     decision.is_unique = false;
     decision.content_type = ContentType::silence;
     decision.confidence = std::clamp(a.silence_ratio, 0.5, 0.98);

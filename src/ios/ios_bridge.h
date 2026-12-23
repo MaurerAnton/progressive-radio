@@ -58,6 +58,8 @@ void pradio_ios_mark_heard(void);
 void pradio_ios_toggle_pin(void);
 void pradio_ios_announce_now(void);
 void pradio_ios_identify_track(void);
+void pradio_ios_replay_history_entry(long long played_epoch_ms);
+void pradio_ios_clear_track_history(void);
 void pradio_ios_check_uniqueness_now(void);
 void pradio_ios_set_sleep_timer_minutes(int minutes);
 
@@ -79,7 +81,7 @@ void pradio_ios_search_directory_ex(const char* query, const char* tag, const ch
 // sorting order ("votes", "clickcount", "name", "bitrate").
 void pradio_ios_search_directory_v2(const char* query, const char* tag, const char* country,
                                     const char* country_code, const char* language,
-                                    const char* codec, int bitrate_min, int https_only,
+                                    const char* codec, int bitrate_min, int votes_min, int https_only,
                                     const char* order, int offset, int limit, int append);
 void pradio_ios_refresh_catalog(void);
 void pradio_ios_load_directory_facets(void);

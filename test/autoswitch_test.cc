@@ -182,4 +182,31 @@ PRADIO_TEST(autoswitch, silence_skip_enabled_switches_after_confirmations) {
   }
 }
 
+PRADIO_TEST(autoswitch, brief_low_confidence_silence_is_ignored_when_enabled) {
+  AutoSwitchPolicy policy;
+  UniquenessConfig cfg;
+  cfg.mode = UniquenessMode::algorithmic;
+  cfg.auto_switch_enabled = true;
+  cfg.min_listen_sec = 10;
+  cfg.switch_cooldown_sec = 30;
+  cfg.confirm_checks = 1;
+  cfg.novelty_threshold = 0.65;
+  cfg.silence_skip_enabled = true;
+
+  const std::vector<ProbeResult> cands = {
+      ProbeResult{.station_id = "st-b", .station_name = "Beta FM", .novelty_score = 0.9, .reachable = true},
+  };
+  const UniquenessDecision quiet_dec{
+      .is_unique = false,
+      .confidence = 0.55,
+      .content_type = ContentType::silence,
+      .reason = "Brief quiet passage",
+      .source = "algorithmic",
+  };
+  policy.on_station_started("st-a", true, 1000);
+  const auto ev = policy.evaluate(cfg, "st-a", "Song", quiet_dec, cands, 20000);
+  EXPECT_FALSE(ev.should_switch);
+  EXPECT_EQ(ev.reason, "brief quiet passage ignored");
+}
+
 int main() { return pradio::tests::run(); }

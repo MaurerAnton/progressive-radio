@@ -2,7 +2,7 @@
 // pradio.version implementation bridge: supplies the build version C string.
 
 #ifndef PRADIO_VERSION_STR
-#define PRADIO_VERSION_STR "0.4.0-dev"
+#define PRADIO_VERSION_STR "0.5.0-dev"
 #endif
 
 extern "C" const char* pradio_version_cstr() {

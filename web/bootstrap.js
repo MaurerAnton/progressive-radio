@@ -42,9 +42,13 @@
     sessionStorage.removeItem('pradio-isolation-reload');
 
     try {
-      await document.fonts.load('14px "Open Sans"');
+      await Promise.all([
+        document.fonts.load('14px "Open Sans"'),
+        document.fonts.load('14px "Noto Sans Arabic"'),
+        document.fonts.load('14px "Noto Sans Tifinagh"'),
+      ]);
     } catch {
-      // The client falls back to its default face when Open Sans is unavailable.
+      // The client falls back to its default face when bundled fonts are unavailable.
     }
 
     const response = await fetch('./build.json', { cache: 'no-store' });

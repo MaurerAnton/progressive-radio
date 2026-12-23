@@ -140,7 +140,9 @@ jobs:
           PLIST
           cp LICENSE "$app/Contents/Resources/LICENSE"
           cp fonts/OFL "$app/Contents/Resources/fonts/OFL" 2>/dev/null || true
+          cp fonts/OFL-Noto "$app/Contents/Resources/fonts/OFL-Noto" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            fonts/NotoSansArabic-Regular.ttf fonts/NotoSansTifinagh-Regular.ttf \
             "$app/Contents/Resources/fonts/" 2>/dev/null || true
           tar -czf "build-macos-arm64/${name}.tar.gz" -C "build-macos-arm64/${name}" progressive-radio.app
       - name: Build static LLVM 23 libc++ for x86_64
@@ -249,7 +251,9 @@ jobs:
           PLIST
           cp LICENSE "$app/Contents/Resources/LICENSE"
           cp fonts/OFL "$app/Contents/Resources/fonts/OFL" 2>/dev/null || true
+          cp fonts/OFL-Noto "$app/Contents/Resources/fonts/OFL-Noto" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            fonts/NotoSansArabic-Regular.ttf fonts/NotoSansTifinagh-Regular.ttf \
             "$app/Contents/Resources/fonts/" 2>/dev/null || true
           tar -czf "build-macos-x86_64/${name}.tar.gz" -C "build-macos-x86_64/${name}" progressive-radio.app
       - name: Upload arm64

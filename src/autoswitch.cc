@@ -110,11 +110,20 @@ class AutoSwitchPolicy {
       out.reason = "switch cooldown active";
       return out;
     }
-    if (!cfg.silence_skip_enabled &&
-        decision.content_type == ContentType::silence) {
-      consecutive_non_unique_ = 0;
-      out.reason = "silence skipping is disabled";
-      return out;
+    if (decision.content_type == ContentType::silence) {
+      if (!cfg.silence_skip_enabled) {
+        consecutive_non_unique_ = 0;
+        out.reason = "silence skipping is disabled";
+        return out;
+      }
+      // When enabled, only sustained dead-air (high confidence) silence may
+      // trigger a switch, and it always requires multiple confirmation checks
+      // so brief intentional pauses or station IDs never flip stations.
+      if (decision.confidence < 0.90) {
+        consecutive_non_unique_ = 0;
+        out.reason = "brief quiet passage ignored";
+        return out;
+      }
     }
 
     const bool explicit_ad_or_repeat =

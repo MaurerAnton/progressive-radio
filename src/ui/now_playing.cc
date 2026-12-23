@@ -15,6 +15,73 @@ import :components;
 
 export namespace pradio::ui {
 
+
+class HistoryRow : public skiff::nodes::Stack {
+public:
+  HistoryRow(app::RequestQueue* queue,
+             const HistoryEntry& entry,
+             const theme::Paints& p)
+      : col_(entry, p),
+        replay_btn_(queue,
+                    app::req::ReplayHistoryEntry{.played_epoch_ms = entry.played_epoch_ms},
+                    "Replay",
+                    p.button_bg,
+                    p.button_hover,
+                    p.text_primary,
+                    icons::play(),
+                    32.0f,
+                    14.0f) {
+    this->setHorizontal();
+    this->setGap(8.0f);
+    fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec spec;
+    spec.fillX = true;
+    spec.autoSize = skiff::scene::axes::kY;
+    spec.padding = {8.0f, 10.0f, 8.0f, 10.0f};
+    spec.cornerRadius = 12.0f;
+    spec.background = p.card_bg;
+    spec.border = skiff::scene::Border{p.divider, 1.0f};
+    this->apply(spec);
+  }
+
+  void forEachChild(auto&& f) {
+    f(col_);
+    f(replay_btn_);
+  }
+
+private:
+  struct Col : public skiff::nodes::Stack {
+    Col(const HistoryEntry& e, const theme::Paints& p)
+        : title_(e.track_title.empty() ? e.station_name : e.track_title,
+                 metrics::kFontLabel,
+                 p.text_primary,
+                 true,
+                 true),
+          meta_(std::format("{} | {}s{}",
+                            e.station_name.empty() ? "Radio" : e.station_name,
+                            e.duration_sec,
+                            e.was_auto_switched ? " | auto-switch" : ""),
+                metrics::kFontCaption,
+                p.text_secondary,
+                false,
+                true) {
+      this->setGap(2.0f);
+      skiff::scene::Spec spec;
+      spec.autoSize = skiff::scene::axes::kY;
+      spec.grow = skiff::scene::axes::kX;
+      this->apply(spec);
+    }
+    TextLabel title_;
+    TextLabel meta_;
+    void forEachChild(auto&& f) {
+      f(title_);
+      f(meta_);
+    }
+  };
+  Col col_;
+  ActionPill replay_btn_;
+};
+
 class NowPlayingPage : public skiff::nodes::Stack {
 public:
   NowPlayingPage(app::RequestQueue* queue, const ViewState& v)
@@ -139,7 +206,7 @@ public:
                       16.0f),
         check_btn_(queue,
                    app::req::ForceUniquenessCheck{},
-                   "Check AI",
+                   v.llm_check_in_flight ? "Checking..." : "Check AI",
                    v.paints.button_bg,
                    v.paints.button_hover,
                    v.paints.text_primary,
@@ -154,6 +221,22 @@ public:
                                                                           : v.paints.text_muted),
                        false,
                        true),
+        action_note_(v.last_action_note.empty() ? std::string("Tap Check AI for an on-demand verdict")
+                                                : v.last_action_note,
+                     metrics::kFontCaption,
+                     v.last_action_note.empty() ? v.paints.text_muted : v.paints.text_secondary,
+                     false,
+                     true),
+        history_title_("Track Log & Replay", metrics::kFontCaption, v.paints.text_muted, true, true),
+        history_clear_btn_(queue,
+                           app::req::ClearTrackHistory{},
+                           "Clear",
+                           v.paints.button_bg,
+                           v.paints.button_hover,
+                           v.paints.danger,
+                           std::nullopt,
+                           30.0f,
+                           14.0f),
         vol_label_(build_volume_sleep_summary(v),
                    metrics::kFontLabel,
                    v.paints.text_secondary,
@@ -270,6 +353,27 @@ public:
     spec.padding = {metrics::kSpaceMd, metrics::kSpaceMd, metrics::kSpaceLg, metrics::kSpaceMd};
     this->apply(spec);
 
+    history_card_.setGap(8.0f);
+    skiff::scene::Spec hist_spec;
+    hist_spec.fillX = true;
+    hist_spec.autoSize = skiff::scene::axes::kY;
+    hist_spec.padding = {14.0f, 16.0f, 14.0f, 16.0f};
+    hist_spec.cornerRadius = metrics::kCardRadius;
+    hist_spec.background = v.paints.card_bg;
+    hist_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
+    history_card_.apply(hist_spec);
+    history_title_.setText(std::format("Track Log & Replay ({} entries)", v.history.size()));
+    {
+      const std::size_t max_rows = 8;
+      const std::size_t start = v.history.size() > max_rows ? v.history.size() - max_rows : 0;
+      for (std::size_t i = v.history.size(); i > start; --i) {
+        history_rows_.emplace_back(queue, v.history[i - 1], v.paints);
+      }
+    }
+    history_card_.title = &history_title_;
+    history_card_.rows = &history_rows_;
+    history_card_.clear_btn = &history_clear_btn_;
+
     chips_row_.setHorizontal();
     chips_row_.setGap(8.0f);
     chips_row_.fStack.wrap = true;
@@ -350,6 +454,7 @@ public:
     hero_card_.transport = &transport_row_;
     hero_card_.actions = &actions_row_;
     hero_card_.audio_id_note = &audio_id_note_;
+    hero_card_.action_note = &action_note_;
 
     util_card_.label = &vol_label_;
     util_card_.vol_slider = &vol_slider_;
@@ -376,7 +481,8 @@ public:
     f(header_title_);
     f(status_chip_);
     f(hero_card_);
-    f(util_card_);
+    if (util_card_.vol_slider) f(util_card_);
+    f(history_card_);
   }
 
 private:
@@ -405,6 +511,7 @@ private:
 
   [[nodiscard]] static std::string build_audio_id_note(const ViewState& v) {
     if (v.audio_id_in_flight) return "Audio identification in progress...";
+    if (!v.audio_id_status.empty()) return v.audio_id_status;
     if (v.last_audio_id) {
       if (v.last_audio_id->matched) {
         std::string text = "Identified: ";
@@ -458,6 +565,7 @@ private:
     ButtonsRow* transport = nullptr;
     ButtonsRow* actions = nullptr;
     TextLabel* audio_id_note = nullptr;
+    TextLabel* action_note = nullptr;
     void forEachChild(auto&& f) {
       f(*station);
       f(*track);
@@ -468,6 +576,19 @@ private:
       f(*transport);
       f(*actions);
       if (audio_id_note) f(*audio_id_note);
+      if (action_note) f(*action_note);
+    }
+  };
+  struct HistoryCard : public skiff::nodes::Stack {
+    TextLabel* title = nullptr;
+    std::vector<HistoryRow>* rows = nullptr;
+    ActionPill* clear_btn = nullptr;
+    void forEachChild(auto&& f) {
+      if (title) f(*title);
+      if (clear_btn) f(*clear_btn);
+      if (rows) {
+        for (auto& row : *rows) f(row);
+      }
     }
   };
   struct UtilCard : public skiff::nodes::Stack {
@@ -501,6 +622,11 @@ private:
   ActionPill identify_btn_;
   ActionPill check_btn_;
   TextLabel audio_id_note_;
+  TextLabel action_note_;
+  TextLabel history_title_;
+  ActionPill history_clear_btn_;
+  HistoryCard history_card_;
+  std::vector<HistoryRow> history_rows_;
   TextLabel vol_label_;
   VolumeSlider vol_slider_;
   ActionPill vol_mode_btn_;

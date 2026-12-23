@@ -28,7 +28,7 @@ fonts = source / 'fonts'
 if fonts.is_dir():
     target = args.output / 'fonts'
     target.mkdir(parents=True, exist_ok=True)
-    for name in ('OpenSans-Regular.ttf', 'OpenSans-SemiBold.ttf', 'OFL'):
+    for name in ('OpenSans-Regular.ttf', 'OpenSans-SemiBold.ttf', 'NotoSansArabic-Regular.ttf', 'NotoSansTifinagh-Regular.ttf', 'OFL', 'OFL-Noto'):
         face = fonts / name
         if face.is_file():
             shutil.copy2(face, target / name)

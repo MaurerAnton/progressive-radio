@@ -242,7 +242,9 @@ jobs:
           fi
           cp LICENSE "$app/assets/LICENSE"
           cp fonts/OFL "$app/assets/OFL" 2>/dev/null || true
+          cp fonts/OFL-Noto "$app/assets/OFL-Noto" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            fonts/NotoSansArabic-Regular.ttf fonts/NotoSansTifinagh-Regular.ttf \
             "$app/assets/" 2>/dev/null || true
 
           # Verify arm64 slice and iOS 15.0 minimum OS version.

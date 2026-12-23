@@ -30,6 +30,7 @@ struct SearchFilter {
   std::string tag;
   std::string codec;
   std::int32_t bitrate_min = 0;
+  std::int32_t votes_min = 0;
   bool https_only = false;
   std::string order = "votes";
   std::int32_t limit = 40;
@@ -223,6 +224,9 @@ std::string build_search_url(std::string_view base_mirror, const SearchFilter& f
   }
   if (filter.bitrate_min > 0) {
     url += std::format("&bitrateMin={}", filter.bitrate_min);
+  }
+  if (filter.votes_min > 0) {
+    url += std::format("&votesMin={}", filter.votes_min);
   }
   if (filter.https_only) {
     url += "&is_https=true";
@@ -560,6 +564,9 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
     if (filter.bitrate_min > 0 && st.bitrate < filter.bitrate_min) {
       continue;
     }
+    if (filter.votes_min > 0 && st.votes < filter.votes_min) {
+      continue;
+    }
     if (filter.https_only) {
       if (ascii_lower(st.stream_url.substr(0, 8)) != "https://") {
         continue;
@@ -569,10 +576,17 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
       const std::string name_lower = ascii_lower(st.name);
       bool all_found = true;
       for (const auto& tok : query_tokens) {
+        bool tag_match = false;
+        for (const auto& tag : st.tags) {
+          if (ascii_lower(tag).find(tok) != std::string::npos) {
+            tag_match = true;
+            break;
+          }
+        }
         if (name_lower.find(tok) == std::string::npos &&
             ascii_lower(st.country).find(tok) == std::string::npos &&
             ascii_lower(st.language).find(tok) == std::string::npos &&
-            ascii_lower(st.codec).find(tok) == std::string::npos) {
+            ascii_lower(st.codec).find(tok) == std::string::npos && !tag_match) {
           all_found = false;
           break;
         }
@@ -609,6 +623,52 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
         return a.votes > b.votes;
       }
       return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "country") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_lower(a.country).compare(ascii_lower(b.country));
+      if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
+      if (a.votes != b.votes) return a.votes > b.votes;
+      return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "language") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_lower(a.language).compare(ascii_lower(b.language));
+      if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
+      if (a.votes != b.votes) return a.votes > b.votes;
+      return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "codec") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_lower(a.codec).compare(ascii_lower(b.codec));
+      if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
+      if (a.bitrate != b.bitrate) return a.bitrate > b.bitrate;
+      return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "random") {
+    // Deterministic pseudo-random order so paging over the local catalog is
+    // stable while still giving a varied discovery feed.
+    std::ranges::sort(matched, [](const Station& a, const Station& b) {
+      auto hash_of = [](const std::string& value) {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const unsigned char c : value) {
+          h ^= c;
+          h *= 1099511628211ULL;
+        }
+        return h;
+      };
+      const std::uint64_t ha = hash_of(a.id + a.name);
+      const std::uint64_t hb = hash_of(b.id + b.name);
+      if (ha != hb) return ha < hb;
+      return ascii_lower(a.name) < ascii_lower(b.name);
+    });
+  } else if (order_lower == "votes") {
+    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+      if (a.votes != b.votes) {
+        return reverse ? a.votes > b.votes : a.votes < b.votes;
+      }
+      const int cmp = ascii_lower(a.name).compare(ascii_lower(b.name));
+      return cmp < 0;
     });
   } else {
     std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {

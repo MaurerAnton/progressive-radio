@@ -113,12 +113,17 @@ public:
     current_audio_id_ = v.settings.audio_id;
     current_tts_ = v.settings.tts;
     paints_ = v.paints;
+    if (v.explore_query != last_explore_query_) {
+      explore_box_.setText(v.explore_query);
+      last_explore_query_ = v.explore_query;
+    }
     explore_tag_ = v.explore_tag;
     explore_country_ = v.explore_country;
     explore_country_code_ = v.explore_country_code;
     explore_language_ = v.explore_language;
     explore_codec_ = v.explore_codec;
     explore_bitrate_min_ = v.explore_bitrate_min;
+    explore_votes_min_ = v.explore_votes_min;
     explore_https_only_ = v.explore_https_only;
     explore_order_ = v.explore_order.empty() ? std::string("votes") : v.explore_order;
 
@@ -126,8 +131,7 @@ public:
     const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
     const bool show_add_station = (active_tab_ == NavTab::favorites && v.show_add_station_form);
     const bool show_llm = (active_tab_ == NavTab::settings && settings_section_ == 2);
-    const bool show_llama_path =
-        (show_llm && current_llm_.local_ai_profile == LocalAiProfile::embedded_llama);
+    const bool show_llama_path = show_llm;
     const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
     const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 4);
     const bool any_visible =
@@ -148,102 +152,129 @@ public:
     tts_station_box_.setVisible(show_tts);
     tts_track_box_.setVisible(show_tts);
 
-    action_btn_.reset();
-    secondary_btn_.reset();
-    if (show_explore) {
-      app::req::SearchDirectory search_req;
-      search_req.query = explore_box_.text();
-      search_req.tag = explore_tag_;
-      search_req.country = explore_country_;
-      search_req.country_code = explore_country_code_;
-      search_req.language = explore_language_;
-      search_req.codec = explore_codec_;
-      search_req.bitrate_min = explore_bitrate_min_;
-      search_req.https_only = explore_https_only_;
-      search_req.order = explore_order_;
-      search_req.offset = 0;
-      search_req.limit = 40;
-      search_req.append = false;
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          std::move(search_req),
-          "Search Directory",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::explore(),
-          38.0f,
-          16.0f);
-    } else if (show_new_folder) {
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::CreateFolder{.name = folder_box_.text()},
-          "Create Folder",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::plus(),
-          38.0f,
-          16.0f);
-    } else if (show_add_station) {
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::AddCustomStation{
-              .name = custom_name_box_.text(),
-              .stream_url = custom_url_box_.text(),
-              .folder_id = selected_folder_,
-          },
-          "Add Custom Stream",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::radio(),
-          38.0f,
-          16.0f);
-    } else if (show_llm) {
-      LlmConfig updated = current_llm_;
-      updated.base_url = llm_url_box_.text();
-      updated.api_key = llm_key_box_.text();
-      updated.model = llm_model_box_.text();
-      updated.local_model_path = llama_model_path_box_.text();
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::UpdateLlmConfig{std::move(updated)},
-          "Apply LLM Settings",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::check(),
-          38.0f,
-          16.0f);
-    } else if (show_audio_id) {
-      AudioIdConfig updated = current_audio_id_;
-      updated.endpoint_url = audio_id_url_box_.text();
-      updated.api_key = audio_id_key_box_.text();
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::UpdateAudioIdConfig{std::move(updated)},
-          "Apply Audio ID API",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::check(),
-          38.0f,
-          16.0f);
-    } else if (show_tts) {
-      TtsConfig updated = current_tts_;
-      updated.station_template = tts_station_box_.text();
-      updated.track_template = tts_track_box_.text();
-      action_btn_ = std::make_unique<ActionPill>(
-          queue_,
-          app::req::UpdateTtsConfig{std::move(updated)},
-          "Apply TTS Templates",
-          paints_.accent,
-          paints_.accent_hover,
-          paints_.on_accent,
-          icons::check(),
-          38.0f,
-          16.0f);
+    // Recreate the action button only when the visible form kind changes; its
+    // request is built from the live TextBox contents at press time so typing
+    // never races a stale snapshot captured by sync_from.
+    const int form_kind = show_explore ? 1
+                           : show_new_folder ? 2
+                           : show_add_station ? 3
+                           : show_llm ? 4
+                           : show_audio_id ? 5
+                           : show_tts ? 6
+                           : 0;
+    if (form_kind != last_form_kind_ || !action_btn_) {
+      last_form_kind_ = form_kind;
+      secondary_btn_.reset();
+      if (show_explore) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              app::req::SearchDirectory search_req;
+              search_req.query = explore_box_.text();
+              search_req.tag = explore_tag_;
+              search_req.country = explore_country_;
+              search_req.country_code = explore_country_code_;
+              search_req.language = explore_language_;
+              search_req.codec = explore_codec_;
+              search_req.bitrate_min = explore_bitrate_min_;
+              search_req.votes_min = explore_votes_min_;
+              search_req.https_only = explore_https_only_;
+              search_req.order = explore_order_;
+              search_req.offset = 0;
+              search_req.limit = 40;
+              search_req.append = false;
+              return app::Request{std::move(search_req)};
+            },
+            "Search Directory",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::explore(),
+            38.0f,
+            16.0f);
+      } else if (show_new_folder) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              return app::Request{app::req::CreateFolder{.name = folder_box_.text()}};
+            },
+            "Create Folder",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::plus(),
+            38.0f,
+            16.0f);
+      } else if (show_add_station) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              return app::Request{app::req::AddCustomStation{
+                  .name = custom_name_box_.text(),
+                  .stream_url = custom_url_box_.text(),
+                  .folder_id = selected_folder_,
+              }};
+            },
+            "Add Custom Stream",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::radio(),
+            38.0f,
+            16.0f);
+      } else if (show_llm) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              LlmConfig updated = current_llm_;
+              updated.base_url = llm_url_box_.text();
+              updated.api_key = llm_key_box_.text();
+              updated.model = llm_model_box_.text();
+              updated.local_model_path = llama_model_path_box_.text();
+              return app::Request{app::req::UpdateLlmConfig{std::move(updated)}};
+            },
+            "Apply LLM Settings",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
+      } else if (show_audio_id) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              AudioIdConfig updated = current_audio_id_;
+              updated.endpoint_url = audio_id_url_box_.text();
+              updated.api_key = audio_id_key_box_.text();
+              return app::Request{app::req::UpdateAudioIdConfig{std::move(updated)}};
+            },
+            "Apply Audio ID API",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
+      } else if (show_tts) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              TtsConfig updated = current_tts_;
+              updated.station_template = tts_station_box_.text();
+              updated.track_template = tts_track_box_.text();
+              return app::Request{app::req::UpdateTtsConfig{std::move(updated)}};
+            },
+            "Apply TTS Templates",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
+      } else {
+        action_btn_.reset();
+      }
     }
   }
 
@@ -268,6 +299,7 @@ private:
   app::RequestQueue* queue_ = nullptr;
   bool initialized_fields_ = false;
   bool theme_applied_ = false;
+  int last_form_kind_ = 0;
   std::int32_t last_reset_epoch_ = 0;
   NavTab active_tab_ = NavTab::now_playing;
   std::int32_t settings_section_ = 0;
@@ -278,7 +310,9 @@ private:
   std::string explore_language_;
   std::string explore_codec_;
   std::int32_t explore_bitrate_min_ = 0;
+  std::int32_t explore_votes_min_ = 0;
   bool explore_https_only_ = false;
+  std::string last_explore_query_;
   std::string explore_order_ = "votes";
   LlmConfig current_llm_;
   AudioIdConfig current_audio_id_;
@@ -312,13 +346,14 @@ public:
   }
 
   void rebuild(app::RequestQueue* queue, const ViewState& v) {
-    now_playing_.reset();
-    favorites_.reset();
-    if (v.active_tab != NavTab::explore) {
-      explore_.reset();
-    }
-    ai_monitor_.reset();
-    settings_.reset();
+    // Only reset non-active pages; the active page is rebuilt only when its
+    // own snapshot changed below, so audio DSP ticks do not tear down the
+    // NowPlaying/AI controls on every frame.
+    if (v.active_tab != NavTab::now_playing) now_playing_.reset();
+    if (v.active_tab != NavTab::favorites) favorites_.reset();
+    if (v.active_tab != NavTab::explore) explore_.reset();
+    if (v.active_tab != NavTab::ai_monitor) ai_monitor_.reset();
+    if (v.active_tab != NavTab::settings) settings_.reset();
 
     switch (v.active_tab) {
       case NavTab::explore:
@@ -331,6 +366,7 @@ public:
             explore_scene_.explore_language != v.explore_language ||
             explore_scene_.explore_codec != v.explore_codec ||
             explore_scene_.explore_bitrate_min != v.explore_bitrate_min ||
+            explore_scene_.explore_votes_min != v.explore_votes_min ||
             explore_scene_.explore_https_only != v.explore_https_only ||
             explore_scene_.explore_order != v.explore_order ||
             explore_scene_.explore_expand_countries != v.explore_expand_countries ||
@@ -358,6 +394,7 @@ public:
           explore_scene_.explore_language = v.explore_language;
           explore_scene_.explore_codec = v.explore_codec;
           explore_scene_.explore_bitrate_min = v.explore_bitrate_min;
+          explore_scene_.explore_votes_min = v.explore_votes_min;
           explore_scene_.explore_https_only = v.explore_https_only;
           explore_scene_.explore_order = v.explore_order;
           explore_scene_.explore_expand_countries = v.explore_expand_countries;
@@ -431,6 +468,7 @@ private:
     std::string explore_codec;
     std::int32_t explore_bitrate_min = 0;
     bool explore_https_only = false;
+    std::int32_t explore_votes_min = 0;
     std::string explore_order = "votes";
     bool explore_expand_countries = false;
     bool explore_expand_languages = false;
@@ -695,7 +733,43 @@ public:
     keyboard_open_ = v.keyboard_open;
 
     inputs_.sync_from(v);
+    const bool page_changed =
+        !last_tab_ || *last_tab_ != v.active_tab ||
+        last_settings_section_ != v.settings_section ||
+        last_selected_folder_ != v.selected_folder_id ||
+        last_explore_query_ != v.explore_query ||
+        last_explore_country_ != v.explore_country ||
+        last_explore_country_code_ != v.explore_country_code ||
+        last_explore_language_ != v.explore_language ||
+        last_explore_tag_ != v.explore_tag ||
+        last_explore_codec_ != v.explore_codec ||
+        last_explore_bitrate_ != v.explore_bitrate_min ||
+        last_explore_votes_ != v.explore_votes_min ||
+        last_explore_https_ != v.explore_https_only ||
+        last_explore_order_ != v.explore_order ||
+        last_explore_expand_countries_ != v.explore_expand_countries ||
+        last_explore_expand_languages_ != v.explore_expand_languages ||
+        last_explore_expand_tags_ != v.explore_expand_tags;
+    last_tab_ = v.active_tab;
+    last_settings_section_ = v.settings_section;
+    last_selected_folder_ = v.selected_folder_id;
+    last_explore_query_ = v.explore_query;
+    last_explore_country_ = v.explore_country;
+    last_explore_country_code_ = v.explore_country_code;
+    last_explore_language_ = v.explore_language;
+    last_explore_tag_ = v.explore_tag;
+    last_explore_codec_ = v.explore_codec;
+    last_explore_bitrate_ = v.explore_bitrate_min;
+    last_explore_votes_ = v.explore_votes_min;
+    last_explore_https_ = v.explore_https_only;
+    last_explore_order_ = v.explore_order;
+    last_explore_expand_countries_ = v.explore_expand_countries;
+    last_explore_expand_languages_ = v.explore_expand_languages;
+    last_explore_expand_tags_ = v.explore_expand_tags;
     std::get<0>(scroll_.fChildren).rebuild(queue_, v);
+    if (page_changed) {
+      scroll_.scrollToStart();
+    }
 
     toast_.reset();
     if (!v.toast_message.empty()) {
@@ -765,6 +839,22 @@ private:
   app::RequestQueue* queue_ = nullptr;
   bool wide_layout_ = false;
   bool keyboard_open_ = false;
+  std::optional<NavTab> last_tab_;
+  std::int32_t last_settings_section_ = 0;
+  std::string last_selected_folder_ = "default";
+  std::string last_explore_query_;
+  std::string last_explore_country_;
+  std::string last_explore_country_code_;
+  std::string last_explore_language_;
+  std::string last_explore_tag_;
+  std::string last_explore_codec_;
+  std::int32_t last_explore_bitrate_ = 0;
+  std::int32_t last_explore_votes_ = 0;
+  bool last_explore_https_ = false;
+  std::string last_explore_order_;
+  bool last_explore_expand_countries_ = false;
+  bool last_explore_expand_languages_ = false;
+  bool last_explore_expand_tags_ = false;
   NavTab nav_tab_ = NavTab::now_playing;
   theme::Paints nav_paints_;
   std::unique_ptr<SnackbarBanner> toast_;

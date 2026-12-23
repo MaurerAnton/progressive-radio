@@ -256,7 +256,9 @@ public:
                         v.llm_budget.total_output_tokens,
                         v.last_decision.is_unique ? "UNIQUE" : "NON-UNIQUE",
                         v.last_decision.confidence * 100.0,
-                        v.last_decision.reason.empty() ? "awaiting window" : v.last_decision.reason),
+                        v.last_decision.reason.empty() ? "awaiting window" : v.last_decision.reason) +
+                        (v.last_action_note.empty() ? std::string{}
+                                                    : "\nAction: " + v.last_action_note),
                     metrics::kFontCaption,
                     v.paints.text_secondary,
                     false,
@@ -437,6 +439,8 @@ private:
     std::string result = "Provider: " + provider + " | " + sample + " | " + auto_id;
     if (v.audio_id_in_flight) {
       result += "\nStatus: Listening and identifying...";
+    } else if (!v.audio_id_status.empty()) {
+      result += "\nStatus: " + v.audio_id_status;
     } else if (v.last_audio_id) {
       if (v.last_audio_id->matched) {
         result += "\nLatest match: ";

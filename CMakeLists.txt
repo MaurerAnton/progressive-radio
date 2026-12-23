@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.4.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.5.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -187,7 +187,8 @@ cme_declare_port(NAME skiff PROVIDES skiff
   GITHUB_REPOSITORY j4niwzis/skiff
   GIT_TAG 8ca3e9ec27356592186070be9db17f0de4cc96c6
   VERSION 0.1.0
-  LICENSE AGPL-3.0-only)
+  LICENSE AGPL-3.0-only
+  PATCHES "${CMAKE_CURRENT_LIST_DIR}/cmake/patches/skiff-scroll-at-end.patch")
 cme_declare_port(NAME skiff-widgets PROVIDES skiff-widgets skiff_widgets
   GITHUB_REPOSITORY j4niwzis/skiff-widgets
   GIT_TAG eb795f57c2399c0b9ef8cb6075c4e3e75c8e7baa
@@ -197,7 +198,9 @@ cme_declare_port(NAME skiff-framework PROVIDES skiff-framework skiff_framework
   GITHUB_REPOSITORY j4niwzis/skiff-framework
   GIT_TAG 2d3dc66e8aa666971324661bd932b4a5d92f3700
   VERSION 0.1.0
-  LICENSE AGPL-3.0-only)
+  LICENSE AGPL-3.0-only
+  PATCHES "${CMAKE_CURRENT_LIST_DIR}/cmake/patches/skiff-framework-script-fonts.patch"
+          "${CMAKE_CURRENT_LIST_DIR}/cmake/patches/skiff-window-full-redraw.patch")
 
 # skiff's components, as progressive-radio draws with them: the system's
 # fonts read from their directory, text shaped by HarfBuzz and laid out by

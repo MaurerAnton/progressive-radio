@@ -194,6 +194,11 @@ class IosBridge {
       (void)vault_.load_binary(vault_path());
     }
 
+    audio_id_status_ = settings_.audio_id.provider == AudioIdProviderKind::off
+                           ? "Audio ID is off (configure in Settings > Audio ID)"
+                           : std::format("Audio ID ready ({})",
+                                         to_string(settings_.audio_id.provider));
+
     engine_.set_callbacks(&IosBridge::on_pcm_tap,
                           &IosBridge::on_meta_update,
                           &IosBridge::on_state_update,
@@ -257,6 +262,7 @@ class IosBridge {
     }
     catalog_syncing_ = false;
     facets_loading_ = false;
+    finalize_last_history(now_epoch_ms());
     engine_.stop();
     engine_.shutdown();
     (void)config::save_settings(settings_);
@@ -274,6 +280,7 @@ class IosBridge {
     }
     const std::int64_t now_ms = now_epoch_ms();
     poll_audio_and_dsp(now_ms);
+    maybe_auto_identify(now_ms);
     poll_async_workers(now_ms);
     tick_sleep_timer(now_ms);
     tick_uniqueness_scheduler(now_ms);
@@ -296,7 +303,9 @@ class IosBridge {
       playback_state_ = PlaybackState::stopped;
       playback_detail_ = "Paused in background";
     }
+    finalize_last_history(now_epoch_ms());
     (void)config::save_settings(settings_);
+    (void)config::save_library(library_);
     if (settings_.uniqueness.persist_fingerprints) {
       (void)vault_.save_binary(vault_path());
     }
@@ -401,6 +410,25 @@ class IosBridge {
     root.emplace("vault_landmarks",
                  knot::value(static_cast<std::int64_t>(vault_.landmark_count())));
     root.emplace("audio_id_in_flight", knot::value(audio_id_in_flight_));
+    root.emplace("llm_check_in_flight", knot::value(llm_check_in_flight_));
+    root.emplace("audio_id_status", knot::value(audio_id_status_));
+    root.emplace("last_action_note", knot::value(last_action_note_));
+    {
+      knot::value::array hist_arr;
+      hist_arr.reserve(library_.history.size());
+      for (const HistoryEntry& h : library_.history) {
+        knot::value::object h_obj;
+        h_obj.emplace("station_id", knot::value(h.station_id));
+        h_obj.emplace("station_name", knot::value(h.station_name));
+        h_obj.emplace("track_title", knot::value(h.track_title));
+        h_obj.emplace("played_epoch_ms", knot::value(h.played_epoch_ms));
+        h_obj.emplace("duration_sec", knot::value(h.duration_sec));
+        h_obj.emplace("novelty_score", knot::value(h.novelty_score));
+        h_obj.emplace("was_auto_switched", knot::value(h.was_auto_switched));
+        hist_arr.push_back(knot::value(std::move(h_obj)));
+      }
+      root.emplace("history", knot::value(std::move(hist_arr)));
+    }
 
     if (last_audio_id_) {
       const AudioIdResult& r = *last_audio_id_;
@@ -663,25 +691,131 @@ class IosBridge {
     }
   }
 
-  void identify_track() {
+  void finalize_last_history(std::int64_t now_ms) {
+    if (library_.history.empty()) return;
+    HistoryEntry& last = library_.history.back();
+    if (last.played_epoch_ms > 0 && now_ms >= last.played_epoch_ms) {
+      last.duration_sec = static_cast<std::int32_t>(
+          std::min<std::int64_t>((now_ms - last.played_epoch_ms) / 1000LL,
+                                 std::numeric_limits<std::int32_t>::max()));
+    }
+  }
+
+  void remember_history_entry(std::string station_id,
+                              std::string station_name,
+                              std::string track_title,
+                              double novelty,
+                              bool auto_switched,
+                              std::int64_t now_ms) {
+    if (!library_.history.empty()) {
+      HistoryEntry& last = library_.history.back();
+      if (last.station_id == station_id && last.track_title == track_title &&
+          now_ms - last.played_epoch_ms < 30000) {
+        last.played_epoch_ms = now_ms;
+        last.was_auto_switched = last.was_auto_switched || auto_switched;
+        return;
+      }
+    }
+    HistoryEntry entry;
+    entry.station_id = std::move(station_id);
+    entry.station_name = std::move(station_name);
+    entry.track_title = std::move(track_title);
+    entry.played_epoch_ms = now_ms;
+    entry.novelty_score = novelty;
+    entry.was_auto_switched = auto_switched;
+    library_.history.push_back(std::move(entry));
+    constexpr std::size_t kMaxHistory = 200;
+    if (library_.history.size() > kMaxHistory) {
+      library_.history.erase(library_.history.begin(),
+                             library_.history.begin() +
+                                 static_cast<std::ptrdiff_t>(library_.history.size() - kMaxHistory));
+    }
+  }
+
+  void maybe_auto_identify(std::int64_t now_ms) {
+    if (!settings_.audio_id.auto_identify_on_unknown) return;
+    if (settings_.audio_id.provider == AudioIdProviderKind::off) return;
+    if (audio_id_in_flight_ || !current_station_) return;
+    if (playback_state_ != PlaybackState::playing) return;
+    if (acoustic_.heuristic_type == ContentType::silence ||
+        acoustic_.heuristic_type == ContentType::ad ||
+        acoustic_.rms_db < -50.0 || acoustic_.silence_ratio > 0.90) {
+      return;
+    }
+    if (current_track_.raw_title.find_first_not_of(" \t\r\n") != std::string::npos) {
+      return;
+    }
+    const std::string key = current_station_->id + "|unknown";
+    if (key == last_auto_id_key_) return;
+    if (now_ms - last_auto_id_attempt_ms_ < 15000) return;
+    last_auto_id_key_ = key;
+    last_auto_id_attempt_ms_ = now_ms;
+    launch_identify_locked(true);
+  }
+
+  void replay_history_entry(std::int64_t played_epoch_ms) {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
+    const HistoryEntry* found = nullptr;
+    for (const auto& entry : library_.history) {
+      if (entry.played_epoch_ms == played_epoch_ms) {
+        found = &entry;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      show_toast("History entry is no longer available");
+      return;
+    }
+    const Station* st = find_station(found->station_id);
+    if (st == nullptr) {
+      show_toast("Station is no longer in your folders: " + found->station_name);
+      return;
+    }
+    const Station target = *st;
+    start_station(target, true, now_epoch_ms());
+    show_toast("Replaying " + target.name, 4000);
+  }
+
+  void clear_track_history() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    library_.history.clear();
+    (void)config::save_library(library_);
+    show_toast("Cleared track history");
+  }
+
+  void identify_track(bool automatic = false) {
+    std::scoped_lock lock(mu_);
+    launch_identify_locked(automatic);
+  }
+
+  void launch_identify_locked(bool automatic) {
+    if (!initialized_) return;
     if (audio_id_in_flight_) {
-      show_toast("Audio identification already running...");
+      if (!automatic) show_toast("Audio identification already running...");
       return;
     }
     if (settings_.audio_id.provider == AudioIdProviderKind::off) {
-      show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
+      audio_id_status_ = "Audio ID off — configure in Settings > Audio ID";
+      if (!automatic) show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
       return;
     }
     std::int32_t sr = 16000;
     std::vector<float> pcm =
         engine_.capture_recent_mono_pcm(settings_.audio_id.sample_seconds, sr);
     if (pcm.empty()) {
-      show_toast("Play audio for a few seconds before identifying");
+      audio_id_status_ = "Need a few seconds of audio before recognizing";
+      if (!automatic) show_toast("Play audio for a few seconds before identifying");
       return;
     }
     audio_id_in_flight_ = true;
+    audio_id_was_automatic_ = automatic;
+    audio_id_status_ = automatic
+                           ? std::format("Auto-identifying unknown track ({})...",
+                                         to_string(settings_.audio_id.provider))
+                           : std::format("Identifying ({})...",
+                                         to_string(settings_.audio_id.provider));
     const AudioIdConfig cfg = settings_.audio_id;
     const std::string station_name =
         current_station_ ? current_station_->name : std::string{};
@@ -812,7 +946,7 @@ class IosBridge {
 
   void search_directory_v2(const char* query, const char* tag, const char* country,
                            const char* country_code, const char* language,
-                           const char* codec, int bitrate_min, int https_only,
+                           const char* codec, int bitrate_min, int votes_min, int https_only,
                            const char* order, int offset, int limit, int append) {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
@@ -823,6 +957,7 @@ class IosBridge {
     const std::string lang = safe_cstr(language);
     const std::string codec_str = trim(safe_cstr(codec));
     const std::int32_t bitrate_min_val = std::max<std::int32_t>(0, bitrate_min);
+    const std::int32_t votes_min_val = std::max<std::int32_t>(0, votes_min);
     const bool https_flag = https_only != 0;
     const std::string order_raw = trim(safe_cstr(order));
     const std::string order_str = order_raw.empty() ? std::string("votes") : order_raw;
@@ -994,6 +1129,12 @@ class IosBridge {
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
     engine_.set_muted(settings_.audio.muted);
+    last_auto_id_key_.clear();
+    last_auto_id_attempt_ms_ = 0;
+    audio_id_status_ = settings_.audio_id.provider == AudioIdProviderKind::off
+                           ? "Audio ID is off (configure in Settings > Audio ID)"
+                           : std::format("Audio ID ready ({})",
+                                         to_string(settings_.audio_id.provider));
     vault_.set_max_blocks(static_cast<std::size_t>(
         std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
     restart_prober();
@@ -1264,12 +1405,20 @@ class IosBridge {
   }
 
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
+    finalize_last_history(now_ms);
+    remember_history_entry(st.id, st.name, st.name, acoustic_.novelty_score, !manual, now_ms);
     current_station_ = st;
     current_track_ = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
     settings_.last_station_id = st.id;
     track_pinned_ = false;
     current_track_marked_heard_ = false;
     last_audio_id_.reset();
+    audio_id_status_ = settings_.audio_id.provider == AudioIdProviderKind::off
+                           ? "Audio ID is off (configure in Settings > Audio ID)"
+                           : std::format("Audio ID ready ({})",
+                                         to_string(settings_.audio_id.provider));
+    last_auto_id_key_.clear();
+    last_auto_id_attempt_ms_ = 0;
     last_track_announced_.clear();
 
     {
@@ -1297,6 +1446,7 @@ class IosBridge {
 
     restart_prober();
     (void)config::save_settings(settings_);
+    (void)config::save_library(library_);
   }
 
   void stop_locked() {
@@ -1381,7 +1531,13 @@ class IosBridge {
             !m.raw_title.empty() && m.raw_title != current_track_.raw_title;
         current_track_ = m;
         if (title_changed && current_station_) {
+          finalize_last_history(now_ms);
           current_track_marked_heard_ = false;
+          remember_history_entry(current_station_->id, current_station_->name,
+                                 m.raw_title, acoustic_.novelty_score, false, now_ms);
+          last_auto_id_key_.clear();
+          last_auto_id_attempt_ms_ = 0;
+          audio_id_status_ = "Track changed — waiting for auto-ID";
           recent_tracks_.push_back(m);
           if (recent_tracks_.size() > 16) {
             recent_tracks_.erase(recent_tracks_.begin());
@@ -1542,29 +1698,55 @@ class IosBridge {
     if (llm_done) {
       llm_check_in_flight_ = false;
       if (*llm_done) {
-        apply_decision(**llm_done, now_ms);
+        const UniquenessDecision& d = **llm_done;
+        last_action_note_ = std::format("AI verdict: {} ({:.0f}%, {}) — {}",
+                                        d.is_unique ? "Unique" : "Non-unique",
+                                        d.confidence * 100.0,
+                                        d.source.empty() ? std::string("llm") : d.source,
+                                        d.reason);
+        show_toast(last_action_note_, 4500);
+        apply_decision(d, now_ms);
       } else {
+        last_action_note_ = "AI fallback: " + llm_done->error();
         show_toast("AI check fallback: " + llm_done->error(), 4500);
       }
     }
     if (aid_done) {
+      const bool automatic = audio_id_was_automatic_;
+      audio_id_was_automatic_ = false;
       audio_id_in_flight_ = false;
       last_audio_id_ = *aid_done;
       if (aid_done->matched) {
         const std::string label =
             aid_done->artist.empty() ? aid_done->title
                                      : (aid_done->artist + " - " + aid_done->title);
+        audio_id_status_ = std::format("Recognized: {}", label);
         if (current_track_.raw_title.empty()) {
           current_track_.raw_title = label;
           current_track_.artist = aid_done->artist;
           current_track_.title = aid_done->title;
           current_track_.updated_epoch_ms = now_ms;
+          if (current_station_) {
+            if (!library_.history.empty() &&
+                library_.history.back().station_id == current_station_->id &&
+                (library_.history.back().track_title == current_station_->name ||
+                 library_.history.back().track_title.empty())) {
+              library_.history.back().track_title = label;
+              library_.history.back().played_epoch_ms = now_ms;
+            } else {
+              remember_history_entry(current_station_->id, current_station_->name,
+                                     label, acoustic_.novelty_score, false, now_ms);
+            }
+            (void)config::save_library(library_);
+          }
         }
         show_toast("Identified: " + label, 4500);
       } else if (!aid_done->error.empty()) {
-        show_toast("Audio ID error: " + aid_done->error, 4500);
+        audio_id_status_ = "Recognition error: " + aid_done->error;
+        if (!automatic) show_toast("Audio ID error: " + aid_done->error, 4500);
       } else {
-        show_toast("No matching song found");
+        audio_id_status_ = "No matching song found — waiting for next track";
+        if (!automatic) show_toast("No matching song found");
       }
     }
   }
@@ -1610,27 +1792,38 @@ class IosBridge {
 
     const auto& ucfg = settings_.uniqueness;
     const double nov = acoustic_.novelty_score;
+    const bool is_silence = (acoustic_.heuristic_type == ContentType::silence);
+    const bool silence_preserved = is_silence && !ucfg.silence_skip_enabled;
     const bool algo_unique =
-        (nov >= ucfg.novelty_threshold) &&
-        acoustic_.heuristic_type != ContentType::ad &&
-        acoustic_.heuristic_type != ContentType::jingle &&
-        acoustic_.heuristic_type != ContentType::repeat;
+        silence_preserved ||
+        (nov >= ucfg.novelty_threshold &&
+         !is_silence &&
+         acoustic_.heuristic_type != ContentType::ad &&
+         acoustic_.heuristic_type != ContentType::jingle &&
+         acoustic_.heuristic_type != ContentType::repeat);
 
     UniquenessDecision algo_dec;
     algo_dec.is_unique = algo_unique;
-    algo_dec.confidence = algo_unique ? nov : (1.0 - nov);
+    algo_dec.confidence = algo_unique ? (silence_preserved ? 0.9 : nov) : (1.0 - nov);
     algo_dec.content_type = acoustic_.heuristic_type;
     algo_dec.reason =
         algo_unique
-            ? "Acoustic novelty above threshold"
+            ? (silence_preserved
+                   ? "Quiet pause preserved (silence auto-skip off)"
+                   : "Acoustic novelty above threshold")
             : std::format("Low novelty ({:.0f}%) or {}", nov * 100.0,
                           to_string(acoustic_.heuristic_type));
     algo_dec.source = "algorithmic";
     algo_dec.decided_epoch_ms = now_ms;
 
+    if (forced && llm_check_in_flight_) {
+      show_toast("AI check already in progress...");
+      return;
+    }
     const bool want_llm =
         (ucfg.mode == UniquenessMode::llm) ||
-        (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80));
+        (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80)) ||
+        (forced && ucfg.mode != UniquenessMode::off);
     const bool local_no_url_needed =
         settings_.llm.local_ai_profile == LocalAiProfile::embedded_llama ||
         settings_.llm.local_ai_profile == LocalAiProfile::low_ram_compat;
@@ -1640,6 +1833,7 @@ class IosBridge {
          llm_analyzer_.can_request(settings_.llm, now_ms));
 
     if (want_llm && !llm_check_in_flight_ && llm_ready) {
+      last_action_note_ = "AI check in progress...";
       agent::EvaluationContext ctx;
       ctx.current_station = *current_station_;
       ctx.recent_tracks = recent_tracks_;
@@ -1660,6 +1854,16 @@ class IosBridge {
       return;
     }
 
+    if (forced) {
+      last_action_note_ = std::format("Check AI: {} ({:.0f}%) — {}{}",
+                                      algo_unique ? "Unique" : "Non-unique",
+                                      algo_dec.confidence * 100.0,
+                                      algo_dec.reason,
+                                      (!llm_ready && want_llm)
+                                          ? " (LLM not configured or rate-limited)"
+                                          : "");
+      show_toast(last_action_note_, 4500);
+    }
     apply_decision(algo_dec, now_ms);
   }
 
@@ -1914,6 +2118,11 @@ class IosBridge {
   std::uint64_t facets_generation_ = 0;
 
   bool audio_id_in_flight_ = false;
+  bool audio_id_was_automatic_ = false;
+  std::string audio_id_status_;
+  std::string last_action_note_;
+  std::string last_auto_id_key_;
+  std::int64_t last_auto_id_attempt_ms_ = 0;
   std::optional<AudioIdResult> last_audio_id_;
 
   bool llm_check_in_flight_ = false;
@@ -2010,6 +2219,14 @@ void pradio_ios_identify_track(void) {
   bridge().identify_track();
 }
 
+void pradio_ios_replay_history_entry(long long played_epoch_ms) {
+  bridge().replay_history_entry(static_cast<std::int64_t>(played_epoch_ms));
+}
+
+void pradio_ios_clear_track_history(void) {
+  bridge().clear_track_history();
+}
+
 void pradio_ios_check_uniqueness_now(void) {
   bridge().check_uniqueness_now();
 }
@@ -2059,10 +2276,10 @@ void pradio_ios_search_directory_ex(const char* query, const char* tag, const ch
 
 void pradio_ios_search_directory_v2(const char* query, const char* tag, const char* country,
                                     const char* country_code, const char* language,
-                                    const char* codec, int bitrate_min, int https_only,
+                                    const char* codec, int bitrate_min, int votes_min, int https_only,
                                     const char* order, int offset, int limit, int append) {
   bridge().search_directory_v2(query, tag, country, country_code, language, codec,
-                               bitrate_min, https_only, order, offset, limit, append);
+                               bitrate_min, votes_min, https_only, order, offset, limit, append);
 }
 
 void pradio_ios_refresh_catalog(void) {

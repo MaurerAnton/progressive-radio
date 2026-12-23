@@ -83,7 +83,9 @@ jobs:
           done
           cp LICENSE "$staging/LICENSE"
           cp fonts/OFL "$staging/share/fonts/opensans/OFL" 2>/dev/null || true
+          cp fonts/OFL-Noto "$staging/share/fonts/opensans/OFL-Noto" 2>/dev/null || true
           cp fonts/OpenSans-Regular.ttf fonts/OpenSans-SemiBold.ttf \
+            fonts/NotoSansArabic-Regular.ttf fonts/NotoSansTifinagh-Regular.ttf \
             "$staging/share/fonts/opensans/" 2>/dev/null || true
           cp packaging/linux/progressive-radio.desktop \
             "$staging/share/applications/progressive-radio.desktop"

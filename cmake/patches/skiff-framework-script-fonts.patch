@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+diff --git a/src/browser/browser.cc b/src/browser/browser.cc
+index 5d35ffb..f36a0c1 100644
+--- a/src/browser/browser.cc
++++ b/src/browser/browser.cc
+@@ -184,7 +184,7 @@ template <class App> int run(App &app, const window::options &how, const events:
+   web::dom::reset();
+   skia::SkFont font;
+   fonts::load_fonts<typename window::faces_of<App>::type>(how.fonts, font);
+-  const auto css = "html,body,#skiff{margin:0;padding:0;width:100%;height:100%;overflow:hidden}body{font-family:'Open Sans',sans-serif}" + web::pageCss();
++  const auto css = "html,body,#skiff{margin:0;padding:0;width:100%;height:100%;overflow:hidden}body{font-family:'Open Sans','Noto Sans Arabic','Noto Sans Tifinagh',sans-serif}" + web::pageCss();
+   skiffBrowserInstall(css.c_str());
+   hooks::dialogs_over(app, static_cast<sdl::SDL_Window *>(nullptr), kinds);
+   mirror::Mirror mirror;
+diff --git a/src/page/hooks.cc b/src/page/hooks.cc
+index c88120e..39ae6e6 100644
+--- a/src/page/hooks.cc
++++ b/src/page/hooks.cc
+@@ -15,6 +15,6 @@ export namespace skiff::platform::page::detail {
+ // The page's own rules, before what the mirror writes: no margins, the
+ // program's face, and every box sized with its border.
+ inline constexpr std::string_view kPageCss =
+-    "html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}body{font-family:skiff-text,skiff-emoji,sans-serif}";
++    "html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden}body{font-family:skiff-text,skiff-emoji,'Noto Sans Arabic','Noto Sans Tifinagh',sans-serif}";
+ 
+ } // namespace skiff::platform::page::detail
+diff --git a/src/platform/fonts.cc b/src/platform/fonts.cc
+index 9e20740..4ead6cb 100644
+--- a/src/platform/fonts.cc
++++ b/src/platform/fonts.cc
+@@ -28,6 +28,8 @@ template <class Faces>
+ concept ships_text = requires { Faces::regular; Faces::semibold; };
+ template <class Faces>
+ concept ships_emoji = requires { Faces::emoji; };
++template <class Faces>
++concept ships_script_fallbacks = requires { Faces::arabic; Faces::tifinagh; };
+ 
+ inline skia::Sp<skia::SkFontMgr> installed_manager;
+ inline skia::Sp<skia::SkTypeface> default_monospace;
+@@ -57,6 +59,17 @@ void load_emoji(const skia::Sp<skia::SkFontMgr>& manager) {
+   if (auto emoji = face_of(manager, Faces::emoji))
+     skiff::paint::fonts().addFallback(std::move(emoji));
+ }
++// Script faces the program ships for scripts its text face does not cover
++// (Arabic, Tifinagh), placed before any system fallback.
++template <class Faces>
++void load_script_fallbacks(const skia::Sp<skia::SkFontMgr>&) {}
++template <ships_script_fallbacks Faces>
++void load_script_fallbacks(const skia::Sp<skia::SkFontMgr>& manager) {
++  if (auto arabic = face_of(manager, Faces::arabic))
++    skiff::paint::fonts().addFallback(std::move(arabic));
++  if (auto tifinagh = face_of(manager, Faces::tifinagh))
++    skiff::paint::fonts().addFallback(std::move(tifinagh));
++}
+ }  // namespace detail
+ 
+ // The program's faces first (Faces), the system's behind them for what they
+@@ -87,6 +100,7 @@ void load_fonts(const std::string& directory, skia::SkFont& font) {
+     skiff::paint::fonts().setPrimary(primary);
+   }
+   detail::load_emoji<Faces>(manager);
++  detail::load_script_fallbacks<Faces>(manager);
+   // Where a character no face loaded here has is looked for: the system's.
+   installed_manager = manager;
+   skiff::paint::fonts().setFontManager(manager);

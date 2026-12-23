@@ -84,6 +84,39 @@ PRADIO_TEST(directory, search_url_exact_flags_and_ordering) {
   EXPECT_NE(clamped_url.find("offset=0"), std::string::npos);
 }
 
+PRADIO_TEST(directory, search_url_votes_min_and_sort_orders) {
+  SearchFilter f;
+  f.votes_min = 250;
+  f.order = "country";
+  const std::string url = build_search_url("https://all.api.radio-browser.info", f);
+  EXPECT_NE(url.find("&votesMin=250"), std::string::npos);
+  EXPECT_NE(url.find("&order=country"), std::string::npos);
+
+  Station a;
+  a.id = "a"; a.name = "Alpha"; a.country = "Germany"; a.language = "German"; a.tags = {"jazz"};
+  a.votes = 100; a.bitrate = 128;
+  Station b;
+  b.id = "b"; b.name = "Beta"; b.country = "Algeria"; b.language = "Arabic"; b.tags = {"rai"};
+  b.votes = 800; b.bitrate = 320;
+  const std::vector<Station> catalog = {a, b};
+
+  SearchFilter votes;
+  votes.votes_min = 500;
+  const auto filtered = filter_catalog_local(catalog, votes);
+  EXPECT_EQ(filtered.size(), std::size_t{1});
+  if (!filtered.empty()) {
+    EXPECT_EQ(filtered.front().id, "b");
+  }
+
+  SearchFilter qtag;
+  qtag.query = "jazz";
+  const auto by_tag = filter_catalog_local(catalog, qtag);
+  EXPECT_EQ(by_tag.size(), std::size_t{1});
+  if (!by_tag.empty()) {
+    EXPECT_EQ(by_tag.front().id, "a");
+  }
+}
+
 PRADIO_TEST(directory, search_url_codec_bitrate_https) {
   SearchFilter f;
   f.codec = "AAC+";

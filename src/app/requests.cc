@@ -49,6 +49,10 @@ struct AdjustSleepTimer {
   std::int32_t delta_minutes = 5;
 };
 struct IdentifyCurrentTrack {};
+struct ReplayHistoryEntry {
+  std::int64_t played_epoch_ms = 0;
+};
+struct ClearTrackHistory {};
 struct UpdateAudioIdConfig {
   AudioIdConfig config;
 };
@@ -105,6 +109,7 @@ struct SearchDirectory {
   std::string language;
   std::string codec;
   std::int32_t bitrate_min = 0;
+  std::int32_t votes_min = 0;
   bool https_only = false;
   std::string order = "votes";
   std::int32_t offset = 0;
@@ -215,6 +220,8 @@ using Request = std::variant<
     req::SetCustomSleepTimer,
     req::AdjustSleepTimer,
     req::IdentifyCurrentTrack,
+    req::ReplayHistoryEntry,
+    req::ClearTrackHistory,
     req::UpdateAudioIdConfig,
     req::ApplyLocalAiProfile,
     req::PickLocalModelDialog,

@@ -62,6 +62,11 @@ public:
     }
     state_.vault_blocks = vault_.block_count();
     state_.vault_landmarks = vault_.landmark_count();
+    state_.history = state_.library.history;
+    state_.audio_id_status =
+        state_.settings.audio_id.provider == AudioIdProviderKind::off
+            ? "Audio ID is off (configure in Settings > Audio ID)"
+            : std::format("Audio ID ready ({})", to_string(state_.settings.audio_id.provider));
 
     announcer_.configure(state_.settings.tts);
     announcer_.set_remote_audio_callback(
@@ -216,12 +221,15 @@ public:
       sync_background_service(true);
     }
     (void)config::save_settings(state_.settings);
+    finalize_last_history(now_epoch_ms());
+    (void)config::save_library(state_.library);
     if (state_.settings.uniqueness.persist_fingerprints) {
       (void)vault_.save_binary(vault_path());
     }
   }
 
   void shutdown() {
+    finalize_last_history(now_epoch_ms());
     prober_.stop();
     directory_worker_.request_stop();
     llm_worker_.request_stop();
@@ -251,6 +259,7 @@ public:
     }
     drain_requests(now_ms);
     poll_audio_and_dsp(now_ms);
+    maybe_auto_identify(now_ms);
     poll_async_workers(now_ms);
     if (state_.catalog_syncing) {
       const std::int32_t current_progress =
@@ -286,6 +295,12 @@ public:
 
 private:
   enum class FileDialogPurpose { playlist, gguf_model };
+
+  struct PcmTapChunk {
+    std::vector<float> samples;
+    std::int32_t sample_rate = 48000;
+    std::int32_t channels = 2;
+  };
 
   struct CatalogCacheResult {
     std::optional<std::vector<Station>> loaded;
@@ -449,17 +464,26 @@ private:
   }
 
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
+    finalize_last_history(now_ms);
+    remember_history_entry(st.id, st.name, st.name, state_.acoustic.novelty_score, !manual, now_ms);
     state_.current_station = st;
     state_.current_track = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
     state_.settings.last_station_id = st.id;
     state_.track_pinned = false;
     state_.current_track_marked_heard = false;
     state_.last_audio_id.reset();
+    state_.audio_id_status =
+        state_.settings.audio_id.provider == AudioIdProviderKind::off
+            ? "Audio ID is off (configure in Settings > Audio ID)"
+            : std::format("Audio ID ready ({})", to_string(state_.settings.audio_id.provider));
+    last_auto_id_key_.clear();
+    last_auto_id_attempt_ms_ = 0;
     last_track_announced_.clear();
 
     {
       std::scoped_lock lock(dsp_mu_);
       analyzer_.reset();
+      pcm_queue_.clear();
       latest_window_.reset();
     }
 
@@ -472,6 +496,7 @@ private:
     announcer_.on_station_changed(st, folder_name(state_.settings.uniqueness.active_folder_id), now_ms);
     restart_prober();
     (void)config::save_settings(state_.settings);
+    (void)config::save_library(state_.library);
     dirty_ = true;
   }
 
@@ -639,11 +664,27 @@ private:
                 apply_sleep_minutes(std::max<std::int32_t>(0, cur_min + m.delta_minutes), now_ms);
               },
               [&](const req::IdentifyCurrentTrack&) {
-                launch_audio_identification();
+                (void)launch_audio_identification(false);
+              },
+              [&](const req::ReplayHistoryEntry& m) {
+                replay_history_entry(m.played_epoch_ms, now_ms);
+              },
+              [&](const req::ClearTrackHistory&) {
+                state_.library.history.clear();
+                state_.history.clear();
+                finalize_open_history_ = false;
+                (void)config::save_library(state_.library);
+                show_toast("Cleared track history");
               },
               [&](const req::UpdateAudioIdConfig& m) {
                 state_.settings.audio_id = m.config;
                 ++state_.settings_reset_epoch;
+                last_auto_id_key_.clear();
+                last_auto_id_attempt_ms_ = 0;
+                state_.audio_id_status =
+                    m.config.provider == AudioIdProviderKind::off
+                        ? "Audio ID is off (configure in Settings > Audio ID)"
+                        : std::format("Audio ID ready ({})", to_string(m.config.provider));
                 (void)config::save_settings(state_.settings);
                 show_toast("Saved Audio ID API settings");
               },
@@ -694,6 +735,7 @@ private:
                     state_.explore_language.clear();
                     state_.explore_codec.clear();
                     state_.explore_bitrate_min = 0;
+                    state_.explore_votes_min = 0;
                     state_.explore_https_only = false;
                     state_.explore_order = "votes";
                     state_.active_explore_filter = "topvote";
@@ -780,10 +822,11 @@ private:
                 state_.explore_language = m.language;
                 state_.explore_codec = m.codec;
                 state_.explore_bitrate_min = m.bitrate_min;
+                state_.explore_votes_min = m.votes_min;
                 state_.explore_https_only = m.https_only;
                 const std::string order = m.order.empty() ? std::string("votes") : m.order;
                 state_.explore_order = order;
-                const bool has_extra_filter = !m.codec.empty() || m.bitrate_min > 0 || m.https_only;
+                const bool has_extra_filter = !m.codec.empty() || m.bitrate_min > 0 || m.votes_min > 0 || m.https_only;
                 const bool has_any_filter = !m.query.empty() || !m.tag.empty() ||
                                             !m.country.empty() || !m.country_code.empty() ||
                                             !m.language.empty() || has_extra_filter;
@@ -835,6 +878,7 @@ private:
                 state_.explore_language.clear();
                 state_.explore_codec.clear();
                 state_.explore_bitrate_min = 0;
+                state_.explore_votes_min = 0;
                 state_.explore_https_only = false;
                 state_.explore_order = "votes";
                 state_.directory_has_more = false;
@@ -850,6 +894,7 @@ private:
                 state_.explore_language.clear();
                 state_.explore_codec.clear();
                 state_.explore_bitrate_min = 0;
+                state_.explore_votes_min = 0;
                 state_.explore_https_only = false;
                 state_.explore_order = "clickcount";
                 state_.directory_has_more = false;
@@ -1139,6 +1184,9 @@ private:
         break;
       case 3:
         state_.settings.audio_id = defaults.audio_id;
+        state_.audio_id_status = "Audio ID is off (configure in Settings > Audio ID)";
+        last_auto_id_key_.clear();
+        last_auto_id_attempt_ms_ = 0;
         break;
       case 4:
         state_.settings.tts = defaults.tts;
@@ -1152,6 +1200,9 @@ private:
         state_.settings = defaults;
         refresh_theme();
         announcer_.configure(state_.settings.tts);
+        state_.audio_id_status = "Audio ID is off (configure in Settings > Audio ID)";
+        last_auto_id_key_.clear();
+        last_auto_id_attempt_ms_ = 0;
         restart_prober();
         break;
     }
@@ -1160,24 +1211,103 @@ private:
     show_toast("Reset section to defaults");
   }
 
-  void launch_audio_identification() {
-    if (state_.audio_id_in_flight) {
-      show_toast("Audio identification already running...");
+  void finalize_last_history(std::int64_t now_ms) {
+    if (state_.library.history.empty()) return;
+    HistoryEntry& last = state_.library.history.back();
+    if (last.played_epoch_ms > 0 && now_ms >= last.played_epoch_ms) {
+      last.duration_sec = static_cast<std::int32_t>(
+          std::min<std::int64_t>((now_ms - last.played_epoch_ms) / 1000LL,
+                                 std::numeric_limits<std::int32_t>::max()));
+    }
+  }
+
+  void remember_history_entry(std::string station_id,
+                              std::string station_name,
+                              std::string track_title,
+                              double novelty,
+                              bool auto_switched,
+                              std::int64_t now_ms) {
+    if (!state_.library.history.empty()) {
+      HistoryEntry& last = state_.library.history.back();
+      if (last.station_id == station_id && last.track_title == track_title &&
+          now_ms - last.played_epoch_ms < 30000) {
+        last.played_epoch_ms = now_ms;
+        last.was_auto_switched = last.was_auto_switched || auto_switched;
+        state_.history = state_.library.history;
+        return;
+      }
+    }
+    HistoryEntry entry;
+    entry.station_id = std::move(station_id);
+    entry.station_name = std::move(station_name);
+    entry.track_title = std::move(track_title);
+    entry.played_epoch_ms = now_ms;
+    entry.duration_sec = 0;
+    entry.novelty_score = novelty;
+    entry.was_auto_switched = auto_switched;
+    state_.library.history.push_back(std::move(entry));
+    constexpr std::size_t kMaxHistory = 200;
+    if (state_.library.history.size() > kMaxHistory) {
+      state_.library.history.erase(
+          state_.library.history.begin(),
+          state_.library.history.begin() +
+              static_cast<std::ptrdiff_t>(state_.library.history.size() - kMaxHistory));
+    }
+    state_.history = state_.library.history;
+  }
+
+  void replay_history_entry(std::int64_t played_epoch_ms, std::int64_t now_ms) {
+    const HistoryEntry* found = nullptr;
+    for (const auto& entry : state_.library.history) {
+      if (entry.played_epoch_ms == played_epoch_ms) {
+        found = &entry;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      show_toast("History entry is no longer available");
       return;
     }
-    if (state_.settings.audio_id.provider == AudioIdProviderKind::off) {
-      show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
+    const Station* st = find_station(found->station_id);
+    if (st == nullptr) {
+      show_toast("Station is no longer in your folders: " + found->station_name);
       return;
+    }
+    const std::string label = found->track_title.empty() ? st->name : found->track_title;
+    const Station target = *st;
+    start_station(target, true, now_ms);
+    show_toast("Replaying " + target.name + " — " + label, 4000);
+  }
+
+  [[nodiscard]] bool launch_audio_identification(bool automatic) {
+    if (state_.audio_id_in_flight) {
+      if (!automatic) show_toast("Audio identification already running...");
+      return false;
+    }
+    if (state_.settings.audio_id.provider == AudioIdProviderKind::off) {
+      state_.audio_id_status = "Audio ID off — configure a provider in Settings > Audio ID";
+      if (!automatic) {
+        show_toast("Configure AudD / AcoustID / Shazam API in Settings -> Audio ID", 4500);
+      }
+      dirty_ = true;
+      return false;
     }
     std::int32_t sr = 16000;
     std::vector<float> pcm =
         engine_.capture_recent_mono_pcm(state_.settings.audio_id.sample_seconds, sr);
     if (pcm.empty()) {
-      show_toast("Play audio for a few seconds before identifying");
-      return;
+      state_.audio_id_status = "Need a few seconds of audio before recognizing";
+      if (!automatic) show_toast("Play audio for a few seconds before identifying");
+      dirty_ = true;
+      return false;
     }
 
     state_.audio_id_in_flight = true;
+    audio_id_was_automatic_ = automatic;
+    state_.audio_id_status = automatic
+                                 ? std::format("Auto-identifying unknown track ({})...",
+                                               to_string(state_.settings.audio_id.provider))
+                                 : std::format("Identifying ({})...", to_string(state_.settings.audio_id.provider));
     dirty_ = true;
     AudioIdConfig cfg = state_.settings.audio_id;
     std::string station_name =
@@ -1194,6 +1324,29 @@ private:
       std::scoped_lock lock(async_mu_);
       pending_audio_id_ = std::move(res);
     });
+    return true;
+  }
+
+  void maybe_auto_identify(std::int64_t now_ms) {
+    if (!state_.settings.audio_id.auto_identify_on_unknown) return;
+    if (state_.settings.audio_id.provider == AudioIdProviderKind::off) return;
+    if (state_.audio_id_in_flight || !state_.current_station) return;
+    if (state_.playback_state != PlaybackState::playing) return;
+    // Never spam identification during silence/ad breaks or skips.
+    if (state_.acoustic.heuristic_type == ContentType::silence ||
+        state_.acoustic.heuristic_type == ContentType::ad ||
+        state_.acoustic.rms_db < -50.0 || state_.acoustic.silence_ratio > 0.90) {
+      return;
+    }
+    if (state_.current_track.raw_title.find_first_not_of(" \t\r\n") != std::string::npos) {
+      return; // ICY metadata already names the track
+    }
+    const std::string key = state_.current_station->id + "|unknown";
+    if (key == last_auto_id_key_) return; // already attempted once for this track
+    if (now_ms - last_auto_id_attempt_ms_ < 15000) return;
+    last_auto_id_key_ = key;
+    last_auto_id_attempt_ms_ = now_ms;
+    (void)launch_audio_identification(true);
   }
 
   static void on_pcm_tap(std::span<const float> interleaved,
@@ -1201,8 +1354,25 @@ private:
                          std::int32_t channels,
                          void* user) {
     auto* self = static_cast<Controller*>(user);
+    if (interleaved.empty() || sample_rate <= 0 || channels <= 0) return;
+    // Hand the PCM to the main thread instead of running FFTs on the network
+    // stream worker: heavy DSP there delayed decoded audio and caused stutter.
+    PcmTapChunk chunk;
+    chunk.sample_rate = sample_rate;
+    chunk.channels = channels;
+    chunk.samples.assign(interleaved.begin(), interleaved.end());
     std::scoped_lock lock(self->dsp_mu_);
-    self->analyzer_.push_pcm(interleaved, sample_rate, channels);
+    self->pcm_queue_.push_back(std::move(chunk));
+    // Keep at most ~8 seconds queued (bounded for slow UI refreshes).
+    const std::size_t max_samples =
+        static_cast<std::size_t>(std::max<std::int32_t>(8000, sample_rate)) *
+        static_cast<std::size_t>(std::max<std::int32_t>(1, channels)) * 8u;
+    std::size_t total = 0;
+    for (const auto& c : self->pcm_queue_) total += c.samples.size();
+    while (total > max_samples && self->pcm_queue_.size() > 1) {
+      total -= self->pcm_queue_.front().samples.size();
+      self->pcm_queue_.erase(self->pcm_queue_.begin());
+    }
   }
 
   static void on_meta_update(const TrackMeta& meta, void* user) {
@@ -1245,9 +1415,22 @@ private:
         const bool title_changed = !m.raw_title.empty() && m.raw_title != state_.current_track.raw_title;
         state_.current_track = m;
         if (title_changed && state_.current_station) {
+          finalize_last_history(now_ms);
           state_.current_track_marked_heard = false;
           recent_tracks_.push_back(m);
           if (recent_tracks_.size() > 16) recent_tracks_.erase(recent_tracks_.begin());
+          remember_history_entry(state_.current_station->id,
+                                 state_.current_station->name,
+                                 m.raw_title,
+                                 state_.acoustic.novelty_score,
+                                 false,
+                                 now_ms);
+          last_auto_id_key_.clear();
+          last_auto_id_attempt_ms_ = 0;
+          state_.audio_id_status =
+              state_.settings.audio_id.provider == AudioIdProviderKind::off
+                  ? "Audio ID is off (configure in Settings > Audio ID)"
+                  : std::string("Track changed — recognized track will appear here");
           if (m.raw_title != last_track_announced_) {
             last_track_announced_ = m.raw_title;
             announcer_.on_track_changed(*state_.current_station,
@@ -1263,7 +1446,14 @@ private:
 
     std::optional<dsp::AnalysisWindow> ready;
     {
-      std::scoped_lock lock(dsp_mu_);
+      std::vector<PcmTapChunk> incoming;
+      {
+        std::scoped_lock lock(dsp_mu_);
+        incoming.swap(pcm_queue_);
+      }
+      for (const PcmTapChunk& chunk : incoming) {
+        analyzer_.push_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+      }
       state_.acoustic.spectrum_bars = analyzer_.latest_spectrum();
       state_.acoustic.rms_db = analyzer_.latest_rms_db();
       if (analyzer_.has_window()) {
@@ -1305,8 +1495,25 @@ private:
     trigger_uniqueness_check(now_ms, false);
   }
 
+  [[nodiscard]] bool llm_configured() const noexcept {
+    const LlmConfig& l = state_.settings.llm;
+    if (l.local_ai_profile == LocalAiProfile::embedded_llama ||
+        l.local_ai_profile == LocalAiProfile::low_ram_compat ||
+        l.local_ai_profile == LocalAiProfile::local_server) {
+      return l.local_ai_profile != LocalAiProfile::embedded_llama ||
+             !trim(l.local_model_path).empty() || state_.embedded_llama_compiled;
+    }
+    const std::string base = to_lower_ascii(trim(l.base_url));
+    if (base.empty()) return false;
+    if (base.contains("127.0.0.1") || base.contains("localhost")) return true;
+    return !trim(l.api_key).empty();
+  }
+
   void trigger_uniqueness_check(std::int64_t now_ms, bool forced) {
-    if (!state_.current_station) return;
+    if (!state_.current_station) {
+      if (forced) show_toast("Tune a station first before checking AI");
+      return;
+    }
     last_check_ms_ = now_ms;
 
     const auto& ucfg = state_.settings.uniqueness;
@@ -1334,16 +1541,17 @@ private:
     algo_dec.source = "algorithmic";
     algo_dec.decided_epoch_ms = now_ms;
 
+    if (forced && state_.llm_check_in_flight) {
+      show_toast("AI check already in progress...");
+      return;
+    }
+
     const bool want_llm =
         (ucfg.mode == UniquenessMode::llm) ||
-        (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80));
-    const bool local_no_url_needed =
-        state_.settings.llm.local_ai_profile == LocalAiProfile::embedded_llama ||
-        state_.settings.llm.local_ai_profile == LocalAiProfile::low_ram_compat;
+        (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80)) ||
+        (forced && ucfg.mode != UniquenessMode::off);
     const bool llm_ready =
-        local_no_url_needed ||
-        (!state_.settings.llm.base_url.empty() &&
-         llm_analyzer_.can_request(state_.settings.llm, now_ms));
+        llm_configured() && llm_analyzer_.can_request(state_.settings.llm, now_ms);
 
     if (want_llm && !state_.llm_check_in_flight && llm_ready) {
       agent::EvaluationContext ctx;
@@ -1352,10 +1560,26 @@ private:
       ctx.acoustic = state_.acoustic;
       ctx.candidates = prober_.latest_results();
       ctx.active_folder_name = folder_name(ucfg.active_folder_id);
+      pending_algo_fallback_ = algo_dec;
+      state_.last_action_note = "AI check in progress...";
       launch_llm_check(state_.settings.llm, std::move(ctx));
       return;
     }
 
+    if (forced) {
+      const std::string verdict = algo_unique ? "Unique" : "Non-unique";
+      const std::string why = !llm_ready && want_llm
+                                  ? " (LLM not configured or rate-limited)"
+                                  : std::string{};
+      state_.last_action_note =
+          std::format("Check AI: {} ({:.0f}%) — {}{}",
+                      verdict,
+                      algo_dec.confidence * 100.0,
+                      algo_dec.reason,
+                      why);
+      show_toast(state_.last_action_note, 4500);
+    }
+    pending_algo_fallback_.reset();
     apply_decision(algo_dec, now_ms);
   }
 
@@ -1434,6 +1658,7 @@ private:
     f.tag = req_msg.tag;
     f.codec = req_msg.codec;
     f.bitrate_min = req_msg.bitrate_min;
+    f.votes_min = req_msg.votes_min;
     f.https_only = req_msg.https_only;
     f.order = order;
     f.limit = page_size;
@@ -1626,6 +1851,7 @@ private:
 
   void launch_llm_check(LlmConfig cfg, agent::EvaluationContext ctx) {
     state_.llm_check_in_flight = true;
+    state_.last_action_note = "AI check in progress...";
     dirty_ = true;
     llm_worker_ = std::jthread([this, cfg = std::move(cfg), ctx = std::move(ctx)](std::stop_token stop) {
       auto res = llm_analyzer_.evaluate(cfg, ctx, stop);
@@ -1751,31 +1977,75 @@ private:
     if (llm_done) {
       state_.llm_check_in_flight = false;
       if (*llm_done) {
-        apply_decision(**llm_done, now_ms);
+        const UniquenessDecision& d = **llm_done;
+        state_.last_action_note =
+            std::format("AI verdict: {} ({:.0f}%, {}) — {}",
+                        d.is_unique ? "Unique" : "Non-unique",
+                        d.confidence * 100.0,
+                        d.source.empty() ? std::string("llm") : d.source,
+                        d.reason);
+        show_toast(state_.last_action_note, 4500);
+        pending_algo_fallback_.reset();
+        apply_decision(d, now_ms);
       } else {
+        state_.last_action_note = "AI fallback: " + llm_done->error();
         show_toast("AI check fallback: " + llm_done->error(), 4500);
+        if (pending_algo_fallback_) {
+          apply_decision(*pending_algo_fallback_, now_ms);
+          pending_algo_fallback_.reset();
+        }
       }
       dirty_ = true;
     }
     if (aid_done) {
+      const bool automatic = audio_id_was_automatic_;
+      audio_id_was_automatic_ = false;
       state_.audio_id_in_flight = false;
       state_.last_audio_id = *aid_done;
       if (aid_done->matched) {
         const std::string label =
             aid_done->artist.empty() ? aid_done->title
                                      : (aid_done->artist + " - " + aid_done->title);
+        const std::string provider =
+            aid_done->provider_name.empty() ? std::string(to_string(state_.settings.audio_id.provider))
+                                            : aid_done->provider_name;
+        state_.audio_id_status =
+            std::format("Recognized: {} ({})", label, provider);
         if (state_.current_track.raw_title.empty()) {
           state_.current_track.raw_title = label;
           state_.current_track.artist = aid_done->artist;
           state_.current_track.title = aid_done->title;
           state_.current_track.updated_epoch_ms = now_ms;
           sync_background_service(state_.playback_state == PlaybackState::playing);
+          last_track_announced_.clear();
+          // Replace the placeholder history entry created on station start,
+          // or append the recognized song to the track log.
+          if (state_.current_station) {
+            if (!state_.library.history.empty() &&
+                state_.library.history.back().station_id == state_.current_station->id &&
+                (state_.library.history.back().track_title == state_.current_station->name ||
+                 state_.library.history.back().track_title.empty())) {
+              state_.library.history.back().track_title = label;
+              state_.library.history.back().played_epoch_ms = now_ms;
+            } else {
+              remember_history_entry(state_.current_station->id,
+                                     state_.current_station->name,
+                                     label,
+                                     state_.acoustic.novelty_score,
+                                     false,
+                                     now_ms);
+            }
+            state_.history = state_.library.history;
+            (void)config::save_library(state_.library);
+          }
         }
         show_toast("Identified: " + label, 4500);
       } else if (!aid_done->error.empty()) {
-        show_toast("Audio ID error: " + aid_done->error, 4500);
+        state_.audio_id_status = "Recognition error: " + aid_done->error;
+        if (!automatic) show_toast("Audio ID error: " + aid_done->error, 4500);
       } else {
-        show_toast("No matching song found");
+        state_.audio_id_status = "No matching song found — waiting for next track";
+        if (!automatic) show_toast("No matching song found");
       }
       dirty_ = true;
     }
@@ -1863,6 +2133,7 @@ private:
 
   audio::RadioEngine engine_;
   std::mutex dsp_mu_;
+  std::vector<PcmTapChunk> pcm_queue_;
   dsp::AcousticAnalyzer analyzer_;
   std::optional<dsp::AnalysisWindow> latest_window_;
   fingerprint::FingerprintVault vault_;
@@ -1899,6 +2170,11 @@ private:
 
   std::vector<TrackMeta> recent_tracks_;
   std::string last_track_announced_;
+  std::string last_auto_id_key_;
+  std::int64_t last_auto_id_attempt_ms_ = 0;
+  bool audio_id_was_automatic_ = false;
+  bool finalize_open_history_ = false;
+  std::optional<UniquenessDecision> pending_algo_fallback_;
   std::int64_t last_check_ms_ = 0;
   std::int64_t last_ui_sync_ms_ = 0;
   std::int64_t last_sys_vol_poll_ms_ = 0;

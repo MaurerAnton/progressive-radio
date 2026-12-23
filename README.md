@@ -5,6 +5,11 @@ An Android-first, cross-platform internet radio player written in pure **C++26 m
 
 Licensed strictly under **AGPL-3.0-only**. Zero ads, zero telemetry, zero tracking.
 
+## What's New in v0.5.0
+
+- **Issue #5 Fixes & UX Overhaul** — Hardened silence-skipping with near-zero dead-air thresholds and confidence gating; fixed repeated Audio ID runs with deduplicated auto-identify, persistent track log with replay/clear, and clearer recognition status; fixed Settings toggle labels and live TextBox Apply buttons for LLM API, Audio ID, and Announcer; bundled Noto Sans Arabic and Tifinagh fallbacks so Egyptian/Algerian station text renders properly across desktop, Android, iOS, and web; fixed Folders/Explore top alignment; redesigned Explore with collapsed country/language/tag pickers plus min-votes filter and expanded sorting (`Most Clicked`, `Country A-Z`, `Language A-Z`, `Codec A-Z`, `Surprise`); made `Check AI` work in every mode with visible progress/verdict feedback; added Android portrait lock and full-redraw handling on resume/expose to prevent duplicated screen chunks after Smart Lock unlock; moved audio DSP off the stream worker and avoided tearing down inactive pages to reduce AI-tab lag and audio stutter.
+- **Prior v0.4.0 Foundation & Directory Upgrade** — See the v0.4.0 notes below for the native iPadOS 15 / iOS 15 UIKit app, Android lock-screen playback, full global radio-browser.info catalog with offline faceted Explore, smooth volume/sleep controls, and cross-platform polish.
+
 ## What's New in v0.4.0
 
 - **Native iPadOS 15 / iOS 15 UIKit App** — Ships a clean-room native UIKit app targeting iPadOS 15 / iOS 15 backed by the shared pure-C++26 `pradio_core`, `pradio_net`, and `pradio_audio` libraries through a dedicated C ABI bridge (`pradio_ios_bridge`), using `AVAudioEngine`, `AVAudioSession`, Lock Screen `MPNowPlayingInfoCenter`, and `AVSpeechSynthesizer`. The unsigned IPA is sideloadable via TrollStore on iPadOS 15 or Sideloadly / AltStore / SideStore.

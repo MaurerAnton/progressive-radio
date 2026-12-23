@@ -1,0 +1,260 @@
+{
+  "about": "Written by cmake-everywhere. Commit this file. Every value is a fact about something outside this project that has to stay true: the commit a library was fetched at, the digest of an archive, and the digest of a port file read from somewhere else. Configure with -DCME_LOCK_ALL=ON to write it again.",
+  "lock": 1,
+  "ports": {
+    "alef": {
+      "commit": "fffad9b65df34a79a38acea67555e6e6c5ce30a9",
+      "url": "https://github.com/j4niwzis/alef.git",
+      "version": "0.1.1"
+    },
+    "boost": {
+      "port": [
+        "7928396427f138e4f808373896fd4ca77746aa51597ed297a0465fc06c75632e"
+      ]
+    },
+    "boost-pfr": {
+      "commit": "401385c240027423acbb1eb6dea2abe0043db5aa",
+      "port": [
+        "2b4380abe420ff1f611371752523d2a3cc0e6ead69e43941869a137a61685b9a"
+      ],
+      "url": "https://github.com/boostorg/pfr.git",
+      "version": "1.92.0"
+    },
+    "chevron": {
+      "commit": "e0bf8985c23d0de5d20d1581244210ddac602c86",
+      "url": "https://github.com/j4niwzis/chevron.git",
+      "version": "0.2"
+    },
+    "cmake-everywhere": {
+      "version": "v0.2.77"
+    },
+    "egl-headers": {
+      "port": [
+        "7d151f128d9963dcce51b0cc5ad3016fa625c2cc6d70147f3160b7092a925b46"
+      ]
+    },
+    "expat": {
+      "port": [
+        "b7559a5c2aa116bbb4cb28a540b253d2abff505e70f7130197a51c3138ed6551"
+      ]
+    },
+    "faad2": {
+      "commit": "e8e76f0a44db45aed773a3f62fe35a63c867a738",
+      "url": "https://github.com/knik0/faad2.git",
+      "version": "2.11.4"
+    },
+    "flac": {
+      "commit": "28e4f0528c76b296c561e922ba67d43751990599",
+      "port": [
+        "d38e2da15f38d901ffaefff7892b421fcf3ee4675be47d918a2f0b01230aa292"
+      ],
+      "url": "https://github.com/xiph/flac.git",
+      "version": "1.4.3"
+    },
+    "freetype": {
+      "port": [
+        "6ff60cb1de271e62887c9f79e6a1f8a73798e3d9eb7c9841d1a1144ba26efe3b"
+      ]
+    },
+    "harfbuzz": {
+      "commit": "36cb489cb02ce4b92099669ba9f9bea348eff93f",
+      "port": [
+        "c07728cfa0bd859e5be6a3521d311d047153faaf04ff0d91578fbbda8b8c77f4"
+      ],
+      "url": "https://github.com/harfbuzz/harfbuzz.git",
+      "version": "14.4.0"
+    },
+    "knot": {
+      "commit": "b40e838e9b39a1c49740f0bf49d0c942e27bf78f",
+      "url": "https://github.com/j4niwzis/knot.git"
+    },
+    "libffi": {
+      "port": [
+        "842a0076af7d66c39c035d3e7b8bd9dd550e4101cfb6c4fb7a867e722e2ea90d"
+      ]
+    },
+    "libjpeg-turbo": {
+      "port": [
+        "394426dffd26ab033e7e9f01de385e848830a6a9f4799317c34dd5aad82cf7b4"
+      ]
+    },
+    "libpng": {
+      "port": [
+        "eb6d5e2013fb1f149ebfc5ff41a198c4603c6b9e0f03537cb89048e976e12969"
+      ]
+    },
+    "libx11": {
+      "port": [
+        "31cd05290cb070da8d9036f040dc4d0e443e2fe71e6beac29b02b27f515c2ca9"
+      ]
+    },
+    "libxau": {
+      "port": [
+        "5152beaf5847e6cee583efc472e76437627a9114f781abdd9794f739f71faee6"
+      ]
+    },
+    "libxcb": {
+      "port": [
+        "041f964d5346d09624f37db10955a046367124b499bf79db5d47550c61169a00"
+      ]
+    },
+    "libxcursor": {
+      "port": [
+        "ad4bcc91e840c32cd6cad8ce96a7e019b25897ce212b2cdfb8ba5752076de592"
+      ]
+    },
+    "libxext": {
+      "port": [
+        "58ca45a63c523e1b379e74708bda275fad125d3145f0df1d6029c120a29c642b"
+      ]
+    },
+    "libxfixes": {
+      "port": [
+        "469f5c35e717401528e55d93e712de1e617b88ecf3cfa12a189f3de60cae3c5d"
+      ]
+    },
+    "libxi": {
+      "port": [
+        "f983603a585925f63a88bf061454d760c9a244f4c00be9ba2e196fca4212f63a"
+      ]
+    },
+    "libxrandr": {
+      "port": [
+        "d71c7aae383e74ad7810774fcb1f724e0c9d0eb231d2024f832a7553ce8990fd"
+      ]
+    },
+    "libxrender": {
+      "port": [
+        "1280f36a7a07b8efac67d0e6d5e2c4903a1166aa665dfc01fce493a9f5ece3a0"
+      ]
+    },
+    "libxscrnsaver": {
+      "port": [
+        "7e3b1daea9ea84c11ea7c2359b0bc2de08eae322916b6dc68075045181519ddc"
+      ]
+    },
+    "libxtst": {
+      "port": [
+        "e4805a9562491c7230a42543fb7a960e2450a994155c176c19232693aa35a8fa"
+      ]
+    },
+    "minimp3": {
+      "commit": "ea99364f61c14656440e8d77e9c233ccf3124633",
+      "port": [
+        "54b24243e4c83fd673d107f7ffb070a1be09807d16e9baab8da7486f6a65c775"
+      ],
+      "url": "https://github.com/lieff/minimp3.git",
+      "version": "0.0.0"
+    },
+    "ogg": {
+      "commit": "e1774cd77f471443541596e09078e78fdc342e4f",
+      "port": [
+        "c221d12abccbcd20f1c5b0d42f41df29013ae679c969f01c30656454c25afa14"
+      ],
+      "url": "https://github.com/xiph/ogg.git",
+      "version": "1.3.5"
+    },
+    "openssl": {
+      "port": [
+        "1d6bbf13ef2d029314e127164bb268fd1de0337978022a130742368bcbc04b6d"
+      ]
+    },
+    "opus": {
+      "commit": "ddbe48383984d56acd9e1ab6a090c54ca6b735a6",
+      "port": [
+        "4afa3cbbf8055ac4abaf55e38ff7065e3d1c9af07cf76a2cbad6998d0b5d3416"
+      ],
+      "url": "https://github.com/xiph/opus.git",
+      "version": "1.5.2"
+    },
+    "sdl3": {
+      "port": [
+        "1bd7d47a0eb664b97d9a18f5fa30ea6a277ad22a1d49de595ba9bcb93c4dacb3"
+      ]
+    },
+    "skia": {
+      "archive": "SHA512=9c1682194e671dd49eb1131f61bd6a1d48cd32f41f8df77b26d93a65092cd2c8f5c52d3101afc804b303537c2277bc1ba46deb9ac047b2132d59c28b3e6edd18",
+      "port": [
+        "a4bf230042cad6271337bb4c106b1e94d04382225e2da8b55a6fe2ee28ec6d44"
+      ],
+      "url": "https://codeload.github.com/google/skia/tar.gz/9d07e5bad9e3e21da2426946e589daa647218271",
+      "version": "153"
+    },
+    "skiff": {
+      "commit": "8ca3e9ec27356592186070be9db17f0de4cc96c6",
+      "patch": "e30f60c3ac0c1530824160bbc83c18214653ef9e1cc94e97a55a77223db81432",
+      "url": "https://github.com/j4niwzis/skiff.git",
+      "version": "0.1.0"
+    },
+    "skiff-framework": {
+      "commit": "2d3dc66e8aa666971324661bd932b4a5d92f3700",
+      "patch": [
+        "17e1b3250f81d18e2610348042aeff7106b0f452b4b4221499a6b636b4ec642e",
+        "bdcdd581e0b9f5320dd79680c66728ade8696ee8ca138dcb4e7d177172c32b0e"
+      ],
+      "url": "https://github.com/j4niwzis/skiff-framework.git",
+      "version": "0.1.0"
+    },
+    "skiff-widgets": {
+      "commit": "eb795f57c2399c0b9ef8cb6075c4e3e75c8e7baa",
+      "url": "https://github.com/j4niwzis/skiff-widgets.git",
+      "version": "0.1.0"
+    },
+    "splice": {
+      "commit": "477464d7aa200fec2aebce5daed40a6dbcbb07b1",
+      "url": "https://github.com/j4niwzis/splice.git",
+      "version": "0.4.3"
+    },
+    "vorbis": {
+      "commit": "0657aee69dec8508a0011f47f3b69d7538e9d262",
+      "port": [
+        "9ab91407dd74ad86a7d73c79a887713078cf1d7874ff3e9196c326f2609516e7"
+      ],
+      "url": "https://github.com/xiph/vorbis.git",
+      "version": "1.3.7"
+    },
+    "vulkan-headers": {
+      "port": [
+        "7c90a33e531d97aabd4a0b73f985bad6c2db22a65f9ceb10f218017c417a6ffa"
+      ]
+    },
+    "wayland": {
+      "port": [
+        "584cb2f73801e4a4e5efd48aed6447d2bf4b59575a0d2a0646b7285ad79d709c"
+      ]
+    },
+    "wuffs-sources": {
+      "archive": "SHA256=e849dab1f372f16b782ba7528e7f70281e35425bd2d644c92a36fb95909f98db",
+      "port": [
+        "ffa369d93d80cd5fabffd0bf4be82177b0f4d4f6018cd969731e3934076be94b"
+      ],
+      "url": "https://github.com/google/wuffs-mirror-release-c/archive/e3f919ccfe3ef542cfc983a82146070258fb57f8.tar.gz",
+      "version": "0.3.0"
+    },
+    "xcb-proto": {
+      "port": [
+        "1811fcba2076d01d9d0887693e0e5eb16b2ebc1a2267982571ea53069df0389f"
+      ]
+    },
+    "xkbcommon": {
+      "port": [
+        "8cd2cd6a2009bfbed493f6e5e658cda6bd848a396aa3ad641dacca8d2f2aa96c"
+      ]
+    },
+    "xorgproto": {
+      "port": [
+        "8166e98839626b5f084489ec8f61b40c82017f617a73867f1b3d3f831fc42340"
+      ]
+    },
+    "xtrans": {
+      "port": [
+        "5d06ec6f7b3ef25dbf85da8e371c0a318ea8165bb5d74180605450d3408fb20d"
+      ]
+    },
+    "zlib": {
+      "port": [
+        "acc6ddc6811e9ca21be7bd9e2efb6371d582e30449e708c2aa2983241b1adb82"
+      ]
+    }
+  }
+}

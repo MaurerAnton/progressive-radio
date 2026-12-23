@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+diff --git a/src/nodes/scroll.cc b/src/nodes/scroll.cc
+index 818edbe..2b7e4ea 100644
+--- a/src/nodes/scroll.cc
++++ b/src/nodes/scroll.cc
+@@ -973,7 +973,10 @@ public:
+   }
+   // Whether the view is at the end of the contents, as a chat's newest.
+   [[nodiscard]] bool atEnd(float slack = 4.0f) const noexcept {
+-    return fScroll.offset() >= fExtent - slack;
++    // A view with nothing to scroll is at its start, not its end: a freshly
++    // built list that grows taller than an empty viewport must not jump to
++    // the bottom as it lays itself out.
++    return fExtent > 0.0f && fScroll.offset() >= fExtent - slack;
+   }
+ 
+   [[nodiscard]] bool onScroll(float ticks) {
