@@ -940,7 +940,7 @@ class IosBridge {
   void search_directory_ex(const char* query, const char* tag, const char* country,
                            const char* country_code, const char* language, int offset,
                            int limit, int append) {
-    search_directory_v2(query, tag, country, country_code, language, "", 0, 0, "votes",
+    search_directory_v2(query, tag, country, country_code, language, "", 0, 0, 0, "votes",
                         offset, limit, append);
   }
 
