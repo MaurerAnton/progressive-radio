@@ -298,6 +298,10 @@ class RadioEngine {
   mutable std::mutex status_mu_;
   std::string status_detail_ = "Idle";
 
+  bool recording_ = false;
+  std::string record_path_;
+  std::int32_t record_duration_sec_ = 300;
+
   std::mutex cb_mu_;
   PcmTapFn tap_fn_ = nullptr;
   MetaCallbackFn meta_fn_ = nullptr;

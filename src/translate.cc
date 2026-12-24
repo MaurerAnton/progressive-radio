@@ -288,8 +288,7 @@ void append_u32_le(std::string& out, std::uint32_t v) {
   }
   auto parsed = knot::try_read<knot::value>(resp.body);
   if (!parsed) {
-    return std::unexpected("failed to parse translation JSON: " +
-                           std::string(parsed.error().message));
+    return std::unexpected("failed to parse translation JSON");
   }
   const char* pname = (cfg.provider == LlmProviderKind::anthropic) ? "anthropic" : "openai";
   std::string content = detail::extract_llm_text(*parsed, pname);
@@ -392,8 +391,7 @@ void append_u32_le(std::string& out, std::uint32_t v) {
   }
   auto parsed = knot::try_read<knot::value>(resp.body);
   if (!parsed) {
-    return std::unexpected("failed to parse STT JSON: " +
-                           std::string(parsed.error().message));
+    return std::unexpected("failed to parse STT JSON");
   }
   const knot::value& text = (*parsed)["text"];
   if (text.is<std::string>()) {
