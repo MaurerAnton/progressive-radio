@@ -14,6 +14,7 @@ import pradio.fingerprint;
 import pradio.agent;
 import pradio.audio_id;
 import pradio.local_llm;
+import pradio.translate;
 import pradio.probe;
 import pradio.autoswitch;
 import pradio.audio.decoder;
@@ -116,6 +117,11 @@ public:
         state_.playback_state == PlaybackState::connecting ||
         state_.playback_state == PlaybackState::buffering ||
         state_.tts_speaking ||
+        state_.recording_active ||
+        state_.translation_in_flight ||
+        state_.settings.translation.enabled ||
+        metadata_worker_running_.load(std::memory_order_relaxed) ||
+        stream_worker_running_.load(std::memory_order_relaxed) ||
         toast_expires_ms_ > 0 ||
         settings_save_due_ms_ > 0) {
       return 250.0;
@@ -237,9 +243,18 @@ public:
     catalog_boot_worker_.request_stop();
     catalog_worker_.request_stop();
     facets_worker_.request_stop();
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.request_stop();
+    }
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+    }
     if (catalog_boot_worker_.joinable()) catalog_boot_worker_.join();
     if (catalog_worker_.joinable()) catalog_worker_.join();
     if (facets_worker_.joinable()) facets_worker_.join();
+    if (metadata_translation_worker_.joinable()) metadata_translation_worker_.join();
+    if (stream_translation_worker_.joinable()) stream_translation_worker_.join();
+    engine_.stop_recording();
     engine_.stop();
     engine_.shutdown();
     announcer_.stop();
@@ -257,9 +272,12 @@ public:
     if (!catalog_booted_) {
       start_catalog_boot();
     }
+    poll_media_commands(now_ms);
     drain_requests(now_ms);
     poll_audio_and_dsp(now_ms);
     maybe_auto_identify(now_ms);
+    tick_recording(now_ms);
+    tick_translation(now_ms);
     poll_async_workers(now_ms);
     if (state_.catalog_syncing) {
       const std::int32_t current_progress =
@@ -493,6 +511,7 @@ private:
     apply_engine_volume();
     engine_.play(st);
     sync_background_service(true);
+    reset_translation_for_station_change(now_ms);
     announcer_.on_station_changed(st, folder_name(state_.settings.uniqueness.active_folder_id), now_ms);
     restart_prober();
     (void)config::save_settings(state_.settings);
@@ -553,10 +572,12 @@ private:
                 start_station(m.station, true, now_ms);
               },
               [&](const req::StopPlayback&) {
+                finish_recording(now_ms, true);
                 engine_.stop();
                 prober_.stop();
                 state_.playback_state = PlaybackState::stopped;
                 state_.playback_detail = "Stopped";
+                clear_stream_translation("Stopped");
                 sync_background_service(false);
                 dirty_ = true;
               },
@@ -1072,6 +1093,33 @@ private:
                 (void)config::save_settings(state_.settings);
                 show_toast("Saved Announcer settings");
               },
+              [&](const req::UpdateTranslationConfig& m) {
+                state_.settings.translation = m.config;
+                if (state_.settings.translation.target_language.empty()) {
+                  state_.settings.translation.target_language = "en";
+                }
+                state_.settings.translation.chunk_seconds =
+                    std::clamp<std::int32_t>(state_.settings.translation.chunk_seconds, 4, 10);
+                state_.settings.translation.temperature =
+                    std::clamp(state_.settings.translation.temperature, 0.0, 2.0);
+                ++state_.settings_reset_epoch;
+                ++translation_generation_;
+                cancel_translation_workers();
+                clear_translation_state();
+                (void)config::save_settings(state_.settings);
+                if (state_.settings.translation.enabled) {
+                  schedule_metadata_translation(now_ms, true);
+                }
+                show_toast("Saved Translation settings");
+                dirty_ = true;
+              },
+              [&](const req::ToggleRecording&) {
+                if (state_.recording_active || engine_.is_recording()) {
+                  finish_recording(now_ms, true);
+                } else {
+                  begin_recording(now_ms);
+                }
+              },
               [&](const req::SelectSettingsSection& m) {
                 if (state_.settings_section != m.section) {
                   clear_focus_requested_ = true;
@@ -1095,6 +1143,10 @@ private:
                 }
               },
               [&](const req::ResetSettings&) {
+                finish_recording(now_ms, true);
+                ++translation_generation_;
+                cancel_translation_workers();
+                clear_translation_state();
                 state_.settings = config::default_settings();
                 ++state_.settings_reset_epoch;
                 refresh_theme();
@@ -1195,6 +1247,12 @@ private:
       case 5:
         state_.settings.appearance = defaults.appearance;
         refresh_theme();
+        break;
+      case 6:
+        state_.settings.translation = defaults.translation;
+        ++translation_generation_;
+        cancel_translation_workers();
+        clear_translation_state();
         break;
       default:
         state_.settings = defaults;
@@ -1439,6 +1497,7 @@ private:
                                         now_ms);
           }
           sync_background_service(state_.playback_state == PlaybackState::playing);
+          schedule_metadata_translation(now_ms, false);
         }
         dirty_ = true;
       }
@@ -2049,6 +2108,510 @@ private:
       }
       dirty_ = true;
     }
+    poll_translation_results(now_ms);
+  }
+
+  struct MetadataTranslationResult {
+    std::string key;
+    std::string station_name;
+    std::string track_title;
+    std::string error;
+    std::uint64_t generation = 0;
+  };
+
+  struct StreamTranslationResult {
+    std::string transcript;
+    std::string translation;
+    std::string error;
+    std::uint64_t generation = 0;
+  };
+
+  [[nodiscard]] static std::string format_clock(std::int32_t sec) {
+    if (sec < 0) sec = 0;
+    return std::format("{:02d}:{:02d}", sec / 60, sec % 60);
+  }
+
+  void clear_translation_state() {
+    state_.translated_station_name.clear();
+    state_.translated_track_title.clear();
+    state_.metadata_translation_status.clear();
+    state_.stream_transcript.clear();
+    state_.stream_translation.clear();
+    state_.translation_status.clear();
+    state_.translation_in_flight = false;
+    last_metadata_translation_key_.clear();
+    last_stream_capture_ms_ = 0;
+    dirty_ = true;
+  }
+
+  void clear_stream_translation(std::string status) {
+    ++stream_translation_generation_;
+    state_.stream_transcript.clear();
+    state_.stream_translation.clear();
+    state_.translation_status = std::move(status);
+    state_.translation_in_flight = false;
+    last_stream_capture_ms_ = 0;
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+    }
+    dirty_ = true;
+  }
+
+  void cancel_translation_workers() {
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.request_stop();
+    }
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+    }
+    std::scoped_lock lock(translation_mu_);
+    pending_metadata_translation_.reset();
+    pending_stream_translation_.reset();
+    metadata_worker_running_.store(false, std::memory_order_release);
+    stream_worker_running_.store(false, std::memory_order_release);
+  }
+
+  void reset_translation_for_station_change(std::int64_t now_ms) {
+    ++translation_generation_;
+    ++stream_translation_generation_;
+    state_.translated_station_name.clear();
+    state_.translated_track_title.clear();
+    state_.metadata_translation_status.clear();
+    state_.stream_transcript.clear();
+    state_.stream_translation.clear();
+    state_.translation_in_flight = false;
+    state_.translation_status.clear();
+    last_metadata_translation_key_.clear();
+    last_stream_capture_ms_ = 0;
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+    }
+    if (state_.settings.translation.enabled && state_.settings.translation.translate_metadata) {
+      schedule_metadata_translation(now_ms, true);
+    } else if (!state_.settings.translation.enabled) {
+      state_.metadata_translation_status = "Translation is off (configure in Settings > Translation)";
+    }
+  }
+
+  void schedule_metadata_translation(std::int64_t now_ms, bool force) {
+    (void)now_ms;
+    const auto& tcfg = state_.settings.translation;
+    if (!tcfg.enabled || !tcfg.translate_metadata) {
+      state_.translated_station_name.clear();
+      state_.translated_track_title.clear();
+      state_.metadata_translation_status.clear();
+      last_metadata_translation_key_.clear();
+      return;
+    }
+    if (!state_.current_station) {
+      state_.translated_station_name.clear();
+      state_.translated_track_title.clear();
+      return;
+    }
+    if (!llm_configured()) {
+      state_.metadata_translation_status = "Translation: configure LLM API or local server";
+      return;
+    }
+    const std::string station_name = state_.current_station->name;
+    const std::string track_title = state_.current_track.raw_title;
+    if (station_name.empty() && track_title.empty()) {
+      return;
+    }
+    const std::string key = tcfg.target_language + "|" + state_.current_station->id + "|" +
+                            station_name + "|" + track_title;
+    if (!force && key == last_metadata_translation_key_) {
+      return;
+    }
+    last_metadata_translation_key_ = key;
+    if (metadata_worker_running_.load(std::memory_order_acquire)) {
+      pending_metadata_translation_key_ = key;
+      return;
+    }
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.join();
+    }
+    const std::string cached_station = lookup_metadata_cache(station_name, tcfg.target_language);
+    const std::string cached_track = lookup_metadata_cache(track_title, tcfg.target_language);
+    if (!station_name.empty() && cached_station.empty() &&
+        !track_title.empty() && cached_track.empty()) {
+      // Both need translation.
+    } else if (station_name.empty() || !cached_station.empty()) {
+      if (!track_title.empty() && cached_track.empty()) {
+        // only title needed
+      }
+    }
+    if ((station_name.empty() || !cached_station.empty()) &&
+        (track_title.empty() || !cached_track.empty())) {
+      state_.translated_station_name = station_name.empty() ? std::string{} : cached_station;
+      state_.translated_track_title = track_title.empty() ? std::string{} : cached_track;
+      state_.metadata_translation_status = "Metadata translated";
+      dirty_ = true;
+      return;
+    }
+    const LlmConfig cfg = state_.settings.llm;
+    const std::string lang = tcfg.target_language;
+    const std::uint64_t gen = ++translation_generation_;
+    metadata_worker_running_.store(true, std::memory_order_release);
+    state_.metadata_translation_status = "Translating metadata...";
+    dirty_ = true;
+    metadata_translation_worker_ = std::jthread(
+        [this, cfg, lang, station_name, track_title, cached_station, cached_track, key, gen](
+            std::stop_token stop) {
+          MetadataTranslationResult res;
+          res.key = key;
+          res.generation = gen;
+          if (!station_name.empty()) {
+            if (!cached_station.empty()) {
+              res.station_name = cached_station;
+            } else {
+              auto tr = translate::translate_text(cfg, station_name, lang, stop);
+              if (!tr) {
+                if (!stop.stop_requested()) res.error = tr.error();
+              } else {
+                res.station_name = *tr;
+              }
+            }
+          }
+          if (!stop.stop_requested() && !track_title.empty()) {
+            if (!cached_track.empty()) {
+              res.track_title = cached_track;
+            } else {
+              auto tr = translate::translate_text(cfg, track_title, lang, stop);
+              if (!tr) {
+                if (!stop.stop_requested() && res.error.empty()) res.error = tr.error();
+              } else {
+                res.track_title = *tr;
+              }
+            }
+          }
+          {
+            std::scoped_lock lock(translation_mu_);
+            pending_metadata_translation_ = std::move(res);
+          }
+          metadata_worker_running_.store(false, std::memory_order_release);
+        });
+  }
+
+  [[nodiscard]] std::string lookup_metadata_cache(std::string_view text,
+                                                  std::string_view lang) const {
+    if (text.empty()) return {};
+    const std::string key = std::string(lang) + "|" + std::string(text);
+    auto it = metadata_translation_cache_.find(key);
+    return it == metadata_translation_cache_.end() ? std::string{} : it->second;
+  }
+
+  void store_metadata_cache(std::string_view text, std::string_view lang,
+                            std::string_view translated) {
+    if (text.empty() || translated.empty()) return;
+    const std::string key = std::string(lang) + "|" + std::string(text);
+    metadata_translation_cache_[key] = std::string(translated);
+    if (metadata_translation_cache_.size() > 512) {
+      metadata_translation_cache_.erase(metadata_translation_cache_.begin());
+    }
+  }
+
+  void poll_translation_results(std::int64_t now_ms) {
+    std::optional<MetadataTranslationResult> meta_done;
+    std::optional<StreamTranslationResult> stream_done;
+    {
+      std::scoped_lock lock(translation_mu_);
+      if (pending_metadata_translation_) {
+        meta_done = std::move(*pending_metadata_translation_);
+        pending_metadata_translation_.reset();
+      }
+      if (pending_stream_translation_) {
+        stream_done = std::move(*pending_stream_translation_);
+        pending_stream_translation_.reset();
+      }
+    }
+    const auto& tcfg = state_.settings.translation;
+    if (meta_done) {
+      if (meta_done->generation == translation_generation_ && tcfg.enabled &&
+          tcfg.translate_metadata && state_.current_station) {
+        if (!meta_done->error.empty()) {
+          state_.metadata_translation_status =
+              "Metadata translation error: " + meta_done->error;
+        } else {
+          state_.translated_station_name = meta_done->station_name;
+          state_.translated_track_title = meta_done->track_title;
+          state_.metadata_translation_status = "Metadata translated";
+          if (!state_.current_station->name.empty()) {
+            store_metadata_cache(state_.current_station->name, tcfg.target_language,
+                                 meta_done->station_name);
+          }
+          if (!state_.current_track.raw_title.empty()) {
+            store_metadata_cache(state_.current_track.raw_title, tcfg.target_language,
+                                 meta_done->track_title);
+          }
+        }
+        dirty_ = true;
+      }
+      if (!pending_metadata_translation_key_.empty()) {
+        const std::string key = std::exchange(pending_metadata_translation_key_, std::string{});
+        const std::string current_key =
+            tcfg.target_language + "|" +
+            (state_.current_station ? state_.current_station->id : std::string{}) + "|" +
+            (state_.current_station ? state_.current_station->name : std::string{}) + "|" +
+            state_.current_track.raw_title;
+        if (key != current_key) {
+          last_metadata_translation_key_.clear();
+          schedule_metadata_translation(now_ms, true);
+        }
+      }
+    }
+    if (meta_done && state_.translation_status.empty() && tcfg.enabled && tcfg.translate_stream &&
+        state_.playback_state == PlaybackState::playing) {
+      state_.translation_status = "Listening for speech...";
+    }
+    if (stream_done) {
+      if (state_.translation_in_flight) {
+        state_.translation_in_flight = false;
+      }
+      if (stream_done->generation == stream_translation_generation_ && tcfg.enabled &&
+          tcfg.translate_stream) {
+        if (!stream_done->error.empty()) {
+          state_.translation_status = "Stream translation error: " + stream_done->error;
+        } else if (stream_done->transcript.empty()) {
+          state_.translation_status = "No speech detected in recent audio";
+        } else {
+          state_.stream_transcript = stream_done->transcript;
+          state_.stream_translation = stream_done->translation;
+          state_.translation_status = "Stream translated";
+        }
+        dirty_ = true;
+      }
+    }
+    if (stream_translation_worker_.joinable() &&
+        !stream_worker_running_.load(std::memory_order_acquire)) {
+      stream_translation_worker_.join();
+    }
+  }
+
+  void tick_translation(std::int64_t now_ms) {
+    const auto& tcfg = state_.settings.translation;
+    if (!tcfg.enabled) {
+      if (state_.translation_in_flight) {
+        state_.translation_in_flight = false;
+      }
+      return;
+    }
+    if (!tcfg.translate_stream) {
+      if (!state_.stream_transcript.empty() || !state_.stream_translation.empty() ||
+          !state_.translation_status.empty()) {
+        clear_stream_translation("");
+      }
+      return;
+    }
+    if (state_.playback_state != PlaybackState::playing || !state_.current_station) {
+      if (!state_.stream_transcript.empty() || !state_.stream_translation.empty() ||
+          !state_.translation_status.empty()) {
+        clear_stream_translation("Play a station to translate speech");
+      }
+      return;
+    }
+    if (stream_worker_running_.load(std::memory_order_acquire) || state_.translation_in_flight) {
+      return;
+    }
+    if (state_.translation_status.empty()) {
+      state_.translation_status = "Listening for speech...";
+    }
+    const std::int32_t chunk = std::clamp<std::int32_t>(tcfg.chunk_seconds, 4, 10);
+    const std::int64_t interval_ms = static_cast<std::int64_t>(chunk) * 1000LL;
+    if (last_stream_capture_ms_ > 0 && now_ms - last_stream_capture_ms_ < interval_ms) {
+      return;
+    }
+    last_stream_capture_ms_ = now_ms;
+    std::int32_t sample_rate = 16000;
+    std::vector<float> pcm = engine_.capture_recent_mono_pcm(chunk, sample_rate);
+    if (pcm.empty()) {
+      return;
+    }
+    double sum_sq = 0.0;
+    for (const float v : pcm) sum_sq += static_cast<double>(v) * v;
+    const double rms = std::sqrt(sum_sq / static_cast<double>(pcm.size()));
+    if (rms < 0.0008) {
+      if (state_.acoustic.heuristic_type == ContentType::silence && !state_.translation_in_flight) {
+        state_.translation_status = "Listening for speech...";
+      }
+      return;
+    }
+    if (llm_configured() == false && tcfg.stt_base_url.empty()) {
+      state_.translation_status = "Stream translation: configure STT and LLM settings";
+      return;
+    }
+    const TranslationConfig tcopy = tcfg;
+    const LlmConfig lcopy = state_.settings.llm;
+    const std::uint64_t gen = ++stream_translation_generation_;
+    stream_worker_running_.store(true, std::memory_order_release);
+    state_.translation_in_flight = true;
+    state_.translation_status = "Transcribing & translating speech...";
+    dirty_ = true;
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.join();
+    }
+    stream_translation_worker_ = std::jthread(
+        [this, tcopy, lcopy, pcm = std::move(pcm), sample_rate, gen](std::stop_token stop) {
+          StreamTranslationResult res;
+          res.generation = gen;
+          auto tr = translate::transcribe_wav(tcopy, lcopy, pcm, sample_rate, stop);
+          if (!tr) {
+            if (!stop.stop_requested()) res.error = tr.error();
+          } else {
+            res.transcript = *tr;
+            if (!res.transcript.empty() && !stop.stop_requested()) {
+              auto translated =
+                  translate::translate_text(lcopy, res.transcript, tcopy.target_language, stop);
+              if (!translated) {
+                if (!stop.stop_requested()) res.error = translated.error();
+              } else {
+                res.translation = *translated;
+              }
+            }
+          }
+          {
+            std::scoped_lock lock(translation_mu_);
+            pending_stream_translation_ = std::move(res);
+          }
+          stream_worker_running_.store(false, std::memory_order_release);
+        });
+  }
+
+  void begin_recording(std::int64_t now_ms) {
+    const auto dir = config::app_data_dir() / "recordings";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string filename = std::format("radio-{}.wav", now_ms);
+    const std::string path = (dir / filename).string();
+    const std::int32_t duration = std::clamp<std::int32_t>(
+        state_.settings.audio.record_duration_sec, 1, 3600);
+    if (!engine_.start_recording(path, duration)) {
+      state_.recording_active = false;
+      state_.recording_status = "Recording failed to start";
+      show_toast("Recording failed: could not open file", 4000);
+      dirty_ = true;
+      return;
+    }
+    state_.recording_active = true;
+    state_.recording_elapsed_sec = 0;
+    state_.recording_path = path;
+    state_.recording_status = std::format("Recording {} (limit {})",
+                                          filename, format_clock(duration));
+    show_toast(std::format("Recording started (up to {})", format_clock(duration)), 4000);
+    dirty_ = true;
+  }
+
+  void finish_recording(std::int64_t now_ms, bool notify) {
+    (void)now_ms;
+    const bool was_active = state_.recording_active || engine_.is_recording();
+    const std::string path = engine_.recording_path();
+    const std::string final_path = path.empty() ? state_.recording_path : path;
+    if (was_active) {
+      engine_.stop_recording();
+    }
+    state_.recording_active = false;
+    state_.recording_elapsed_sec = 0;
+    if (was_active && !final_path.empty()) {
+      const std::string name = std::filesystem::path(final_path).filename().string();
+      state_.recording_path = final_path;
+      state_.recording_status = "Saved recording: " + name;
+      if (notify) {
+        show_toast("Recording saved: " + name, 4500);
+      }
+    }
+    dirty_ = true;
+  }
+
+  void tick_recording(std::int64_t now_ms) {
+    if (!state_.recording_active) {
+      return;
+    }
+    if (!engine_.is_recording()) {
+      finish_recording(now_ms, true);
+      return;
+    }
+    const std::int32_t elapsed = engine_.recording_elapsed_sec();
+    if (elapsed != state_.recording_elapsed_sec) {
+      state_.recording_elapsed_sec = elapsed;
+      const std::int32_t limit = std::clamp<std::int32_t>(
+          state_.settings.audio.record_duration_sec, 1, 3600);
+      const std::string name = std::filesystem::path(state_.recording_path).filename().string();
+      state_.recording_status =
+          std::format("Recording {} ({}/{})", name, format_clock(elapsed), format_clock(limit));
+      dirty_ = true;
+    }
+  }
+
+  void poll_media_commands(std::int64_t now_ms) {
+    const platform::MediaCommand cmd = platform::take_media_command();
+    if (cmd == platform::MediaCommand::none) return;
+    if (cmd == platform::MediaCommand::toggle_play_pause) {
+      const bool active = state_.playback_state == PlaybackState::playing ||
+                          state_.playback_state == PlaybackState::connecting ||
+                          state_.playback_state == PlaybackState::buffering;
+      if (active) {
+        finish_recording(now_ms, true);
+        engine_.stop();
+        prober_.stop();
+        state_.playback_state = PlaybackState::stopped;
+        state_.playback_detail = "Stopped";
+        clear_stream_translation("Stopped");
+        sync_background_service(false);
+        dirty_ = true;
+      } else if (state_.current_station) {
+        start_station(*state_.current_station, true, now_ms);
+      } else if (!state_.library.saved_stations.empty()) {
+        start_station(state_.library.saved_stations.front(), true, now_ms);
+      }
+      return;
+    }
+    if (cmd == platform::MediaCommand::next_station) {
+      switch_station_relative(1, now_ms);
+      return;
+    }
+    if (cmd == platform::MediaCommand::previous_station) {
+      switch_station_relative(-1, now_ms);
+      return;
+    }
+    if (cmd == platform::MediaCommand::stop) {
+      finish_recording(now_ms, true);
+      engine_.stop();
+      prober_.stop();
+      state_.playback_state = PlaybackState::stopped;
+      state_.playback_detail = "Stopped";
+      clear_stream_translation("Stopped");
+      sync_background_service(false);
+      dirty_ = true;
+    }
+  }
+
+  void switch_station_relative(int delta, std::int64_t now_ms) {
+    std::vector<Station> list = stations_in_folder(state_.settings.uniqueness.active_folder_id);
+    if (list.size() <= 1) {
+      list = state_.library.saved_stations;
+    }
+    if (list.empty()) {
+      show_toast("No stations available to switch");
+      return;
+    }
+    const std::string cur_id = state_.current_station ? state_.current_station->id : std::string{};
+    std::size_t index = 0;
+    bool found = false;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (list[i].id == cur_id) {
+        index = i;
+        found = true;
+        break;
+      }
+    }
+    if (found) {
+      const int n = static_cast<int>(list.size());
+      int next = (static_cast<int>(index) + delta) % n;
+      if (next < 0) next += n;
+      index = static_cast<std::size_t>(next);
+    }
+    const Station target = list[index];
+    start_station(target, true, now_ms);
+    show_toast("Switched to " + target.name);
   }
 
   void tick_sleep_timer(std::int64_t now_ms) {
@@ -2124,6 +2687,20 @@ private:
       engine_.push_announcer_pcm(scaled, c.sample_rate, c.channels);
     }
   }
+
+  std::mutex translation_mu_;
+  std::jthread metadata_translation_worker_;
+  std::jthread stream_translation_worker_;
+  std::atomic<bool> metadata_worker_running_{false};
+  std::atomic<bool> stream_worker_running_{false};
+  std::optional<MetadataTranslationResult> pending_metadata_translation_;
+  std::optional<StreamTranslationResult> pending_stream_translation_;
+  std::string last_metadata_translation_key_;
+  std::string pending_metadata_translation_key_;
+  std::uint64_t translation_generation_ = 0;
+  std::uint64_t stream_translation_generation_ = 0;
+  std::int64_t last_stream_capture_ms_ = 0;
+  std::map<std::string, std::string> metadata_translation_cache_;
 
   RequestQueue requests_;
   ui::ViewState state_;

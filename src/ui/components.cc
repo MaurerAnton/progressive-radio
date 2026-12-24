@@ -103,7 +103,18 @@ struct ViewState {
   std::string new_folder_draft;
 
   std::string toast_message;
-  std::string app_version = "0.5.0";
+  bool recording_active = false;
+  std::int32_t recording_elapsed_sec = 0;
+  std::string recording_status;
+  std::string recording_path;
+  std::string translated_station_name;
+  std::string translated_track_title;
+  std::string metadata_translation_status;
+  std::string stream_transcript;
+  std::string stream_translation;
+  std::string translation_status;
+  bool translation_in_flight = false;
+  std::string app_version = "0.6.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };

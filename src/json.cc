@@ -40,6 +40,7 @@ struct audio_doc {
   bool auto_reconnect = true;
   bool keep_screen_on = false;
   bool background_playback = true;
+  std::int32_t record_duration_sec = 300;
 };
 consteval auto json_schema(knot::type<audio_doc>) { return knot::schema<audio_doc>(); }
 
@@ -126,12 +127,27 @@ struct appearance_doc {
 };
 consteval auto json_schema(knot::type<appearance_doc>) { return knot::schema<appearance_doc>(); }
 
+struct translation_doc {
+  bool enabled = false;
+  std::string target_language = "en";
+  bool translate_metadata = true;
+  bool translate_stream = false;
+  std::string stt_base_url;
+  std::string stt_api_key;
+  std::string stt_model = "whisper-1";
+  std::int32_t chunk_seconds = 8;
+  double temperature = 0.2;
+  bool show_original = true;
+};
+consteval auto json_schema(knot::type<translation_doc>) { return knot::schema<translation_doc>(); }
+
 struct settings_doc {
   audio_doc audio;
   uniqueness_doc uniqueness;
   llm_doc llm;
   audio_id_doc audio_id;
   tts_doc tts;
+  translation_doc translation;
   appearance_doc appearance;
   std::string last_station_id;
   std::string directory_mirror;
@@ -148,6 +164,7 @@ struct audio_read_doc {
   std::optional<bool> auto_reconnect;
   std::optional<bool> keep_screen_on;
   std::optional<bool> background_playback;
+  std::optional<std::int32_t> record_duration_sec;
 };
 consteval auto json_schema(knot::type<audio_read_doc>) { return knot::schema<audio_read_doc>(); }
 
@@ -234,12 +251,27 @@ struct appearance_read_doc {
 };
 consteval auto json_schema(knot::type<appearance_read_doc>) { return knot::schema<appearance_read_doc>(); }
 
+struct translation_read_doc {
+  std::optional<bool> enabled;
+  std::optional<std::string> target_language;
+  std::optional<bool> translate_metadata;
+  std::optional<bool> translate_stream;
+  std::optional<std::string> stt_base_url;
+  std::optional<std::string> stt_api_key;
+  std::optional<std::string> stt_model;
+  std::optional<std::int32_t> chunk_seconds;
+  std::optional<double> temperature;
+  std::optional<bool> show_original;
+};
+consteval auto json_schema(knot::type<translation_read_doc>) { return knot::schema<translation_read_doc>(); }
+
 struct settings_read_doc {
   std::optional<audio_read_doc> audio;
   std::optional<uniqueness_read_doc> uniqueness;
   std::optional<llm_read_doc> llm;
   std::optional<audio_id_read_doc> audio_id;
   std::optional<tts_read_doc> tts;
+  std::optional<translation_read_doc> translation;
   std::optional<appearance_read_doc> appearance;
   std::optional<std::string> last_station_id;
   std::optional<std::string> directory_mirror;
@@ -588,6 +620,7 @@ std::string serialize_settings(const AppSettings& settings) {
       .auto_reconnect = settings.audio.auto_reconnect,
       .keep_screen_on = settings.audio.keep_screen_on,
       .background_playback = settings.audio.background_playback,
+      .record_duration_sec = settings.audio.record_duration_sec,
   };
   doc.uniqueness = uniqueness_doc{
       .mode = std::string(to_string(settings.uniqueness.mode)),
@@ -654,6 +687,18 @@ std::string serialize_settings(const AppSettings& settings) {
       .remote_model = settings.tts.remote_model,
       .remote_voice = settings.tts.remote_voice,
   };
+  doc.translation = translation_doc{
+      .enabled = settings.translation.enabled,
+      .target_language = settings.translation.target_language,
+      .translate_metadata = settings.translation.translate_metadata,
+      .translate_stream = settings.translation.translate_stream,
+      .stt_base_url = settings.translation.stt_base_url,
+      .stt_api_key = settings.translation.stt_api_key,
+      .stt_model = settings.translation.stt_model,
+      .chunk_seconds = settings.translation.chunk_seconds,
+      .temperature = settings.translation.temperature,
+      .show_original = settings.translation.show_original,
+  };
   doc.appearance = appearance_doc{
       .theme_mode = std::string(to_string(settings.appearance.theme_mode)),
       .palette_style = std::string(to_string(settings.appearance.palette_style)),
@@ -687,6 +732,7 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     if (a.auto_reconnect) out.audio.auto_reconnect = *a.auto_reconnect;
     if (a.keep_screen_on) out.audio.keep_screen_on = *a.keep_screen_on;
     if (a.background_playback) out.audio.background_playback = *a.background_playback;
+    if (a.record_duration_sec) out.audio.record_duration_sec = std::clamp<std::int32_t>(*a.record_duration_sec, 1, 3600);
   }
   if (doc.uniqueness) {
     const auto& u = *doc.uniqueness;
@@ -758,6 +804,22 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     if (t.remote_api_key) out.tts.remote_api_key = *t.remote_api_key;
     if (t.remote_model) out.tts.remote_model = *t.remote_model;
     if (t.remote_voice) out.tts.remote_voice = *t.remote_voice;
+  }
+  if (doc.translation) {
+    const auto& tr = *doc.translation;
+    if (tr.enabled) out.translation.enabled = *tr.enabled;
+    if (tr.target_language) {
+      std::string lang = trim(*tr.target_language);
+      if (!lang.empty()) out.translation.target_language = lang;
+    }
+    if (tr.translate_metadata) out.translation.translate_metadata = *tr.translate_metadata;
+    if (tr.translate_stream) out.translation.translate_stream = *tr.translate_stream;
+    if (tr.stt_base_url) out.translation.stt_base_url = *tr.stt_base_url;
+    if (tr.stt_api_key) out.translation.stt_api_key = *tr.stt_api_key;
+    if (tr.stt_model) out.translation.stt_model = *tr.stt_model;
+    if (tr.chunk_seconds) out.translation.chunk_seconds = std::clamp<std::int32_t>(*tr.chunk_seconds, 4, 10);
+    if (tr.temperature) out.translation.temperature = std::clamp(*tr.temperature, 0.0, 2.0);
+    if (tr.show_original) out.translation.show_original = *tr.show_original;
   }
   if (doc.appearance) {
     const auto& a = *doc.appearance;

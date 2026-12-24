@@ -193,6 +193,12 @@ struct UpdateTtsConfig {
   TtsConfig config;
 };
 
+struct UpdateTranslationConfig {
+  TranslationConfig config;
+};
+
+struct ToggleRecording {};
+
 struct SelectSettingsSection {
   std::int32_t section = 0;
 };
@@ -262,6 +268,8 @@ using Request = std::variant<
     req::UpdateUniquenessConfig,
     req::UpdateLlmConfig,
     req::UpdateTtsConfig,
+    req::UpdateTranslationConfig,
+    req::ToggleRecording,
     req::SelectSettingsSection,
     req::ImportPlaylistDialog,
     req::ExportPlaylistDialog,

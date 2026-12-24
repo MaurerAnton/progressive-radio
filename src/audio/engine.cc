@@ -275,7 +275,62 @@ class RadioEngine {
 #endif
   }
 
+  bool start_recording(std::string path, std::int32_t duration_sec) {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    if (record_file_.is_open()) {
+      finalize_recording_locked();
+    }
+    record_path_ = std::move(path);
+    record_duration_sec_ = std::clamp<std::int32_t>(duration_sec, 1, 3600);
+    record_bytes_written_ = 0;
+    record_started_ms_ = 0;
+    record_rate_ = 0;
+    record_channels_ = 0;
+    record_file_.clear();
+    record_file_.open(record_path_, std::ios::binary | std::ios::trunc);
+    if (!record_file_.is_open()) {
+      record_path_.clear();
+      return false;
+    }
+    record_header_placeholder_locked();
+    record_started_ms_ = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    return true;
+  }
+
+  void stop_recording() {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    finalize_recording_locked();
+  }
+
+  [[nodiscard]] bool is_recording() const {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    return record_file_.is_open();
+  }
+
+  [[nodiscard]] std::string recording_path() const {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    return record_file_.is_open() ? record_path_ : std::string{};
+  }
+
+  [[nodiscard]] std::int32_t recording_elapsed_sec() const {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    if (!record_recording_ && !record_file_.is_open()) {
+      return 0;
+    }
+    if (record_rate_ <= 0 || record_channels_ <= 0) {
+      return 0;
+    }
+    const std::size_t frame_bytes =
+        static_cast<std::size_t>(record_channels_) * 2u;
+    const std::size_t frames = record_bytes_written_ / frame_bytes;
+    return static_cast<std::int32_t>(frames / static_cast<std::size_t>(record_rate_));
+  }
+
   void shutdown() {
+    stop_recording();
     stop_worker();
     active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
     state_.store(PlaybackState::stopped, std::memory_order_relaxed);
@@ -342,6 +397,7 @@ class RadioEngine {
   }
 
   void stop() {
+    stop_recording();
     generation_.fetch_add(1, std::memory_order_acq_rel);
     stop_worker();
     clear_announcer_audio();
@@ -666,6 +722,7 @@ class RadioEngine {
     emit_tap(samples, rate, channels);
     if (rate > 0 && channels > 0 && !samples.empty()) {
       append_capture_pcm(samples, rate, channels);
+      append_recording_pcm(samples, rate, channels);
     }
 #if defined(PRADIO_HAVE_SDL_AUDIO)
     std::vector<float> stereo;
@@ -896,6 +953,109 @@ class RadioEngine {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
+  }
+
+  void record_header_placeholder_locked() {
+    std::array<char, 44> header{};
+    header.fill(0);
+    const char* riff = "RIFF";
+    const char* wave = "WAVEfmt ";
+    const char* data = "data";
+    std::memcpy(header.data(), riff, 4);
+    std::memcpy(header.data() + 8, wave, 8);
+    std::memcpy(header.data() + 36, data, 4);
+    record_file_.write(header.data(), static_cast<std::streamsize>(header.size()));
+    record_file_.flush();
+    record_rate_ = 0;
+    record_channels_ = 0;
+    record_bytes_written_ = 0;
+    record_recording_ = true;
+  }
+
+  void write_wav_header_locked(std::int32_t rate, std::int32_t channels) {
+    const std::uint32_t data_bytes = static_cast<std::uint32_t>(record_bytes_written_);
+    const std::uint32_t riff_size = 36u + data_bytes;
+    const std::uint16_t fmt = 1u;
+    const std::uint16_t ch = static_cast<std::uint16_t>(channels);
+    const std::uint32_t sr = static_cast<std::uint32_t>(rate);
+    const std::uint16_t bits = 16u;
+    const std::uint32_t block_align = ch * bits / 8u;
+    const std::uint32_t byte_rate = sr * block_align;
+    std::array<char, 44> header{};
+    std::memcpy(header.data(), "RIFF", 4);
+    header[4] = static_cast<char>(riff_size & 0xFFu);
+    header[5] = static_cast<char>((riff_size >> 8) & 0xFFu);
+    header[6] = static_cast<char>((riff_size >> 16) & 0xFFu);
+    header[7] = static_cast<char>((riff_size >> 24) & 0xFFu);
+    std::memcpy(header.data() + 8, "WAVEfmt ", 8);
+    auto put32 = [&](std::size_t off, std::uint32_t v) {
+      header[off] = static_cast<char>(v & 0xFFu);
+      header[off + 1] = static_cast<char>((v >> 8) & 0xFFu);
+      header[off + 2] = static_cast<char>((v >> 16) & 0xFFu);
+      header[off + 3] = static_cast<char>((v >> 24) & 0xFFu);
+    };
+    auto put16 = [&](std::size_t off, std::uint16_t v) {
+      header[off] = static_cast<char>(v & 0xFFu);
+      header[off + 1] = static_cast<char>((v >> 8) & 0xFFu);
+    };
+    put32(16, 16u);
+    put16(20, fmt);
+    put16(22, ch);
+    put32(24, sr);
+    put32(28, byte_rate);
+    put16(32, static_cast<std::uint16_t>(block_align));
+    put16(34, bits);
+    std::memcpy(header.data() + 36, "data", 4);
+    put32(40, data_bytes);
+    record_file_.seekp(0, std::ios::beg);
+    record_file_.write(header.data(), static_cast<std::streamsize>(header.size()));
+    record_file_.flush();
+  }
+
+  void append_recording_pcm(std::span<const float> samples, std::int32_t rate,
+                            std::int32_t channels) {
+    std::lock_guard<std::mutex> lock(record_mu_);
+    if (!record_file_.is_open() || !record_recording_) {
+      return;
+    }
+    if (record_rate_ == 0) {
+      record_rate_ = rate;
+      record_channels_ = channels;
+    }
+    if (rate != record_rate_ || channels != record_channels_) {
+      return;
+    }
+    std::vector<std::int16_t> pcm;
+    pcm.reserve(samples.size());
+    for (const float sample : samples) {
+      const float clamped = std::clamp(sample, -1.0f, 1.0f);
+      const auto v = static_cast<std::int16_t>(std::lrint(clamped * 32767.0f));
+      pcm.push_back(v);
+    }
+    record_file_.write(reinterpret_cast<const char*>(pcm.data()),
+                       static_cast<std::streamsize>(pcm.size() * sizeof(std::int16_t)));
+    record_bytes_written_ += pcm.size() * sizeof(std::int16_t);
+    const std::int64_t now_ms = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    const std::int64_t limit_ms = static_cast<std::int64_t>(record_duration_sec_) * 1000LL;
+    if (record_started_ms_ > 0 && now_ms - record_started_ms_ >= limit_ms) {
+      finalize_recording_locked();
+    }
+  }
+
+  void finalize_recording_locked() {
+    if (record_file_.is_open()) {
+      record_file_.flush();
+      if (record_rate_ > 0 && record_channels_ > 0) {
+        write_wav_header_locked(record_rate_, record_channels_);
+      }
+      record_file_.close();
+    }
+    record_recording_ = false;
+    record_bytes_written_ = 0;
+    record_started_ms_ = 0;
   }
 
   void append_capture_pcm(std::span<const float> samples, std::int32_t rate, std::int32_t channels) {
@@ -1412,6 +1572,16 @@ class RadioEngine {
   std::size_t fade_in_frames_remaining_ = kFadeInFrames;
   std::int32_t last_src_rate_ = 0;
   std::int32_t last_src_channels_ = 0;
+
+  mutable std::mutex record_mu_;
+  std::ofstream record_file_;
+  std::string record_path_;
+  bool record_recording_ = false;
+  std::int32_t record_duration_sec_ = 300;
+  std::int32_t record_rate_ = 0;
+  std::int32_t record_channels_ = 0;
+  std::size_t record_bytes_written_ = 0;
+  std::int64_t record_started_ms_ = 0;
 
   std::jthread worker_;
 };

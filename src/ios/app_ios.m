@@ -3579,7 +3579,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.5.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.6.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3697,7 +3697,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 1) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.5.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.6.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];
@@ -4087,6 +4087,8 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   cc.stopCommand.enabled = YES;
   cc.togglePlayPauseCommand.enabled = YES;
   cc.nextTrackCommand.enabled = YES;
+  cc.previousTrackCommand.enabled = YES;
+  cc.changePlaybackPositionCommand.enabled = NO;
 
   __weak typeof(self) weakSelf = self;
   (void)weakSelf;
@@ -4115,7 +4117,13 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   [cc.nextTrackCommand
       addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
         (void)event;
-        pradio_ios_next_unique();
+        pradio_ios_next_station();
+        return MPRemoteCommandHandlerStatusSuccess;
+      }];
+  [cc.previousTrackCommand
+      addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
+        (void)event;
+        pradio_ios_previous_station();
         return MPRemoteCommandHandlerStatusSuccess;
       }];
 }
@@ -4276,10 +4284,27 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   BOOL active = playing || [playbackState isEqualToString:@"connecting"] ||
                 [playbackState isEqualToString:@"buffering"];
 
-  NSString *stationName = station[@"name"] ?: @"Progressive Radio";
+  NSString *rawStation = station[@"name"] ?: @"Progressive Radio";
+  NSString *translatedStation = [state[@"translated_station_name"] isKindOfClass:[NSString class]]
+                                    ? state[@"translated_station_name"]
+                                    : @"";
+  NSString *stationName = translatedStation.length > 0 ? translatedStation : rawStation;
   NSString *rawTitle = track[@"raw_title"] ?: @"";
-  NSString *title = rawTitle.length > 0 ? rawTitle : stationName;
-  NSString *signature = [NSString stringWithFormat:@"%@|%@|%d", stationName, title, active ? 1 : 0];
+  NSString *translatedTitle = [state[@"translated_track_title"] isKindOfClass:[NSString class]]
+                                  ? state[@"translated_track_title"]
+                                  : @"";
+  NSString *title = translatedTitle.length > 0
+                        ? translatedTitle
+                        : (rawTitle.length > 0 ? rawTitle : stationName);
+  NSString *streamTranslation = [state[@"stream_translation"] isKindOfClass:[NSString class]]
+                                    ? state[@"stream_translation"]
+                                    : @"";
+  NSString *album = streamTranslation.length > 0 ? streamTranslation : @"Progressive Radio";
+  BOOL recording = [state[@"recording_active"] isKindOfClass:[NSNumber class]]
+                       ? [state[@"recording_active"] boolValue]
+                       : NO;
+  NSString *signature = [NSString stringWithFormat:@"%@|%@|%@|%d|%d", stationName, title, album,
+                                                   active ? 1 : 0, recording ? 1 : 0];
   if ([signature isEqualToString:self.lastNowPlayingSignature]) {
     return;
   }
@@ -4288,7 +4313,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   NSMutableDictionary *info = [NSMutableDictionary dictionary];
   info[MPMediaItemPropertyTitle] = title.length > 0 ? title : @"Progressive Radio";
   info[MPMediaItemPropertyArtist] = stationName;
-  info[MPMediaItemPropertyAlbumTitle] = @"Progressive Radio";
+  info[MPMediaItemPropertyAlbumTitle] = album;
   info[MPNowPlayingInfoPropertyPlaybackRate] = @(playing ? 1.0 : 0.0);
   info[MPNowPlayingInfoPropertyIsLiveStream] = @YES;
   [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = info;

@@ -476,8 +476,24 @@ struct AudioConfig {
   bool auto_reconnect = true;
   bool keep_screen_on = false;
   bool background_playback = true;
+  std::int32_t record_duration_sec = 300;
 
   friend bool operator==(const AudioConfig&, const AudioConfig&) = default;
+};
+
+struct TranslationConfig {
+  bool enabled = false;
+  std::string target_language = "en";
+  bool translate_metadata = true;
+  bool translate_stream = false;
+  std::string stt_base_url;
+  std::string stt_api_key;
+  std::string stt_model = "whisper-1";
+  std::int32_t chunk_seconds = 8;
+  double temperature = 0.2;
+  bool show_original = true;
+
+  friend bool operator==(const TranslationConfig&, const TranslationConfig&) = default;
 };
 
 struct AppearanceConfig {
@@ -497,6 +513,7 @@ struct AppSettings {
   LlmConfig llm;
   AudioIdConfig audio_id;
   TtsConfig tts;
+  TranslationConfig translation;
   AppearanceConfig appearance;
   std::string last_station_id;
   std::string directory_mirror;

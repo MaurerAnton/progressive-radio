@@ -52,6 +52,9 @@ void pradio_ios_stop(void);
 void pradio_ios_set_volume(double volume);
 void pradio_ios_toggle_mute(void);
 void pradio_ios_next_unique(void);
+void pradio_ios_next_station(void);
+void pradio_ios_previous_station(void);
+void pradio_ios_toggle_recording(void);
 
 // Uniqueness, fingerprint vault, and announcement actions.
 void pradio_ios_mark_heard(void);

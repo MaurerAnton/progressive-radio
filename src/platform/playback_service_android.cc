@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "media_commands_android.h"
+
 namespace {
 
 constexpr const char* kNotificationChannelId = "progressive_radio_playback";
@@ -208,6 +210,103 @@ void ensure_notification_channel(JNIEnv* env, jobject context, jint sdk) {
   clear_exception(env);
 }
 
+[[nodiscard]] jobject make_service_action_pending_intent(JNIEnv* env,
+                                                           jobject service,
+                                                           jint sdk,
+                                                           const char* action_name,
+                                                           int request_code) {
+  if (env == nullptr || service == nullptr || action_name == nullptr) {
+    return nullptr;
+  }
+  jclass intent_class = env->FindClass("android/content/Intent");
+  jclass pending_class = env->FindClass("android/app/PendingIntent");
+  if (intent_class == nullptr || pending_class == nullptr || env->ExceptionCheck()) {
+    clear_exception(env);
+    return nullptr;
+  }
+  jobject intent = nullptr;
+  if (jmethodID ctor = env->GetMethodID(intent_class, "<init>", "()V")) {
+    intent = env->NewObject(intent_class, ctor);
+  }
+  clear_exception(env);
+  if (intent != nullptr) {
+    if (jmethodID set_class = env->GetMethodID(
+            intent_class, "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")) {
+      jstring pkg = env->NewStringUTF(kPackageName);
+      jstring cls = env->NewStringUTF("org.progressiveradio.app.PlaybackService");
+      if (pkg != nullptr && cls != nullptr && !env->ExceptionCheck()) {
+        (void)env->CallObjectMethod(intent, set_class, pkg, cls);
+      }
+      clear_exception(env);
+    }
+    if (jmethodID put_extra = env->GetMethodID(
+            intent_class, "putExtra",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")) {
+      jstring key = env->NewStringUTF("action");
+      jstring val = env->NewStringUTF(action_name);
+      if (key != nullptr && val != nullptr && !env->ExceptionCheck()) {
+        (void)env->CallObjectMethod(intent, put_extra, key, val);
+      }
+      clear_exception(env);
+    }
+    if (jmethodID add_flags = env->GetMethodID(
+            intent_class, "addFlags", "(I)Landroid/content/Intent;")) {
+      (void)env->CallObjectMethod(intent, add_flags, 0x10000000);
+    }
+    clear_exception(env);
+  }
+  jobject pending = nullptr;
+  if (intent != nullptr) {
+    if (jmethodID get_service = env->GetStaticMethodID(
+            pending_class, "getService",
+            "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;")) {
+      const jint flags = (sdk >= 23) ? (0x08000000 | 0x04000000) : 0x08000000;
+      pending = env->CallStaticObjectMethod(pending_class, get_service, service,
+                                           request_code, intent, flags);
+    }
+    clear_exception(env);
+  }
+  return pending;
+}
+
+void add_media_action(JNIEnv* env, jobject builder, jclass builder_class,
+                      jobject service, jint sdk, const char* icon_name,
+                      const char* title, const char* action_name,
+                      int request_code) {
+  if (env == nullptr || builder == nullptr || builder_class == nullptr ||
+      service == nullptr) {
+    return;
+  }
+  jint icon_id = 0;
+  if (jclass drawable_class = env->FindClass("android/R$drawable");
+      drawable_class != nullptr && !env->ExceptionCheck()) {
+    if (jfieldID f = env->GetStaticFieldID(drawable_class, icon_name, "I");
+        f != nullptr && !env->ExceptionCheck()) {
+      icon_id = env->GetStaticIntField(drawable_class, f);
+    }
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
+  jobject pending = make_service_action_pending_intent(env, service, sdk, action_name,
+                                                        request_code);
+  if (pending == nullptr) {
+    return;
+  }
+  if (jmethodID add_action = env->GetMethodID(
+          builder_class, "addAction",
+          "(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;")) {
+    jstring text = env->NewStringUTF(title);
+    if (text != nullptr && !env->ExceptionCheck()) {
+      (void)env->CallObjectMethod(builder, add_action, icon_id, text, pending);
+    }
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
+}
+
 [[nodiscard]] jobject build_playback_notification(JNIEnv* env, jobject service,
                                                   jint sdk, jstring station,
                                                   jstring track) {
@@ -373,6 +472,13 @@ void ensure_notification_channel(JNIEnv* env, jobject context, jint sdk) {
   }
   clear_exception(env);
 
+  add_media_action(env, builder, builder_class, service, sdk, "ic_media_previous",
+                   "Previous", "PREV", 11);
+  add_media_action(env, builder, builder_class, service, sdk, "ic_media_pause",
+                   "Play/Pause", "TOGGLE_PLAY_PAUSE", 12);
+  add_media_action(env, builder, builder_class, service, sdk, "ic_media_next",
+                   "Next", "NEXT", 13);
+
   if (jmethodID build = env->GetMethodID(
           builder_class, "build", "()Landroid/app/Notification;")) {
     jobject notification = env->CallObjectMethod(builder, build);
@@ -484,10 +590,30 @@ Java_org_progressiveradio_app_PlaybackService_onStartCommand(
   }
   const jint sdk = read_sdk_int(env);
   jstring action = get_string_extra(env, intent, "action");
-  if (action != nullptr && string_equals_ascii(env, action, "STOP")) {
-    call_stop_foreground(env, service, sdk);
-    call_stop_self(env, service);
-    return kStartNotSticky;
+  if (action != nullptr) {
+    if (string_equals_ascii(env, action, "STOP")) {
+      pradio_android_push_media_command(PradioAndroidMediaCommand::Stop);
+      call_stop_foreground(env, service, sdk);
+      call_stop_self(env, service);
+      return kStartNotSticky;
+    }
+    if (string_equals_ascii(env, action, "PREV")) {
+      pradio_android_push_media_command(PradioAndroidMediaCommand::PreviousStation);
+      return kStartNotSticky;
+    }
+    if (string_equals_ascii(env, action, "NEXT")) {
+      pradio_android_push_media_command(PradioAndroidMediaCommand::NextStation);
+      return kStartNotSticky;
+    }
+    if (string_equals_ascii(env, action, "TOGGLE_PLAY_PAUSE")) {
+      pradio_android_push_media_command(PradioAndroidMediaCommand::TogglePlayPause);
+      return kStartNotSticky;
+    }
+    if (string_equals_ascii(env, action, "PLAY") ||
+        string_equals_ascii(env, action, "PAUSE")) {
+      pradio_android_push_media_command(PradioAndroidMediaCommand::TogglePlayPause);
+      return kStartNotSticky;
+    }
   }
 
   jstring station = get_string_extra(env, intent, "station");
@@ -506,5 +632,40 @@ extern "C" __attribute__((visibility("default"))) void
 Java_org_progressiveradio_app_PlaybackService_onDestroy(JNIEnv* env,
                                                         jobject service) {
   (void)service;
+  clear_exception(env);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+Java_org_progressiveradio_app_MediaSessionCallback_onPlay(JNIEnv* env,
+                                                           jobject) {
+  pradio_android_push_media_command(PradioAndroidMediaCommand::TogglePlayPause);
+  clear_exception(env);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+Java_org_progressiveradio_app_MediaSessionCallback_onPause(JNIEnv* env,
+                                                            jobject) {
+  pradio_android_push_media_command(PradioAndroidMediaCommand::TogglePlayPause);
+  clear_exception(env);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+Java_org_progressiveradio_app_MediaSessionCallback_onStop(JNIEnv* env,
+                                                           jobject) {
+  pradio_android_push_media_command(PradioAndroidMediaCommand::Stop);
+  clear_exception(env);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+Java_org_progressiveradio_app_MediaSessionCallback_onSkipToNext(JNIEnv* env,
+                                                                 jobject) {
+  pradio_android_push_media_command(PradioAndroidMediaCommand::NextStation);
+  clear_exception(env);
+}
+
+extern "C" __attribute__((visibility("default"))) void
+Java_org_progressiveradio_app_MediaSessionCallback_onSkipToPrevious(
+    JNIEnv* env, jobject) {
+  pradio_android_push_media_command(PradioAndroidMediaCommand::PreviousStation);
   clear_exception(env);
 }

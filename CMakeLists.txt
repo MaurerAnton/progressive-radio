@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.5.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.6.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -326,7 +326,7 @@ add_library(pradio_net STATIC)
 target_sources(pradio_net PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES ${pradio_net_trust} ${pradio_net_source}
         src/stream.cc src/directory.cc src/audio_id.cc
-        src/local_llm.cc src/agent.cc)
+        src/local_llm.cc src/agent.cc src/translate.cc)
 # The optional embedded llama.cpp bridge is plain C++ (not a module unit),
 # so it is compiled without module scanning even though it belongs to the
 # module-bearing pradio_net target.

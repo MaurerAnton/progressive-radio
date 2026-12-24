@@ -44,13 +44,14 @@ public:
     row_spec.autoSize = skiff::scene::axes::kY;
     section_row_.apply(row_spec);
 
-    constexpr std::array<std::string_view, 7> kSections = {
+    constexpr std::array<std::string_view, 8> kSections = {
         "Audio",
         "Uniqueness",
         "LLM & Local AI",
         "Audio ID",
         "Announcer",
         "Appearance",
+        "Translation",
         "Data & About",
     };
     for (std::int32_t i = 0; i < static_cast<std::int32_t>(kSections.size()); ++i) {
@@ -227,6 +228,24 @@ private:
           add_option(app::req::UpdateAudioConfig{next},
                      std::string(label),
                      a.buffer_ms == ms);
+        }
+        begin_group("Recording Max Duration");
+        constexpr std::array<std::pair<std::int32_t, std::string_view>, 8> kRecDurations = {{
+            {30, "30 sec"},
+            {60, "1 min"},
+            {180, "3 min"},
+            {300, "5 min (default)"},
+            {600, "10 min"},
+            {900, "15 min"},
+            {1800, "30 min"},
+            {3600, "60 min"},
+        }};
+        for (const auto& [sec, label] : kRecDurations) {
+          AudioConfig next = a;
+          next.record_duration_sec = sec;
+          add_option(app::req::UpdateAudioConfig{next},
+                     std::string(label),
+                     a.record_duration_sec == sec);
         }
         break;
       }
@@ -534,6 +553,77 @@ private:
         }
         break;
       }
+      case 6: {  // Translation
+        TranslationConfig t = v.settings.translation;
+        {
+          TranslationConfig next = t;
+          next.enabled = !t.enabled;
+          add_toggle(app::req::UpdateTranslationConfig{next},
+                     "Neural Translation",
+                     t.enabled);
+        }
+        {
+          TranslationConfig next = t;
+          next.translate_metadata = !t.translate_metadata;
+          add_toggle(app::req::UpdateTranslationConfig{next},
+                     "Translate Station & Track Metadata",
+                     t.translate_metadata);
+        }
+        {
+          TranslationConfig next = t;
+          next.translate_stream = !t.translate_stream;
+          add_toggle(app::req::UpdateTranslationConfig{next},
+                     "Translate Stream Speech (STT + LLM)",
+                     t.translate_stream);
+        }
+        {
+          TranslationConfig next = t;
+          next.show_original = !t.show_original;
+          add_toggle(app::req::UpdateTranslationConfig{next},
+                     "Show Original Text",
+                     t.show_original);
+        }
+        begin_group("Target Language");
+        constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kLangs = {{
+            {"en", "English"},
+            {"ru", "Russian"},
+            {"uk", "Ukrainian"},
+            {"de", "German"},
+            {"fr", "French"},
+            {"es", "Spanish"},
+            {"it", "Italian"},
+            {"pt", "Portuguese"},
+            {"pl", "Polish"},
+            {"tr", "Turkish"},
+            {"zh", "Chinese"},
+            {"ja", "Japanese"},
+        }};
+        for (const auto& [code, label] : kLangs) {
+          TranslationConfig next = t;
+          next.target_language = std::string(code);
+          add_option(app::req::UpdateTranslationConfig{next},
+                     std::string(label),
+                     t.target_language == code);
+        }
+        begin_group("Stream Audio Chunk");
+        constexpr std::array<std::pair<std::int32_t, std::string_view>, 4> kChunks = {{
+            {4, "4 sec"},
+            {6, "6 sec"},
+            {8, "8 sec (default)"},
+            {10, "10 sec"},
+        }};
+        for (const auto& [sec, label] : kChunks) {
+          TranslationConfig next = t;
+          next.chunk_seconds = sec;
+          add_option(app::req::UpdateTranslationConfig{next},
+                     std::string(label),
+                     t.chunk_seconds == sec);
+        }
+        add_primary(app::req::UpdateTranslationConfig{t},
+                    "Apply Translation Settings",
+                    v.translation_in_flight);
+        break;
+      }
       default: {  // Data & About
         add_primary(app::req::ImportPlaylistDialog{}, "Import M3U / PLS", false);
         add_primary(app::req::ExportPlaylistDialog{}, "Export Active Folder M3U", false);
@@ -593,6 +683,16 @@ private:
                            theme::seed_preset_at(v.settings.appearance.seed_preset).name,
                            to_string(v.settings.appearance.palette_style),
                            v.settings.appearance.ui_scale_percent);
+      case 6:
+        return std::format("Translation: {} | Target={} | Metadata={} | Stream={} | Chunk={}s | STT={}",
+                           v.settings.translation.enabled ? "Enabled" : "Disabled",
+                           v.settings.translation.target_language,
+                           v.settings.translation.translate_metadata ? "Yes" : "No",
+                           v.settings.translation.translate_stream ? "Yes" : "No",
+                           v.settings.translation.chunk_seconds,
+                           v.settings.translation.stt_base_url.empty()
+                               ? std::string("(uses LLM URL)")
+                               : v.settings.translation.stt_base_url);
       default:
         return "Playlists (M3U/M3U8/PLS), persistent fingerprint vault, and application license details.";
     }

@@ -25,7 +25,7 @@ diff --git a/src/core/android/native/input.cpp b/src/core/android/native/input.c
 diff --git a/build-scripts/native-activity/dex/main.cc b/build-scripts/native-activity/dex/main.cc
 --- a/build-scripts/native-activity/dex/main.cc
 +++ b/build-scripts/native-activity/dex/main.cc
-@@ -93,6 +93,20 @@
+@@ -93,6 +93,36 @@
    constructor(runner, "Ljava/lang/Object;", {});
    method(runner, "run", "V", {});
    classes.push_back(std::move(runner));
@@ -43,6 +43,22 @@ diff --git a/build-scripts/native-activity/dex/main.cc b/build-scripts/native-ac
 +  method(playback, "onStartCommand", "I", {"Landroid/content/Intent;", "I", "I"});
 +  method(playback, "onDestroy", "V", {});
 +  classes.push_back(std::move(playback));
++
++  // Lock-screen and notification MediaSession callback: handles play/pause and
++  // station skip natively via JNI so media buttons work with the screen off.
++  dex::Class mc_cb(pool, "Lorg/progressiveradio/app/MediaSessionCallback;", "Landroid/media/session/MediaSession$Callback;", {}, public_ | final_);
++  constructor(mc_cb, "Landroid/media/session/MediaSession$Callback;", {});
++  auto cb_loads = std::make_shared<dex::Code>(pool, 1, 0, 1);
++  cb_loads->constantString(0, library);
++  cb_loads->callStatic({0}, {"Ljava/lang/System;", "loadLibrary", "V", {"Ljava/lang/String;"}});
++  cb_loads->returnVoid();
++  mc_cb.method("<clinit>", "V", {}, static_ | constructor_, cb_loads, true);
++  method(mc_cb, "onPlay", "V", {});
++  method(mc_cb, "onPause", "V", {});
++  method(mc_cb, "onStop", "V", {});
++  method(mc_cb, "onSkipToNext", "V", {});
++  method(mc_cb, "onSkipToPrevious", "V", {});
++  classes.push_back(std::move(mc_cb));
    return classes;
  }
  }

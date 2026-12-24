@@ -11,6 +11,11 @@
     Java_org_progressiveradio_app_PlaybackService_onBind;
     Java_org_progressiveradio_app_PlaybackService_onStartCommand;
     Java_org_progressiveradio_app_PlaybackService_onDestroy;
+    Java_org_progressiveradio_app_MediaSessionCallback_onPlay;
+    Java_org_progressiveradio_app_MediaSessionCallback_onPause;
+    Java_org_progressiveradio_app_MediaSessionCallback_onStop;
+    Java_org_progressiveradio_app_MediaSessionCallback_onSkipToNext;
+    Java_org_progressiveradio_app_MediaSessionCallback_onSkipToPrevious;
   local:
     *;
 };

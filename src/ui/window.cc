@@ -38,9 +38,14 @@ public:
         audio_id_url_box_("Audio ID endpoint URL (e.g. https://api.audd.io/)"),
         audio_id_key_box_("Audio ID API Key (stored locally, masked)"),
         tts_station_box_("Station template (e.g. Now playing {station})"),
-        tts_track_box_("Track template (e.g. {station}: {title})") {
+        tts_track_box_("Track template (e.g. {station}: {title})"),
+        translation_stt_url_box_("STT Base URL (e.g. https://api.openai.com/v1)"),
+        translation_stt_key_box_("STT API Key (optional, falls back to LLM key)"),
+        translation_stt_model_box_("STT Model (e.g. whisper-1 / whisper-large-v3)"),
+        translation_target_box_("Target language code (e.g. en, ru, de)") {
     llm_key_box_.setMasked(true);
     audio_id_key_box_.setMasked(true);
+    translation_stt_key_box_.setMasked(true);
     explore_box_.setSearchIcon(true);
     this->setGap(8.0f);
     skiff::scene::Spec spec;
@@ -65,6 +70,10 @@ public:
       audio_id_key_box_.setTheme(wt);
       tts_station_box_.setTheme(wt);
       tts_track_box_.setTheme(wt);
+      translation_stt_url_box_.setTheme(wt);
+      translation_stt_key_box_.setTheme(wt);
+      translation_stt_model_box_.setTheme(wt);
+      translation_target_box_.setTheme(wt);
       theme_applied_ = true;
     }
 
@@ -79,6 +88,10 @@ public:
       audio_id_key_box_.setText(v.settings.audio_id.api_key);
       tts_station_box_.setText(v.settings.tts.station_template);
       tts_track_box_.setText(v.settings.tts.track_template);
+      translation_stt_url_box_.setText(v.settings.translation.stt_base_url);
+      translation_stt_key_box_.setText(v.settings.translation.stt_api_key);
+      translation_stt_model_box_.setText(v.settings.translation.stt_model);
+      translation_target_box_.setText(v.settings.translation.target_language);
     } else {
       if (v.settings.llm.base_url != current_llm_.base_url) {
         llm_url_box_.setText(v.settings.llm.base_url);
@@ -104,6 +117,19 @@ public:
       if (v.settings.tts.track_template != current_tts_.track_template) {
         tts_track_box_.setText(v.settings.tts.track_template);
       }
+      if (v.settings.translation.stt_base_url != current_translation_.stt_base_url) {
+        translation_stt_url_box_.setText(v.settings.translation.stt_base_url);
+      }
+      if (v.settings.translation.stt_api_key != current_translation_.stt_api_key &&
+          v.settings.translation.stt_api_key.empty()) {
+        translation_stt_key_box_.setText(v.settings.translation.stt_api_key);
+      }
+      if (v.settings.translation.stt_model != current_translation_.stt_model) {
+        translation_stt_model_box_.setText(v.settings.translation.stt_model);
+      }
+      if (v.settings.translation.target_language != current_translation_.target_language) {
+        translation_target_box_.setText(v.settings.translation.target_language);
+      }
     }
 
     active_tab_ = v.active_tab;
@@ -112,6 +138,7 @@ public:
     current_llm_ = v.settings.llm;
     current_audio_id_ = v.settings.audio_id;
     current_tts_ = v.settings.tts;
+    current_translation_ = v.settings.translation;
     paints_ = v.paints;
     if (v.explore_query != last_explore_query_) {
       explore_box_.setText(v.explore_query);
@@ -134,9 +161,10 @@ public:
     const bool show_llama_path = show_llm;
     const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
     const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 4);
+    const bool show_translation = (active_tab_ == NavTab::settings && settings_section_ == 6);
     const bool any_visible =
         show_explore || show_new_folder || show_add_station ||
-        show_llm || show_audio_id || show_tts;
+        show_llm || show_audio_id || show_tts || show_translation;
     this->setVisible(any_visible);
 
     explore_box_.setVisible(show_explore);
@@ -151,6 +179,10 @@ public:
     audio_id_key_box_.setVisible(show_audio_id);
     tts_station_box_.setVisible(show_tts);
     tts_track_box_.setVisible(show_tts);
+    translation_stt_url_box_.setVisible(show_translation);
+    translation_stt_key_box_.setVisible(show_translation);
+    translation_stt_model_box_.setVisible(show_translation);
+    translation_target_box_.setVisible(show_translation);
 
     // Recreate the action button only when the visible form kind changes; its
     // request is built from the live TextBox contents at press time so typing
@@ -161,6 +193,7 @@ public:
                            : show_llm ? 4
                            : show_audio_id ? 5
                            : show_tts ? 6
+                           : show_translation ? 7
                            : 0;
     if (form_kind != last_form_kind_ || !action_btn_) {
       last_form_kind_ = form_kind;
@@ -272,6 +305,27 @@ public:
             icons::check(),
             38.0f,
             16.0f);
+      } else if (show_translation) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              TranslationConfig updated = current_translation_;
+              updated.stt_base_url = translation_stt_url_box_.text();
+              updated.stt_api_key = translation_stt_key_box_.text();
+              updated.stt_model = translation_stt_model_box_.text();
+              const std::string lang = translation_target_box_.text();
+              if (!lang.empty()) {
+                updated.target_language = lang;
+              }
+              return app::Request{app::req::UpdateTranslationConfig{std::move(updated)}};
+            },
+            "Apply Translation API",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
       } else {
         action_btn_.reset();
       }
@@ -291,6 +345,10 @@ public:
     if (audio_id_key_box_.fState.fVisible) f(audio_id_key_box_);
     if (tts_station_box_.fState.fVisible) f(tts_station_box_);
     if (tts_track_box_.fState.fVisible) f(tts_track_box_);
+    if (translation_stt_url_box_.fState.fVisible) f(translation_stt_url_box_);
+    if (translation_stt_key_box_.fState.fVisible) f(translation_stt_key_box_);
+    if (translation_stt_model_box_.fState.fVisible) f(translation_stt_model_box_);
+    if (translation_target_box_.fState.fVisible) f(translation_target_box_);
     if (action_btn_) f(*action_btn_);
     if (secondary_btn_) f(*secondary_btn_);
   }
@@ -317,6 +375,7 @@ private:
   LlmConfig current_llm_;
   AudioIdConfig current_audio_id_;
   TtsConfig current_tts_;
+  TranslationConfig current_translation_;
   theme::Paints paints_;
 
   skiff::widgets::TextBox<> explore_box_;
@@ -331,6 +390,10 @@ private:
   skiff::widgets::TextBox<> audio_id_key_box_;
   skiff::widgets::TextBox<> tts_station_box_;
   skiff::widgets::TextBox<> tts_track_box_;
+  skiff::widgets::TextBox<> translation_stt_url_box_;
+  skiff::widgets::TextBox<> translation_stt_key_box_;
+  skiff::widgets::TextBox<> translation_stt_model_box_;
+  skiff::widgets::TextBox<> translation_target_box_;
   std::unique_ptr<ActionPill> action_btn_;
   std::unique_ptr<ActionPill> secondary_btn_;
 };

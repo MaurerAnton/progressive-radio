@@ -88,6 +88,57 @@ EM_JS(void, pradio_web_set_ducking, (int active, float ratio), {
   }
 });
 
+
+EM_JS(int, pradio_web_start_recording, (const char* path, int duration_sec), {
+  if (!window.__pradioAudio || !window.__pradioAudio.captureStream) return 0;
+  try {
+    if (window.__pradioRecorder && window.__pradioRecorder.state !== "inactive") {
+      window.__pradioRecorder.stop();
+    }
+    const stream = window.__pradioAudio.captureStream();
+    let mime = "";
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported) {
+      if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) mime = "audio/webm;codecs=opus";
+      else if (MediaRecorder.isTypeSupported("audio/webm")) mime = "audio/webm";
+    }
+    if (!window.MediaRecorder) return 0;
+    const rec = mime ? new MediaRecorder(stream, {mimeType: mime}) : new MediaRecorder(stream);
+    const chunks = [];
+    rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+    rec.onstop = () => {
+      const blob = new Blob(chunks, {type: mime || "audio/webm"});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = UTF8ToString(path) || "radio-recording.webm";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      window.__pradioRecorder = null;
+    };
+    window.__pradioRecorder = rec;
+    rec.start();
+    const d = Math.max(1, duration_sec) * 1000;
+    setTimeout(() => {
+      if (window.__pradioRecorder === rec && rec.state !== "inactive") rec.stop();
+    }, d);
+    return 1;
+  } catch (e) {
+    return 0;
+  }
+});
+
+EM_JS(void, pradio_web_stop_recording, (), {
+  if (window.__pradioRecorder && window.__pradioRecorder.state !== "inactive") {
+    try { window.__pradioRecorder.stop(); } catch (e) {}
+  }
+});
+
+EM_JS(int, pradio_web_is_recording, (), {
+  return (window.__pradioRecorder && window.__pradioRecorder.state !== "inactive") ? 1 : 0;
+});
+
 class RadioEngine {
  public:
   RadioEngine() = default;
@@ -102,6 +153,7 @@ class RadioEngine {
   }
 
   void shutdown() {
+    pradio_web_stop_recording();
     pradio_web_stop();
     state_ = PlaybackState::stopped;
     {
@@ -120,9 +172,39 @@ class RadioEngine {
   }
 
   void stop() {
+    pradio_web_stop_recording();
     pradio_web_stop();
     active_codec_.store(AudioCodec::unknown, std::memory_order_release);
     set_state(PlaybackState::stopped, "Stopped");
+  }
+
+  bool start_recording(std::string path, std::int32_t duration_sec) {
+    record_path_ = std::move(path);
+    record_duration_sec_ = std::clamp<std::int32_t>(duration_sec, 1, 3600);
+    const int ok = pradio_web_start_recording(record_path_.c_str(), record_duration_sec_);
+    if (ok == 1) {
+      recording_ = true;
+      return true;
+    }
+    recording_ = false;
+    return false;
+  }
+
+  void stop_recording() {
+    pradio_web_stop_recording();
+    recording_ = false;
+  }
+
+  [[nodiscard]] bool is_recording() const {
+    return recording_ && pradio_web_is_recording() != 0;
+  }
+
+  [[nodiscard]] std::string recording_path() const {
+    return is_recording() ? record_path_ : std::string{};
+  }
+
+  [[nodiscard]] std::int32_t recording_elapsed_sec() const {
+    return 0;
   }
 
   void set_volume(float vol) {

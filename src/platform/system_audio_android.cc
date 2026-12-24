@@ -7,6 +7,8 @@ module;
 #include <SDL3/SDL.h>
 #include <jni.h>
 
+#include "media_commands_android.h"
+
 export module pradio.platform.system_audio;
 
 import std;
@@ -233,6 +235,51 @@ bool& channel_created() {
 jobject& focus_request_global() {
   static jobject request = nullptr;
   return request;
+}
+
+jobject& media_session_callback_global() {
+  static jobject stored = nullptr;
+  return stored;
+}
+
+void attach_media_session_callback(JNIEnv* env, jobject session) {
+  if (env == nullptr || session == nullptr) {
+    return;
+  }
+  jobject& cb = media_session_callback_global();
+  if (cb == nullptr) {
+    jclass cb_class =
+        env->FindClass("org/progressiveradio/app/MediaSessionCallback");
+    if (cb_class == nullptr || env->ExceptionCheck()) {
+      clear_exception(env);
+      return;
+    }
+    if (jmethodID ctor = env->GetMethodID(cb_class, "<init>", "()V")) {
+      jobject local = env->NewObject(cb_class, ctor);
+      if (local != nullptr && !env->ExceptionCheck()) {
+        cb = env->NewGlobalRef(local);
+      }
+      clear_exception(env);
+    } else {
+      clear_exception(env);
+    }
+  }
+  if (cb == nullptr) {
+    return;
+  }
+  jclass ms_class = env->FindClass("android/media/session/MediaSession");
+  if (ms_class == nullptr || env->ExceptionCheck()) {
+    clear_exception(env);
+    return;
+  }
+  if (jmethodID set_cb = env->GetMethodID(
+          ms_class, "setCallback",
+          "(Landroid/media/session/MediaSession$Callback;)V")) {
+    env->CallVoidMethod(session, set_cb, cb);
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
 }
 
 jobject& media_session_global() {
@@ -505,6 +552,7 @@ void update_media_session(JNIEnv* env, jobject activity, bool playing,
       }
     }
     clear_exception(env);
+    attach_media_session_callback(env, session);
   }
 
   jclass ms_class = env->FindClass("android/media/session/MediaSession");
@@ -771,6 +819,161 @@ void ensure_notification_channel(JNIEnv* env, jobject activity) {
   }
 }
 
+[[nodiscard]] jobject make_service_action_pending_intent_sa(JNIEnv* env,
+                                                              jobject app_context,
+                                                              jint sdk,
+                                                              const char* action_name,
+                                                              int request_code) {
+  if (env == nullptr || app_context == nullptr || action_name == nullptr) {
+    return nullptr;
+  }
+  jclass intent_class = env->FindClass("android/content/Intent");
+  jclass pending_class = env->FindClass("android/app/PendingIntent");
+  if (intent_class == nullptr || pending_class == nullptr || env->ExceptionCheck()) {
+    clear_exception(env);
+    return nullptr;
+  }
+  jobject intent = nullptr;
+  if (jmethodID ctor = env->GetMethodID(intent_class, "<init>", "()V")) {
+    intent = env->NewObject(intent_class, ctor);
+  }
+  clear_exception(env);
+  if (intent != nullptr) {
+    if (jmethodID set_class = env->GetMethodID(
+            intent_class, "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")) {
+      jstring pkg = env->NewStringUTF(kPackageName);
+      jstring cls = env->NewStringUTF(kServiceClassName);
+      if (pkg != nullptr && cls != nullptr && !env->ExceptionCheck()) {
+        (void)env->CallObjectMethod(intent, set_class, pkg, cls);
+      }
+      clear_exception(env);
+    }
+    if (jmethodID put_extra = env->GetMethodID(
+            intent_class, "putExtra",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;")) {
+      jstring key = env->NewStringUTF("action");
+      jstring val = env->NewStringUTF(action_name);
+      if (key != nullptr && val != nullptr && !env->ExceptionCheck()) {
+        (void)env->CallObjectMethod(intent, put_extra, key, val);
+      }
+      clear_exception(env);
+    }
+    if (jmethodID add_flags = env->GetMethodID(
+            intent_class, "addFlags", "(I)Landroid/content/Intent;")) {
+      (void)env->CallObjectMethod(intent, add_flags, 0x10000000);
+    }
+    clear_exception(env);
+  }
+  jobject pending = nullptr;
+  if (intent != nullptr) {
+    if (jmethodID get_service = env->GetStaticMethodID(
+            pending_class, "getService",
+            "(Landroid/content/Context;ILandroid/content/Intent;I)Landroid/app/PendingIntent;")) {
+      const jint flags = (sdk >= 23) ? (0x08000000 | 0x04000000) : 0x08000000;
+      pending = env->CallStaticObjectMethod(pending_class, get_service, app_context,
+                                           request_code, intent, flags);
+    }
+    clear_exception(env);
+  }
+  return pending;
+}
+
+void add_notification_action_sa(JNIEnv* env, jobject builder, jclass builder_class,
+                                jobject app_context, jint sdk, const char* icon_name,
+                                const char* title, const char* action_name,
+                                int request_code) {
+  if (env == nullptr || builder == nullptr || builder_class == nullptr ||
+      app_context == nullptr) {
+    return;
+  }
+  jint icon_id = 0;
+  if (jclass r_drawable = env->FindClass("android/R$drawable");
+      r_drawable != nullptr && !env->ExceptionCheck()) {
+    if (jfieldID icon_field = env->GetStaticFieldID(r_drawable, icon_name, "I");
+        icon_field != nullptr && !env->ExceptionCheck()) {
+      icon_id = env->GetStaticIntField(r_drawable, icon_field);
+    }
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
+  jobject pending = make_service_action_pending_intent_sa(env, app_context, sdk,
+                                                           action_name, request_code);
+  if (pending == nullptr) {
+    return;
+  }
+  if (jmethodID add_action = env->GetMethodID(
+          builder_class, "addAction",
+          "(ILjava/lang/CharSequence;Landroid/app/PendingIntent;)Landroid/app/Notification$Builder;")) {
+    jstring text = env->NewStringUTF(title);
+    if (text != nullptr && !env->ExceptionCheck()) {
+      (void)env->CallObjectMethod(builder, add_action, icon_id, text, pending);
+    }
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
+}
+
+void apply_media_style(JNIEnv* env, jobject builder, jclass builder_class,
+                       jint sdk) {
+  if (env == nullptr || builder == nullptr || builder_class == nullptr) {
+    return;
+  }
+  jclass style_class = env->FindClass("android/app/Notification$MediaStyle");
+  if (style_class == nullptr || env->ExceptionCheck()) {
+    clear_exception(env);
+    return;
+  }
+  if (jmethodID ctor = env->GetMethodID(style_class, "<init>", "()V")) {
+    jobject style = env->NewObject(style_class, ctor);
+    if (style != nullptr && !env->ExceptionCheck()) {
+      jobject session = media_session_global();
+      if (session != nullptr) {
+        jclass ms_class = env->FindClass("android/media/session/MediaSession");
+        if (ms_class != nullptr && !env->ExceptionCheck()) {
+          if (jmethodID get_token = env->GetMethodID(
+                  ms_class, "getSessionToken",
+                  "()Landroid/media/session/MediaSession$Token;")) {
+            jobject token = env->CallObjectMethod(session, get_token);
+            if (token != nullptr && !env->ExceptionCheck()) {
+              if (jmethodID set_token = env->GetMethodID(
+                      style_class, "setMediaSession",
+                      "(Landroid/media/session/MediaSession$Token;)Landroid/app/Notification$MediaStyle;")) {
+                (void)env->CallObjectMethod(style, set_token, token);
+              }
+            }
+          }
+          clear_exception(env);
+        }
+        clear_exception(env);
+      }
+      if (sdk >= 21) {
+        if (jmethodID set_show = env->GetMethodID(
+                style_class, "setShowActionsInCompactView", "([I)Landroid/app/Notification$MediaStyle;")) {
+          jintArray arr = env->NewIntArray(3);
+          if (arr != nullptr && !env->ExceptionCheck()) {
+            jint vals[3] = {0, 1, 2};
+            env->SetIntArrayRegion(arr, 0, 3, vals);
+            if (!env->ExceptionCheck()) {
+              (void)env->CallObjectMethod(style, set_show, arr);
+            }
+          }
+          clear_exception(env);
+        }
+      }
+      if (jmethodID set_style = env->GetMethodID(
+              builder_class, "setStyle",
+              "(Landroid/app/Notification$Style;)Landroid/app/Notification$Builder;")) {
+        (void)env->CallObjectMethod(builder, set_style, style);
+      }
+      clear_exception(env);
+    }
+  }
+  clear_exception(env);
+}
+
 void post_playback_notification(JNIEnv* env, jobject activity,
                                 std::string_view station_name,
                                 std::string_view track_title) {
@@ -883,6 +1086,15 @@ void post_playback_notification(JNIEnv* env, jobject activity,
   }
   clear_exception(env);
 
+  add_notification_action_sa(env, builder, builder_class, app_context, sdk,
+                             "ic_media_previous", "Previous", "PREV", 11);
+  add_notification_action_sa(env, builder, builder_class, app_context, sdk,
+                             "ic_media_pause", "Play/Pause",
+                             "TOGGLE_PLAY_PAUSE", 12);
+  add_notification_action_sa(env, builder, builder_class, app_context, sdk,
+                             "ic_media_next", "Next", "NEXT", 13);
+  apply_media_style(env, builder, builder_class, sdk);
+
   if (jmethodID build = env->GetMethodID(
           builder_class, "build", "()Landroid/app/Notification;")) {
     jobject notification = env->CallObjectMethod(builder, build);
@@ -922,6 +1134,23 @@ void cancel_playback_notification(JNIEnv* env, jobject activity) {
 }  // namespace
 
 export namespace pradio::platform {
+
+enum class MediaCommand { none, toggle_play_pause, next_station, previous_station, stop };
+
+[[nodiscard]] MediaCommand take_media_command() noexcept {
+  switch (pradio_android_take_media_command()) {
+    case PradioAndroidMediaCommand::TogglePlayPause:
+      return MediaCommand::toggle_play_pause;
+    case PradioAndroidMediaCommand::NextStation:
+      return MediaCommand::next_station;
+    case PradioAndroidMediaCommand::PreviousStation:
+      return MediaCommand::previous_station;
+    case PradioAndroidMediaCommand::Stop:
+      return MediaCommand::stop;
+    default:
+      return MediaCommand::none;
+  }
+}
 
 [[nodiscard]] bool has_system_volume_control() noexcept {
   return true;

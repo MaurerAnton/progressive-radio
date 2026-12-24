@@ -213,6 +213,22 @@ public:
                    icons::sparkles(),
                    40.0f,
                    16.0f),
+        record_btn_(queue,
+                    app::req::ToggleRecording{},
+                    v.recording_active
+                        ? std::format("Stop Rec {}", format_clock(v.recording_elapsed_sec))
+                        : "Record",
+                    v.recording_active ? v.paints.danger : v.paints.button_bg,
+                    v.recording_active ? v.paints.danger : v.paints.button_hover,
+                    v.recording_active ? v.paints.on_accent : v.paints.text_primary,
+                    icons::timer(),
+                    40.0f,
+                    16.0f),
+        translation_note_(build_translation_note(v),
+                          metrics::kFontCaption,
+                          v.translation_in_flight ? v.paints.accent : v.paints.text_secondary,
+                          false,
+                          true),
         audio_id_note_(build_audio_id_note(v),
                        metrics::kFontCaption,
                        v.last_audio_id && v.last_audio_id->matched ? v.paints.unique_badge
@@ -438,7 +454,7 @@ public:
 
     chips_row_.items = {&codec_chip_, &unique_chip_};
     transport_row_.items = {&play_stop_btn_, &next_unique_btn_, &mute_btn_};
-    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_};
+    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_, &record_btn_};
     vol_row_.mode = &vol_mode_btn_;
     vol_row_.down = &vol_down_btn_;
     vol_row_.up = &vol_up_btn_;
@@ -453,6 +469,7 @@ public:
     hero_card_.nov_bar = &novelty_bar_;
     hero_card_.transport = &transport_row_;
     hero_card_.actions = &actions_row_;
+    hero_card_.translation_note = &translation_note_;
     hero_card_.audio_id_note = &audio_id_note_;
     hero_card_.action_note = &action_note_;
 
@@ -507,6 +524,47 @@ private:
             ? std::format("{}m {}s", v.sleep_remaining_sec / 60, v.sleep_remaining_sec % 60)
             : std::string("Off");
     return std::format("Volume: {}% ({})  |  Sleep Timer: {}", pct, use_sys ? "System" : "App", sleep_txt);
+  }
+
+  [[nodiscard]] static std::string build_translation_note(const ViewState& v) {
+    std::string out;
+    if (!v.recording_status.empty()) {
+      out += v.recording_status;
+    }
+    if (!v.translated_station_name.empty()) {
+      if (!out.empty()) out += "\n";
+      out += "Station: " + v.translated_station_name;
+    }
+    if (!v.translated_track_title.empty()) {
+      if (!out.empty()) out += "\n";
+      out += "Track: " + v.translated_track_title;
+    }
+    if (!v.stream_transcript.empty() && v.settings.translation.show_original) {
+      if (!out.empty()) out += "\n";
+      out += "Speech: " + v.stream_transcript;
+    }
+    if (!v.stream_translation.empty()) {
+      if (!out.empty()) out += "\n";
+      out += "Translated: " + v.stream_translation;
+    }
+    if (!v.translation_status.empty()) {
+      if (!out.empty()) out += "\n";
+      out += v.translation_status;
+    }
+    if (!v.metadata_translation_status.empty() && out.find("Station:") == std::string::npos &&
+        out.find("Track:") == std::string::npos) {
+      if (!out.empty()) out += "\n";
+      out += v.metadata_translation_status;
+    }
+    if (out.empty() && v.settings.translation.enabled) {
+      return "Neural translation enabled";
+    }
+    return out;
+  }
+
+  [[nodiscard]] static std::string format_clock(std::int32_t sec) {
+    if (sec < 0) sec = 0;
+    return std::format("{:02d}:{:02d}", sec / 60, sec % 60);
   }
 
   [[nodiscard]] static std::string build_audio_id_note(const ViewState& v) {
@@ -564,6 +622,7 @@ private:
     MeterBar* nov_bar = nullptr;
     ButtonsRow* transport = nullptr;
     ButtonsRow* actions = nullptr;
+    TextLabel* translation_note = nullptr;
     TextLabel* audio_id_note = nullptr;
     TextLabel* action_note = nullptr;
     void forEachChild(auto&& f) {
@@ -575,6 +634,7 @@ private:
       f(*nov_bar);
       f(*transport);
       f(*actions);
+      if (translation_note) f(*translation_note);
       if (audio_id_note) f(*audio_id_note);
       if (action_note) f(*action_note);
     }
@@ -621,6 +681,8 @@ private:
   ActionPill announce_btn_;
   ActionPill identify_btn_;
   ActionPill check_btn_;
+  ActionPill record_btn_;
+  TextLabel translation_note_;
   TextLabel audio_id_note_;
   TextLabel action_note_;
   TextLabel history_title_;
