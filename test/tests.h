@@ -42,14 +42,21 @@ struct registrar {
   }
 };
 
-template <class Left, class Right>
-void expect_cond(bool ok,
-                 std::string_view expr,
-                 const Left&,
-                 const Right&,
-                 std::source_location where = std::source_location::current()) {
+inline void expect_true(bool ok,
+                        std::string_view expr,
+                        std::source_location where = std::source_location::current()) {
   note_check();
   if (!ok) failed(expr, where);
+}
+
+template <class Op, class Left, class Right>
+void expect_op(Op&& op,
+               const Left& lhs,
+               const Right& rhs,
+               std::string_view expr,
+               std::source_location where = std::source_location::current()) {
+  note_check();
+  if (!op(lhs, rhs)) failed(expr, where);
 }
 
 inline void expect_near(double lhs,
@@ -108,21 +115,33 @@ inline int run() {
   static void pradio_test_##group##_##name()
 
 #define EXPECT_TRUE(cond)                                                       \
-  ::pradio::tests::expect_cond(static_cast<bool>(cond), "true: " #cond, (cond), true)
+  ::pradio::tests::expect_true(static_cast<bool>(cond), "true: " #cond)
 #define EXPECT_FALSE(cond)                                                      \
-  ::pradio::tests::expect_cond(!static_cast<bool>(cond), "false: " #cond, (cond), false)
+  ::pradio::tests::expect_true(!static_cast<bool>(cond), "false: " #cond)
 #define EXPECT_EQ(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond((lhs) == (rhs), #lhs " == " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return a == b; },                      \
+      (lhs), (rhs), #lhs " == " #rhs)
 #define EXPECT_NE(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond(!((lhs) == (rhs)), #lhs " != " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return !(a == b); },                   \
+      (lhs), (rhs), #lhs " != " #rhs)
 #define EXPECT_LT(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond((lhs) < (rhs), #lhs " < " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return a < b; },                       \
+      (lhs), (rhs), #lhs " < " #rhs)
 #define EXPECT_LE(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond((lhs) <= (rhs), #lhs " <= " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return a <= b; },                      \
+      (lhs), (rhs), #lhs " <= " #rhs)
 #define EXPECT_GT(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond((lhs) > (rhs), #lhs " > " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return a > b; },                       \
+      (lhs), (rhs), #lhs " > " #rhs)
 #define EXPECT_GE(lhs, rhs)                                                     \
-  ::pradio::tests::expect_cond((lhs) >= (rhs), #lhs " >= " #rhs, (lhs), (rhs))
+  ::pradio::tests::expect_op(                                                   \
+      [](const auto& a, const auto& b) { return a >= b; },                      \
+      (lhs), (rhs), #lhs " >= " #rhs)
 #define EXPECT_NEAR(lhs, rhs, eps)                                              \
   ::pradio::tests::expect_near(static_cast<double>(lhs),                        \
                                static_cast<double>(rhs),                        \

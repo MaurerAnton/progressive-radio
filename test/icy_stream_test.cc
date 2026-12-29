@@ -75,7 +75,8 @@ PRADIO_TEST(stream, sniff_codecs_and_playlists) {
   const std::array<std::uint8_t, 4> flac_magic{'f', 'L', 'a', 'C'};
   EXPECT_EQ(sniff_codec("", flac_magic), AudioCodec::flac);
 
-  const std::string ogg_opus = "OggS\x00\x02" "0123456789012345678901" "OpusHead";
+  using namespace std::string_view_literals;
+  const std::string_view ogg_opus = "OggS\x00\x02" "0123456789012345678901" "OpusHead"sv;
   std::vector<std::uint8_t> opus_bytes(ogg_opus.begin(), ogg_opus.end());
   EXPECT_EQ(sniff_codec("application/ogg", opus_bytes), AudioCodec::opus);
 

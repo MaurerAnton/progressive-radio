@@ -28,7 +28,7 @@ inline constexpr std::array<SeedPreset, 8> kSeedPresets{{
 [[nodiscard]] inline std::size_t clamp_preset_index(std::int32_t index) noexcept {
   if (index < 0) return 0;
   const auto idx = static_cast<std::size_t>(index);
-  return idx < kSeedPresets.size() ? idx : 0;
+  return idx < kSeedPresets.size() ? idx : (kSeedPresets.size() - 1u);
 }
 
 [[nodiscard]] inline const SeedPreset& seed_preset_at(std::int32_t index) noexcept {
@@ -247,18 +247,19 @@ struct StyleParams {
   double tertiary_hue_shift = 60.0;
   double neutral_chroma = 0.015;
   double neutral_variant_chroma = 0.025;
+  double primary_hue_shift = 0.0;
 };
 
 [[nodiscard]] inline StyleParams style_params(PaletteStyle style) noexcept {
   switch (style) {
     case PaletteStyle::tonal_spot:
-      return StyleParams{0.12, 0.05, 0.11, 60.0, 0.015, 0.025};
+      return StyleParams{0.12, 0.05, 0.11, 60.0, 0.015, 0.025, 0.0};
     case PaletteStyle::vibrant:
-      return StyleParams{0.18, 0.09, 0.16, 90.0, 0.025, 0.040};
+      return StyleParams{0.18, 0.09, 0.16, 90.0, 0.025, 0.040, 0.0};
     case PaletteStyle::expressive:
-      return StyleParams{0.17, 0.11, 0.17, 120.0, 0.020, 0.035};
+      return StyleParams{0.17, 0.11, 0.17, 120.0, 0.020, 0.035, 18.0};
     case PaletteStyle::neutral:
-      return StyleParams{0.045, 0.025, 0.050, 45.0, 0.008, 0.015};
+      return StyleParams{0.045, 0.025, 0.050, 45.0, 0.008, 0.015, 0.0};
   }
   return StyleParams{};
 }
@@ -292,7 +293,7 @@ ColorScheme build_scheme(std::uint32_t seed_argb, ThemeMode mode, PaletteStyle s
   const double neutral_c = p.neutral_chroma * chroma_factor;
   const double neutral_variant_c = p.neutral_variant_chroma * chroma_factor;
 
-  const double h_primary = seed.h;
+  const double h_primary = detail::wrap_hue(seed.h + p.primary_hue_shift);
   const double h_secondary = detail::wrap_hue(seed.h + 10.0);
   const double h_tertiary = detail::wrap_hue(seed.h + p.tertiary_hue_shift);
 

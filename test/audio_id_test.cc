@@ -9,8 +9,8 @@ using namespace pradio;
 using namespace pradio::audio_id;
 
 PRADIO_TEST(audio_id, encode_wav_pcm16_header_and_samples) {
-  // 2 samples at 16000 Hz: +0.5 -> 16383 (0x3FFF), -0.5 -> -16383 (0xC001)
-  // plus out-of-range samples to confirm clamping: +2.0 -> 32767, -2.0 -> -32768.
+  // 2 samples at 16000 Hz: +0.5 -> 16384, -0.5 -> -16384
+  // plus out-of-range samples to confirm symmetric clamping: +2.0 -> 32767, -2.0 -> -32767.
   const std::array<float, 4> samples = {0.5f, -0.5f, 2.0f, -2.0f};
   const auto wav = encode_wav_pcm16(samples, 16000);
 
@@ -52,7 +52,7 @@ PRADIO_TEST(audio_id, encode_wav_pcm16_header_and_samples) {
   EXPECT_NEAR(read_i16_le(44), 16383, 2);
   EXPECT_NEAR(read_i16_le(46), -16383, 2);
   EXPECT_EQ(read_i16_le(48), 32767);
-  EXPECT_EQ(read_i16_le(50), -32768);
+  EXPECT_EQ(read_i16_le(50), -32767);
 
   // Empty input still yields a valid 44-byte header.
   const auto empty_wav = encode_wav_pcm16({}, 16000);

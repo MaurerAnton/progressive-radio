@@ -175,6 +175,7 @@ namespace {
     std::size_t next_pos = val_start;
     if (prefix[val_start] == '"') {
       ++val_start;
+      next_pos = val_start;
       std::string collected;
       bool escaped = false;
       while (next_pos < prefix.size()) {
@@ -714,22 +715,27 @@ std::vector<std::uint8_t> MpegTsAudioDemuxer::push(std::span<const std::uint8_t>
     if (pid == 0) {
       // PAT parsing.
       if (pusi && payload_len >= 9) {
-        std::size_t off = 1 + payload[0];  // pointer_field
+        const std::size_t off = 1 + static_cast<std::size_t>(payload[0]);  // pointer_field
         if (off + 8 <= payload_len) {
           const std::uint8_t* section = payload + off;
-          if (section[0] == 0x00 && section[1] == 0xB0) {
-            const std::size_t section_len = static_cast<std::size_t>(((section[1] & 0x0Fu) << 8) | section[2]);
-            const std::size_t end = std::min(payload_len, off + 3 + section_len - 4);
-            std::size_t entry = off + 8;
-            while (entry + 4 <= end) {
-              const std::uint16_t program_num = static_cast<std::uint16_t>((section[entry] << 8) | section[entry + 1]);
-              const std::uint16_t program_pid =
-                  static_cast<std::uint16_t>(((section[entry + 2] & 0x1Fu) << 8) | section[entry + 3]);
-              if (program_num != 0) {
-                pmt_pid_ = program_pid;
-                break;
+          const std::size_t section_avail = payload_len - off;
+          if (section[0] == 0x00 && (section[1] & 0xB0u) == 0xB0u) {
+            const std::size_t section_len =
+                static_cast<std::size_t>(((section[1] & 0x0Fu) << 8) | section[2]);
+            if (section_len >= 9) {
+              const std::size_t end = std::min(section_avail, 3u + section_len - 4u);
+              std::size_t entry = 8u;
+              while (entry + 4u <= end) {
+                const std::uint16_t program_num =
+                    static_cast<std::uint16_t>((section[entry] << 8) | section[entry + 1]);
+                const std::uint16_t program_pid =
+                    static_cast<std::uint16_t>(((section[entry + 2] & 0x1Fu) << 8) | section[entry + 3]);
+                if (program_num != 0) {
+                  pmt_pid_ = program_pid;
+                  break;
+                }
+                entry += 4u;
               }
-              entry += 4;
             }
           }
         }
@@ -737,43 +743,47 @@ std::vector<std::uint8_t> MpegTsAudioDemuxer::push(std::span<const std::uint8_t>
     } else if (pmt_pid_ && pid == *pmt_pid_) {
       // PMT parsing.
       if (pusi && payload_len >= 12) {
-        std::size_t off = 1 + payload[0];  // pointer_field
+        const std::size_t off = 1 + static_cast<std::size_t>(payload[0]);  // pointer_field
         if (off + 12 <= payload_len) {
           const std::uint8_t* section = payload + off;
-          if (section[0] == 0x02 && (section[1] & 0xB0) == 0xB0) {
-            const std::size_t section_len = static_cast<std::size_t>(((section[1] & 0x0Fu) << 8) | section[2]);
-            const std::size_t end = std::min(payload_len, off + 3 + section_len - 4);
-            if (off + 12 <= end) {
-              const std::size_t program_info_len =
-                  static_cast<std::size_t>(((section[10] & 0x0Fu) << 8) | section[11]);
-              std::size_t entry = off + 12 + program_info_len;
-              while (entry + 5 <= end) {
-                const std::uint8_t stream_type = section[entry];
-                const std::uint16_t elem_pid =
-                    static_cast<std::uint16_t>(((section[entry + 1] & 0x1Fu) << 8) | section[entry + 2]);
-                const std::size_t es_info_len =
-                    static_cast<std::size_t>(((section[entry + 3] & 0x0Fu) << 8) | section[entry + 4]);
+          const std::size_t section_avail = payload_len - off;
+          if (section[0] == 0x02 && (section[1] & 0xB0u) == 0xB0u) {
+            const std::size_t section_len =
+                static_cast<std::size_t>(((section[1] & 0x0Fu) << 8) | section[2]);
+            if (section_len >= 13) {
+              const std::size_t end = std::min(section_avail, 3u + section_len - 4u);
+              if (12u <= end) {
+                const std::size_t program_info_len =
+                    static_cast<std::size_t>(((section[10] & 0x0Fu) << 8) | section[11]);
+                std::size_t entry = 12u + program_info_len;
+                while (entry + 5u <= end) {
+                  const std::uint8_t stream_type = section[entry];
+                  const std::uint16_t elem_pid =
+                      static_cast<std::uint16_t>(((section[entry + 1] & 0x1Fu) << 8) | section[entry + 2]);
+                  const std::size_t es_info_len =
+                      static_cast<std::size_t>(((section[entry + 3] & 0x0Fu) << 8) | section[entry + 4]);
 
-                AudioCodec mapped = AudioCodec::unknown;
-                switch (stream_type) {
-                  case 0x0F:  // ISO/IEC 13818-7 ADTS AAC
-                  case 0x11:  // ISO/IEC 14496-3 LATM/LOAS AAC
-                    mapped = AudioCodec::aac;
-                    break;
-                  case 0x03:  // ISO/IEC 11172-3 MPEG-1 Audio
-                  case 0x04:  // ISO/IEC 13818-3 MPEG-2 Audio
-                    mapped = AudioCodec::mp3;
-                    break;
-                  default:
-                    break;
-                }
+                  AudioCodec mapped = AudioCodec::unknown;
+                  switch (stream_type) {
+                    case 0x0F:  // ISO/IEC 13818-7 ADTS AAC
+                    case 0x11:  // ISO/IEC 14496-3 LATM/LOAS AAC
+                      mapped = AudioCodec::aac;
+                      break;
+                    case 0x03:  // ISO/IEC 11172-3 MPEG-1 Audio
+                    case 0x04:  // ISO/IEC 13818-3 MPEG-2 Audio
+                      mapped = AudioCodec::mp3;
+                      break;
+                    default:
+                      break;
+                  }
 
-                if (mapped != AudioCodec::unknown) {
-                  audio_pid_ = elem_pid;
-                  detected_codec_ = mapped;
-                  break;
+                  if (mapped != AudioCodec::unknown) {
+                    audio_pid_ = elem_pid;
+                    detected_codec_ = mapped;
+                    break;
+                  }
+                  entry += 5u + es_info_len;
                 }
-                entry += 5 + es_info_len;
               }
             }
           }
@@ -807,11 +817,14 @@ std::vector<std::uint8_t> MpegTsAudioDemuxer::push(std::span<const std::uint8_t>
                 in_pes_ = false;
               }
             } else {
-              pes_assembly_.assign(payload + es_offset, payload + payload_len);
+              // Unbounded PES packet (pes_packet_len == 0): stream ES bytes immediately
+              // so the final PES packet of an HLS segment is never stranded.
+              out.insert(out.end(), payload + es_offset, payload + payload_len);
             }
           }
         } else {
           pes_assembly_.clear();
+          in_pes_ = false;
         }
       } else if (in_pes_) {
         if (pes_expected_len_ > 0) {
@@ -822,9 +835,10 @@ std::vector<std::uint8_t> MpegTsAudioDemuxer::push(std::span<const std::uint8_t>
             out.insert(out.end(), pes_assembly_.begin(), pes_assembly_.end());
             pes_assembly_.clear();
             pes_expected_len_ = 0;
+            in_pes_ = false;
           }
         } else {
-          pes_assembly_.insert(pes_assembly_.end(), payload, payload + payload_len);
+          out.insert(out.end(), payload, payload + payload_len);
         }
       }
     }

@@ -156,8 +156,10 @@ PRADIO_TEST(playlist, mpeg_ts_pat_pmt_pes_audio_extraction) {
 
   EXPECT_EQ(demux.detected_codec(), AudioCodec::aac);
   EXPECT_GE(combined.size(), audio_es.size());
-  for (std::size_t i = 0; i < audio_es.size(); ++i) {
-    EXPECT_EQ(combined[i], audio_es[i]);
+  if (combined.size() >= audio_es.size()) {
+    for (std::size_t i = 0; i < audio_es.size(); ++i) {
+      EXPECT_EQ(combined[i], audio_es[i]);
+    }
   }
 }
 
