@@ -25,6 +25,10 @@ constexpr jint kImportanceLow = 2;
 constexpr jint kPriorityLow = -1;
 constexpr jint kPlaybackStatePlaying = 3;
 constexpr jint kPlaybackStateStopped = 1;
+constexpr jint kMediaSessionFlags = 3;  // FLAG_HANDLES_MEDIA_BUTTONS | FLAG_HANDLES_TRANSPORT_CONTROLS
+// ACTION_STOP (1) | ACTION_PAUSE (2) | ACTION_PLAY (4) |
+// ACTION_SKIP_TO_PREVIOUS (16) | ACTION_SKIP_TO_NEXT (32) | ACTION_PLAY_PAUSE (512)
+constexpr jlong kSupportedPlaybackActions = 1LL | 2LL | 4LL | 16LL | 32LL | 512LL;
 constexpr const char* kNotificationChannelId = "progressive_radio_playback";
 constexpr const char* kNotificationChannelName = "Playback";
 constexpr const char* kWakeLockTag = "ProgressiveRadio:Playback";
@@ -237,19 +241,69 @@ jobject& focus_request_global() {
   return request;
 }
 
+bool& audio_focus_held() {
+  static bool held = false;
+  return held;
+}
+
 jobject& media_session_callback_global() {
   static jobject stored = nullptr;
   return stored;
 }
 
-void attach_media_session_callback(JNIEnv* env, jobject session) {
+// Loads an app DEX class from any native thread using the Activity's
+// ClassLoader (FindClass on an attached native thread only sees the
+// bootstrap ClassLoader and fails for app classes).
+[[nodiscard]] jclass load_app_class(JNIEnv* env, jobject activity,
+                                    const char* dot_name,
+                                    const char* slash_name) {
+  if (env == nullptr) {
+    return nullptr;
+  }
+  if (activity != nullptr && dot_name != nullptr) {
+    jclass ctx_class = env->FindClass("android/content/Context");
+    jclass cl_class = env->FindClass("java/lang/ClassLoader");
+    if (ctx_class != nullptr && cl_class != nullptr && !env->ExceptionCheck()) {
+      jmethodID get_cl = env->GetMethodID(
+          ctx_class, "getClassLoader", "()Ljava/lang/ClassLoader;");
+      jmethodID load_cls = env->GetMethodID(
+          cl_class, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+      if (get_cl != nullptr && load_cls != nullptr && !env->ExceptionCheck()) {
+        jobject loader = env->CallObjectMethod(activity, get_cl);
+        if (loader != nullptr && !env->ExceptionCheck()) {
+          jstring jname = env->NewStringUTF(dot_name);
+          if (jname != nullptr && !env->ExceptionCheck()) {
+            auto cls = static_cast<jclass>(
+                env->CallObjectMethod(loader, load_cls, jname));
+            if (cls != nullptr && !env->ExceptionCheck()) {
+              return cls;
+            }
+          }
+        }
+      }
+    }
+    clear_exception(env);
+  }
+  if (slash_name != nullptr) {
+    jclass cls = env->FindClass(slash_name);
+    if (cls != nullptr && !env->ExceptionCheck()) {
+      return cls;
+    }
+    clear_exception(env);
+  }
+  return nullptr;
+}
+
+void attach_media_session_callback(JNIEnv* env, jobject activity, jobject session) {
   if (env == nullptr || session == nullptr) {
     return;
   }
   jobject& cb = media_session_callback_global();
   if (cb == nullptr) {
-    jclass cb_class =
-        env->FindClass("org/progressiveradio/app/MediaSessionCallback");
+    jclass cb_class = load_app_class(
+        env, activity,
+        "org.progressiveradio.app.MediaSessionCallback",
+        "org/progressiveradio/app/MediaSessionCallback");
     if (cb_class == nullptr || env->ExceptionCheck()) {
       clear_exception(env);
       return;
@@ -374,7 +428,7 @@ void ensure_wake_lock(JNIEnv* env, jobject activity, bool acquire) {
 }
 
 void request_audio_focus(JNIEnv* env, jobject audio_manager) {
-  if (env == nullptr || audio_manager == nullptr) {
+  if (env == nullptr || audio_manager == nullptr || audio_focus_held()) {
     return;
   }
   const jint sdk = SDL_GetAndroidSDKVersion();
@@ -433,11 +487,19 @@ void request_audio_focus(JNIEnv* env, jobject audio_manager) {
                   if (req_id != nullptr && !env->ExceptionCheck()) {
                     jobject& stored = focus_request_global();
                     if (stored != nullptr) {
+                      if (jmethodID abandon_req = env->GetMethodID(
+                              am_class, "abandonAudioFocusRequest",
+                              "(Landroid/media/AudioFocusRequest;)I")) {
+                        (void)env->CallIntMethod(audio_manager, abandon_req, stored);
+                        clear_exception(env);
+                      }
                       env->DeleteGlobalRef(stored);
+                      stored = nullptr;
                     }
                     stored = env->NewGlobalRef(request);
                     (void)env->CallIntMethod(audio_manager, req_id, request);
                     clear_exception(env);
+                    audio_focus_held() = true;
                     return;
                   }
                 }
@@ -464,12 +526,14 @@ void request_audio_focus(JNIEnv* env, jobject audio_manager) {
                              static_cast<jobject>(nullptr), kStreamMusic,
                              kAudioFocusGain);
     clear_exception(env);
+    audio_focus_held() = true;
   } else {
     clear_exception(env);
   }
 }
 
 void abandon_audio_focus(JNIEnv* env, jobject audio_manager) {
+  audio_focus_held() = false;
   if (env == nullptr || audio_manager == nullptr) {
     return;
   }
@@ -552,7 +616,24 @@ void update_media_session(JNIEnv* env, jobject activity, bool playing,
       }
     }
     clear_exception(env);
-    attach_media_session_callback(env, session);
+    if (jmethodID set_flags = env->GetMethodID(ms_class, "setFlags", "(I)V")) {
+      env->CallVoidMethod(session, set_flags, kMediaSessionFlags);
+      clear_exception(env);
+    } else {
+      clear_exception(env);
+    }
+    if (jmethodID get_token = env->GetMethodID(
+            ms_class, "getSessionToken",
+            "()Landroid/media/session/MediaSession$Token;")) {
+      jobject token = env->CallObjectMethod(session, get_token);
+      if (token != nullptr && !env->ExceptionCheck()) {
+        pradio_android_set_media_session_token(env, token);
+      }
+      clear_exception(env);
+    } else {
+      clear_exception(env);
+    }
+    attach_media_session_callback(env, activity, session);
   }
 
   jclass ms_class = env->FindClass("android/media/session/MediaSession");
@@ -561,6 +642,7 @@ void update_media_session(JNIEnv* env, jobject activity, bool playing,
     return;
   }
 
+  pradio_android_set_playing(playing);
   if (playing) {
     jclass meta_builder_class =
         env->FindClass("android/media/session/MediaMetadata$Builder");
@@ -619,6 +701,13 @@ void update_media_session(JNIEnv* env, jobject activity, bool playing,
         state_ctor != nullptr && !env->ExceptionCheck()) {
       jobject state_builder = env->NewObject(state_builder_class, state_ctor);
       if (state_builder != nullptr && !env->ExceptionCheck()) {
+        if (jmethodID set_actions = env->GetMethodID(
+                state_builder_class, "setActions",
+                "(J)Landroid/media/session/PlaybackState$Builder;")) {
+          (void)env->CallObjectMethod(state_builder, set_actions,
+                                      kSupportedPlaybackActions);
+        }
+        clear_exception(env);
         if (jmethodID set_state = env->GetMethodID(
                 state_builder_class, "setState",
                 "(IJF)Landroid/media/session/PlaybackState$Builder;")) {
@@ -1089,7 +1178,8 @@ void post_playback_notification(JNIEnv* env, jobject activity,
   add_notification_action_sa(env, builder, builder_class, app_context, sdk,
                              "ic_media_previous", "Previous", "PREV", 11);
   add_notification_action_sa(env, builder, builder_class, app_context, sdk,
-                             "ic_media_pause", "Play/Pause",
+                             pradio_android_is_playing() ? "ic_media_pause" : "ic_media_play",
+                             pradio_android_is_playing() ? "Pause" : "Play",
                              "TOGGLE_PLAY_PAUSE", 12);
   add_notification_action_sa(env, builder, builder_class, app_context, sdk,
                              "ic_media_next", "Next", "NEXT", 13);
@@ -1265,6 +1355,7 @@ void set_background_playback_active(bool playing,
   if (activity == nullptr) {
     return;
   }
+  pradio_android_set_playing(playing);
   if (playing) {
     ensure_wake_lock(env, activity, true);
     jobject audio_manager = get_system_service(env, activity, "audio");

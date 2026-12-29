@@ -4,9 +4,10 @@
 add_custom_target(pradio-tests)
 
 function(pradio_test name)
-  add_executable(pradio-${name}-test)
-  target_sources(pradio-${name}-test PRIVATE
-    FILE_SET CXX_MODULES BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR} FILES ${name}_test.cc)
+  add_executable(pradio-${name}-test ${name}_test.cc)
+  set_target_properties(pradio-${name}-test PROPERTIES
+    CXX_SCAN_FOR_MODULES ON
+    CXX_MODULE_STD ON)
   target_compile_features(pradio-${name}-test PRIVATE cxx_std_26)
   target_compile_options(pradio-${name}-test PRIVATE ${pradio_std_flags})
   target_link_libraries(pradio-${name}-test PRIVATE ${ARGN})
@@ -28,3 +29,5 @@ pradio_test(agent pradio_net)
 pradio_test(autoswitch pradio_audio)
 pradio_test(tts pradio_audio)
 pradio_test(directory pradio_net)
+pradio_test(translate pradio_net)
+pradio_test(recorder pradio_audio)

@@ -119,10 +119,12 @@ EM_JS(int, pradio_web_start_recording, (const char* path, int duration_sec), {
     };
     window.__pradioRecorder = rec;
     rec.start();
-    const d = Math.max(1, duration_sec) * 1000;
-    setTimeout(() => {
-      if (window.__pradioRecorder === rec && rec.state !== "inactive") rec.stop();
-    }, d);
+    if (duration_sec > 0) {
+      const d = duration_sec * 1000;
+      setTimeout(() => {
+        if (window.__pradioRecorder === rec && rec.state !== "inactive") rec.stop();
+      }, d);
+    }
     return 1;
   } catch (e) {
     return 0;
@@ -180,10 +182,11 @@ class RadioEngine {
 
   bool start_recording(std::string path, std::int32_t duration_sec) {
     record_path_ = std::move(path);
-    record_duration_sec_ = std::clamp<std::int32_t>(duration_sec, 1, 3600);
+    record_duration_sec_ = (duration_sec <= 0) ? 0 : std::clamp<std::int32_t>(duration_sec, 1, 86400);
     const int ok = pradio_web_start_recording(record_path_.c_str(), record_duration_sec_);
     if (ok == 1) {
       recording_ = true;
+      record_started_ = std::chrono::steady_clock::now();
       return true;
     }
     recording_ = false;
@@ -204,7 +207,11 @@ class RadioEngine {
   }
 
   [[nodiscard]] std::int32_t recording_elapsed_sec() const {
-    return 0;
+    if (!is_recording()) return 0;
+    const auto sec = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::steady_clock::now() - record_started_)
+                         .count();
+    return static_cast<std::int32_t>(std::max<long long>(0, sec));
   }
 
   void set_volume(float vol) {
@@ -301,6 +308,7 @@ class RadioEngine {
   bool recording_ = false;
   std::string record_path_;
   std::int32_t record_duration_sec_ = 300;
+  std::chrono::steady_clock::time_point record_started_{};
 
   std::mutex cb_mu_;
   PcmTapFn tap_fn_ = nullptr;

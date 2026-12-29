@@ -32,6 +32,8 @@ struct BudgetStats {
   std::int64_t total_input_tokens = 0;
   std::int64_t total_output_tokens = 0;
   std::int64_t last_request_epoch_ms = 0;
+
+  friend bool operator==(const BudgetStats&, const BudgetStats&) = default;
 };
 
 namespace detail {

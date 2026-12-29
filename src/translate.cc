@@ -83,16 +83,30 @@ void append_u32_le(std::string& out, std::uint32_t v) {
   return wav;
 }
 
-[[nodiscard]] std::string extract_llm_text(const knot::value& envelope,
-                                           std::string_view provider_name) {
+[[nodiscard]] std::string extract_provider_error(const knot::value& envelope) {
   const knot::value& err = envelope["error"];
   if (err.is<knot::value::object>()) {
     const knot::value& msg = err["message"];
     if (msg.is<std::string>() && !msg.as<std::string>().empty()) {
       return msg.as<std::string>();
     }
-  } else if (err.is<std::string>() && !err.as<std::string>().empty()) {
+    const knot::value& type = err["type"];
+    if (type.is<std::string>() && !type.as<std::string>().empty()) {
+      return type.as<std::string>();
+    }
+    return "provider error";
+  }
+  if (err.is<std::string>() && !err.as<std::string>().empty()) {
     return err.as<std::string>();
+  }
+  return {};
+}
+
+[[nodiscard]] std::expected<std::string, std::string> extract_llm_text(
+    const knot::value& envelope,
+    std::string_view provider_name) {
+  if (const std::string err_msg = extract_provider_error(envelope); !err_msg.empty()) {
+    return std::unexpected("translation provider error: " + err_msg);
   }
   if (provider_name == "anthropic") {
     const knot::value& blocks = envelope["content"];
@@ -104,25 +118,54 @@ void append_u32_le(std::string& out, std::uint32_t v) {
           joined += text.as<std::string>();
         }
       }
-      return joined;
+      if (!joined.empty()) {
+        return clean_model_output(joined);
+      }
     }
-    return {};
+    return std::unexpected("translation response contained no text");
   }
   const knot::value& choices = envelope["choices"];
   if (choices.is<knot::value::array>() && !choices.as<knot::value::array>().empty()) {
     const knot::value& content = choices.as<knot::value::array>()[0]["message"]["content"];
-    if (content.is<std::string>()) {
-      return content.as<std::string>();
+    if (content.is<std::string>() && !content.as<std::string>().empty()) {
+      return clean_model_output(content.as<std::string>());
     }
     const knot::value& legacy = choices.as<knot::value::array>()[0]["text"];
-    if (legacy.is<std::string>()) {
-      return legacy.as<std::string>();
+    if (legacy.is<std::string>() && !legacy.as<std::string>().empty()) {
+      return clean_model_output(legacy.as<std::string>());
     }
   }
-  return {};
+  return std::unexpected("translation response contained no text");
 }
 
 }  // namespace detail
+
+[[nodiscard]] std::expected<std::string, std::string> parse_translation_response(
+    LlmProviderKind provider,
+    std::string_view body) {
+  auto parsed = knot::try_read<knot::value>(body);
+  if (!parsed) {
+    return std::unexpected("failed to parse translation JSON");
+  }
+  const char* pname = (provider == LlmProviderKind::anthropic) ? "anthropic" : "openai";
+  return detail::extract_llm_text(*parsed, pname);
+}
+
+[[nodiscard]] std::expected<std::string, std::string> parse_transcription_response(
+    std::string_view body) {
+  auto parsed = knot::try_read<knot::value>(body);
+  if (!parsed) {
+    return std::unexpected("failed to parse STT JSON");
+  }
+  if (const std::string err_msg = detail::extract_provider_error(*parsed); !err_msg.empty()) {
+    return std::unexpected("STT provider error: " + err_msg);
+  }
+  const knot::value& text = (*parsed)["text"];
+  if (text.is<std::string>()) {
+    return detail::clean_model_output(text.as<std::string>());
+  }
+  return std::unexpected("STT response missing text field");
+}
 
 [[nodiscard]] std::string language_name(std::string_view code) {
   const std::string key = to_lower_ascii(trim(code));
@@ -168,7 +211,8 @@ void append_u32_le(std::string& out, std::uint32_t v) {
     const LlmConfig& cfg,
     std::string_view text,
     std::string_view target_language,
-    std::stop_token stop = {}) {
+    std::stop_token stop = {},
+    double temperature_override = -1.0) {
   if (stop.stop_requested()) {
     return std::unexpected("cancelled");
   }
@@ -176,6 +220,8 @@ void append_u32_le(std::string& out, std::uint32_t v) {
   if (source.empty()) {
     return std::string{};
   }
+  const double effective_temp = std::clamp(
+      temperature_override >= 0.0 ? temperature_override : cfg.temperature, 0.0, 2.0);
   const std::string target = language_name(target_language);
   const std::string sys_prompt =
       std::format(
@@ -192,7 +238,9 @@ void append_u32_le(std::string& out, std::uint32_t v) {
 
   if (cfg.local_ai_profile == LocalAiProfile::local_server ||
       cfg.local_ai_profile == LocalAiProfile::embedded_llama) {
-    auto res = local_llm::complete_json(cfg, sys_prompt, user_prompt, stop);
+    LlmConfig local_cfg = cfg;
+    local_cfg.temperature = effective_temp;
+    auto res = local_llm::complete_json(local_cfg, sys_prompt, user_prompt, stop);
     if (!res) {
       return std::unexpected(res.error());
     }
@@ -224,7 +272,7 @@ void append_u32_le(std::string& out, std::uint32_t v) {
 
     knot::value::object body_obj;
     body_obj.emplace("model", knot::value(cfg.model.empty() ? std::string("gpt-4o-mini") : cfg.model));
-    body_obj.emplace("temperature", knot::value(std::clamp(cfg.temperature, 0.0, 2.0)));
+    body_obj.emplace("temperature", knot::value(effective_temp));
     body_obj.emplace("max_tokens", knot::value(std::clamp<std::int32_t>(cfg.max_tokens, 64, 1024)));
     body_obj.emplace("messages", knot::value(std::move(messages)));
     body_text = knot::to_json_string(knot::value(std::move(body_obj)));
@@ -246,7 +294,7 @@ void append_u32_le(std::string& out, std::uint32_t v) {
     knot::value::object body_obj;
     body_obj.emplace("model", knot::value(cfg.model.empty() ? std::string("claude-3-5-haiku-latest") : cfg.model));
     body_obj.emplace("max_tokens", knot::value(std::clamp<std::int32_t>(cfg.max_tokens, 64, 1024)));
-    body_obj.emplace("temperature", knot::value(std::clamp(cfg.temperature, 0.0, 2.0)));
+    body_obj.emplace("temperature", knot::value(effective_temp));
     body_obj.emplace("system", knot::value(sys_prompt));
     body_obj.emplace("messages", knot::value(std::move(messages)));
     body_text = knot::to_json_string(knot::value(std::move(body_obj)));
@@ -284,23 +332,14 @@ void append_u32_le(std::string& out, std::uint32_t v) {
     return std::unexpected("translation HTTP error: " + resp.error);
   }
   if (resp.status < 200 || resp.status >= 300) {
+    if (auto err_json = knot::try_read<knot::value>(resp.body)) {
+      if (const std::string detail_msg = detail::extract_provider_error(*err_json); !detail_msg.empty()) {
+        return std::unexpected(std::format("translation HTTP {}: {}", resp.status, detail_msg));
+      }
+    }
     return std::unexpected("translation returned HTTP " + std::to_string(resp.status));
   }
-  auto parsed = knot::try_read<knot::value>(resp.body);
-  if (!parsed) {
-    return std::unexpected("failed to parse translation JSON");
-  }
-  const char* pname = (cfg.provider == LlmProviderKind::anthropic) ? "anthropic" : "openai";
-  std::string content = detail::extract_llm_text(*parsed, pname);
-  if (content.empty()) {
-    // Try the error field as a human-readable message.
-    const knot::value& e = (*parsed)["error"];
-    if (e.is<std::string>() && !e.as<std::string>().empty()) {
-      return std::unexpected("translation provider error: " + e.as<std::string>());
-    }
-    return std::unexpected("translation response contained no text");
-  }
-  return detail::clean_model_output(content);
+  return parse_translation_response(cfg.provider, resp.body);
 }
 
 [[nodiscard]] std::expected<std::string, std::string> transcribe_wav(
@@ -387,21 +426,14 @@ void append_u32_le(std::string& out, std::uint32_t v) {
     return std::unexpected("STT HTTP error: " + resp.error);
   }
   if (resp.status < 200 || resp.status >= 300) {
+    if (auto err_json = knot::try_read<knot::value>(resp.body)) {
+      if (const std::string detail_msg = detail::extract_provider_error(*err_json); !detail_msg.empty()) {
+        return std::unexpected(std::format("STT HTTP {}: {}", resp.status, detail_msg));
+      }
+    }
     return std::unexpected("STT returned HTTP " + std::to_string(resp.status));
   }
-  auto parsed = knot::try_read<knot::value>(resp.body);
-  if (!parsed) {
-    return std::unexpected("failed to parse STT JSON");
-  }
-  const knot::value& text = (*parsed)["text"];
-  if (text.is<std::string>()) {
-    return detail::clean_model_output(text.as<std::string>());
-  }
-  const knot::value& err = (*parsed)["error"];
-  if (err.is<std::string>() && !err.as<std::string>().empty()) {
-    return std::unexpected("STT provider error: " + err.as<std::string>());
-  }
-  return std::unexpected("STT response missing text field");
+  return parse_transcription_response(resp.body);
 }
 
 }  // namespace pradio::translate

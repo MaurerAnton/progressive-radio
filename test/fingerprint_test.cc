@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.fingerprint;
-
 import std;
 import pradio.core;
 import pradio.dsp;
 import pradio.fingerprint;
+
+#include "tests.h"
 
 using namespace pradio;
 using namespace pradio::dsp;
@@ -81,6 +79,57 @@ PRADIO_TEST(fingerprint, novelty_repeat_persistence_and_lru) {
   (void)vault.record(make_synth_window(450.0f, 1.5f), "st-c", "Track C");
   (void)vault.record(make_synth_window(520.0f, 3.1f), "st-d", "Track D");
   EXPECT_EQ(vault.block_count(), 3u);
+}
+
+PRADIO_TEST(fingerprint, concurrent_readers_and_writer_thread_safety) {
+  FingerprintVault vault;
+  vault.set_max_blocks(16);
+  const std::vector<std::string> kws = {"commercial", "advertisement"};
+
+  std::vector<AnalysisWindow> windows;
+  for (int i = 0; i < 6; ++i) {
+    windows.push_back(make_synth_window(260.0f + static_cast<float>(i) * 75.0f,
+                                        0.8f + static_cast<float>(i) * 0.3f));
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> read_evals{0};
+  const auto snap_path = std::filesystem::temp_directory_path() / "pradio_fp_mt_test.bin";
+  std::error_code ec;
+  std::filesystem::remove(snap_path, ec);
+
+  std::vector<std::jthread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&, t]() {
+      int iter = 0;
+      while (!stop.load(std::memory_order_relaxed)) {
+        const auto& w = windows[static_cast<std::size_t>((t + iter) % windows.size())];
+        const auto res = vault.evaluate(w, "Artist - Title", kws);
+        (void)res.novelty_score;
+        (void)vault.block_count();
+        (void)vault.landmark_count();
+        read_evals.fetch_add(1, std::memory_order_relaxed);
+        ++iter;
+      }
+    });
+  }
+
+  for (int i = 0; i < 60; ++i) {
+    const auto& w = windows[static_cast<std::size_t>(i % windows.size())];
+    (void)vault.record(w, "st-" + std::to_string(i % 4), "Track " + std::to_string(i), false);
+    if (i % 15 == 0) {
+      vault.record_title("st-t", "Title " + std::to_string(i));
+      vault.set_max_blocks(12 + static_cast<std::size_t>(i % 5));
+      (void)vault.save_binary(snap_path);
+    }
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  readers.clear();
+  std::filesystem::remove(snap_path, ec);
+
+  EXPECT_GT(read_evals.load(), 0);
+  EXPECT_GT(vault.block_count(), 0u);
 }
 
 int main() { return pradio::tests::run(); }

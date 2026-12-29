@@ -474,10 +474,55 @@ void add_media_action(JNIEnv* env, jobject builder, jclass builder_class,
 
   add_media_action(env, builder, builder_class, service, sdk, "ic_media_previous",
                    "Previous", "PREV", 11);
-  add_media_action(env, builder, builder_class, service, sdk, "ic_media_pause",
-                   "Play/Pause", "TOGGLE_PLAY_PAUSE", 12);
+  add_media_action(env, builder, builder_class, service, sdk,
+                   pradio_android_is_playing() ? "ic_media_pause" : "ic_media_play",
+                   pradio_android_is_playing() ? "Pause" : "Play",
+                   "TOGGLE_PLAY_PAUSE", 12);
   add_media_action(env, builder, builder_class, service, sdk, "ic_media_next",
                    "Next", "NEXT", 13);
+
+  // Attach Notification.MediaStyle + MediaSession.Token so Android 11-15+
+  // renders the lock-screen and Quick Settings media transport panel.
+  if (jclass style_class = env->FindClass("android/app/Notification$MediaStyle");
+      style_class != nullptr && !env->ExceptionCheck()) {
+    if (jmethodID style_ctor = env->GetMethodID(style_class, "<init>", "()V")) {
+      jobject style = env->NewObject(style_class, style_ctor);
+      if (style != nullptr && !env->ExceptionCheck()) {
+        if (jobject token = pradio_android_get_media_session_token(env)) {
+          if (jmethodID set_token = env->GetMethodID(
+                  style_class, "setMediaSession",
+                  "(Landroid/media/session/MediaSession$Token;)Landroid/app/Notification$MediaStyle;")) {
+            (void)env->CallObjectMethod(style, set_token, token);
+          }
+          clear_exception(env);
+        }
+        if (sdk >= 21) {
+          if (jmethodID set_show = env->GetMethodID(
+                  style_class, "setShowActionsInCompactView",
+                  "([I)Landroid/app/Notification$MediaStyle;")) {
+            jintArray arr = env->NewIntArray(3);
+            if (arr != nullptr && !env->ExceptionCheck()) {
+              jint vals[3] = {0, 1, 2};
+              env->SetIntArrayRegion(arr, 0, 3, vals);
+              if (!env->ExceptionCheck()) {
+                (void)env->CallObjectMethod(style, set_show, arr);
+              }
+            }
+          }
+          clear_exception(env);
+        }
+        if (jmethodID set_style = env->GetMethodID(
+                builder_class, "setStyle",
+                "(Landroid/app/Notification$Style;)Landroid/app/Notification$Builder;")) {
+          (void)env->CallObjectMethod(builder, set_style, style);
+        }
+        clear_exception(env);
+      }
+    }
+    clear_exception(env);
+  } else {
+    clear_exception(env);
+  }
 
   if (jmethodID build = env->GetMethodID(
           builder_class, "build", "()Landroid/app/Notification;")) {

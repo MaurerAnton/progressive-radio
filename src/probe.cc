@@ -133,28 +133,21 @@ bool ProbeSessionState::handle_chunk(std::span<const std::uint8_t> bytes) {
   }
 
   // Playlist detection before decoding audio. Accumulate playlist text until
-  // a candidate target URL is present or the small playlist buffer is full.
+  // an actual stream URI is present or the small playlist buffer is full.
   if (!playlist_detected && total_raw_bytes <= 8192 && prefix.size() >= 16) {
     const std::string_view ct(content_type);
     const std::string_view url(final_url);
     if (stream::looks_like_playlist(ct, url, prefix)) {
       playlist_detected = true;
-      const std::string_view text(reinterpret_cast<const char*>(prefix.data()),
-                                  prefix.size());
-      const bool has_target_hint =
-          text.find("#EXTM3U") != std::string_view::npos ||
-          text.find("[playlist]") != std::string_view::npos ||
-          text.find("File1=") != std::string_view::npos ||
-          text.find("://") != std::string_view::npos ||
-          text.find("#EXT-X-") != std::string_view::npos;
-      if (has_target_hint || prefix.size() >= 2048) {
-        return false;
-      }
-      return true;
     }
   }
   if (playlist_detected) {
-    if (prefix.size() >= 2048 || total_raw_bytes >= 8192) {
+    const std::string_view text(reinterpret_cast<const char*>(prefix.data()),
+                                prefix.size());
+    const bool has_complete_target =
+        text.find("://") != std::string_view::npos &&
+        text.find('\n', text.find("://")) != std::string_view::npos;
+    if (has_complete_target || prefix.size() >= 2048 || total_raw_bytes >= 8192) {
       return false;
     }
     return true;

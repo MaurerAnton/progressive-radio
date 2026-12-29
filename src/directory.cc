@@ -519,15 +519,56 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
   const std::vector<std::string> required_tags = split_csv_lower(filter.tag);
   const std::string codec_lower = ascii_lower(trim_copy(filter.codec));
 
-  std::vector<Station> matched;
-  matched.reserve(std::min<std::size_t>(catalog.size(), static_cast<std::size_t>(std::clamp<std::int32_t>(filter.limit, 1, 1000)) * 4u));
-  for (const auto& st : catalog) {
+  auto ascii_icompare = [](std::string_view a, std::string_view b) noexcept -> int {
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      unsigned char ca = static_cast<unsigned char>(a[i]);
+      unsigned char cb = static_cast<unsigned char>(b[i]);
+      if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+      if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+    if (a.size() != b.size()) return (a.size() < b.size()) ? -1 : 1;
+    return 0;
+  };
+  auto ascii_iequals = [&](std::string_view a, std::string_view b_lower) noexcept -> bool {
+    if (a.size() != b_lower.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+      unsigned char ca = static_cast<unsigned char>(a[i]);
+      if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+      if (ca != static_cast<unsigned char>(b_lower[i])) return false;
+    }
+    return true;
+  };
+  auto ascii_icontains = [](std::string_view haystack, std::string_view needle_lower) noexcept -> bool {
+    if (needle_lower.empty()) return true;
+    if (haystack.size() < needle_lower.size()) return false;
+    const std::size_t last = haystack.size() - needle_lower.size();
+    for (std::size_t i = 0; i <= last; ++i) {
+      bool ok = true;
+      for (std::size_t j = 0; j < needle_lower.size(); ++j) {
+        unsigned char c = static_cast<unsigned char>(haystack[i + j]);
+        if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+        if (c != static_cast<unsigned char>(needle_lower[j])) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+    return false;
+  };
+
+  std::vector<std::size_t> matched_idx;
+  matched_idx.reserve(std::min<std::size_t>(catalog.size(), 4096u));
+  for (std::size_t idx = 0; idx < catalog.size(); ++idx) {
+    const Station& st = catalog[idx];
     if (!cc_lower.empty()) {
-      if (ascii_lower(st.country_code) != cc_lower) {
+      if (!ascii_iequals(st.country_code, cc_lower)) {
         continue;
       }
     } else if (!country_lower.empty()) {
-      if (ascii_lower(st.country) != country_lower) {
+      if (!ascii_iequals(st.country, country_lower)) {
         continue;
       }
     }
@@ -542,7 +583,7 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
       for (const auto& req_tag : required_tags) {
         bool has_tag = false;
         for (const auto& t : st.tags) {
-          if (ascii_lower(t) == req_tag) {
+          if (ascii_iequals(t, req_tag)) {
             has_tag = true;
             break;
           }
@@ -557,7 +598,7 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
       }
     }
     if (!codec_lower.empty()) {
-      if (ascii_lower(st.codec) != codec_lower) {
+      if (!ascii_iequals(st.codec, codec_lower)) {
         continue;
       }
     }
@@ -568,25 +609,24 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
       continue;
     }
     if (filter.https_only) {
-      if (ascii_lower(st.stream_url.substr(0, 8)) != "https://") {
+      if (st.stream_url.size() < 8 || !ascii_iequals(std::string_view(st.stream_url).substr(0, 8), "https://")) {
         continue;
       }
     }
     if (!query_tokens.empty()) {
-      const std::string name_lower = ascii_lower(st.name);
       bool all_found = true;
       for (const auto& tok : query_tokens) {
         bool tag_match = false;
         for (const auto& tag : st.tags) {
-          if (ascii_lower(tag).find(tok) != std::string::npos) {
+          if (ascii_icontains(tag, tok)) {
             tag_match = true;
             break;
           }
         }
-        if (name_lower.find(tok) == std::string::npos &&
-            ascii_lower(st.country).find(tok) == std::string::npos &&
-            ascii_lower(st.language).find(tok) == std::string::npos &&
-            ascii_lower(st.codec).find(tok) == std::string::npos && !tag_match) {
+        if (!ascii_icontains(st.name, tok) &&
+            !ascii_icontains(st.country, tok) &&
+            !ascii_icontains(st.language, tok) &&
+            !ascii_icontains(st.codec, tok) && !tag_match) {
           all_found = false;
           break;
         }
@@ -595,101 +635,111 @@ std::vector<Station> filter_catalog_local(const std::vector<Station>& catalog,
         continue;
       }
     }
-    matched.push_back(st);
+    matched_idx.push_back(idx);
   }
+
+  const std::size_t off = static_cast<std::size_t>(std::max<std::int32_t>(0, filter.offset));
+  const std::size_t lim = static_cast<std::size_t>(std::clamp<std::int32_t>(filter.limit, 1, 1000));
+  if (off >= matched_idx.size()) {
+    return {};
+  }
+  const std::size_t end = std::min(matched_idx.size(), off + lim);
+
+  auto sort_top = [&](auto&& cmp_station) {
+    auto cmp_idx = [&](std::size_t ia, std::size_t ib) {
+      return cmp_station(catalog[ia], catalog[ib]);
+    };
+    if (end < matched_idx.size()) {
+      std::partial_sort(matched_idx.begin(),
+                        matched_idx.begin() + static_cast<std::ptrdiff_t>(end),
+                        matched_idx.end(),
+                        cmp_idx);
+    } else {
+      std::sort(matched_idx.begin(), matched_idx.end(), cmp_idx);
+    }
+  };
 
   const std::string order_lower = ascii_lower(trim_copy(filter.order));
   if (order_lower == "name") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
-      const int cmp = ascii_lower(a.name).compare(ascii_lower(b.name));
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_icompare(a.name, b.name);
       return reverse ? cmp > 0 : cmp < 0;
     });
   } else if (order_lower == "bitrate") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
       if (a.bitrate != b.bitrate) {
         return reverse ? a.bitrate > b.bitrate : a.bitrate < b.bitrate;
       }
       if (a.votes != b.votes) {
         return a.votes > b.votes;
       }
-      return ascii_lower(a.name) < ascii_lower(b.name);
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else if (order_lower == "clickcount") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
       if (a.click_count != b.click_count) {
         return reverse ? a.click_count > b.click_count : a.click_count < b.click_count;
       }
       if (a.votes != b.votes) {
         return a.votes > b.votes;
       }
-      return ascii_lower(a.name) < ascii_lower(b.name);
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else if (order_lower == "country") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
-      const int cmp = ascii_lower(a.country).compare(ascii_lower(b.country));
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_icompare(a.country, b.country);
       if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
       if (a.votes != b.votes) return a.votes > b.votes;
-      return ascii_lower(a.name) < ascii_lower(b.name);
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else if (order_lower == "language") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
-      const int cmp = ascii_lower(a.language).compare(ascii_lower(b.language));
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_icompare(a.language, b.language);
       if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
       if (a.votes != b.votes) return a.votes > b.votes;
-      return ascii_lower(a.name) < ascii_lower(b.name);
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else if (order_lower == "codec") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
-      const int cmp = ascii_lower(a.codec).compare(ascii_lower(b.codec));
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
+      const int cmp = ascii_icompare(a.codec, b.codec);
       if (cmp != 0) return reverse ? cmp > 0 : cmp < 0;
       if (a.bitrate != b.bitrate) return a.bitrate > b.bitrate;
-      return ascii_lower(a.name) < ascii_lower(b.name);
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else if (order_lower == "random") {
     // Deterministic pseudo-random order so paging over the local catalog is
     // stable while still giving a varied discovery feed.
-    std::ranges::sort(matched, [](const Station& a, const Station& b) {
-      auto hash_of = [](const std::string& value) {
+    sort_top([&](const Station& a, const Station& b) {
+      auto hash_of = [](std::string_view id, std::string_view name) noexcept {
         std::uint64_t h = 14695981039346656037ULL;
-        for (const unsigned char c : value) {
+        for (const unsigned char c : id) {
+          h ^= c;
+          h *= 1099511628211ULL;
+        }
+        for (const unsigned char c : name) {
           h ^= c;
           h *= 1099511628211ULL;
         }
         return h;
       };
-      const std::uint64_t ha = hash_of(a.id + a.name);
-      const std::uint64_t hb = hash_of(b.id + b.name);
+      const std::uint64_t ha = hash_of(a.id, a.name);
+      const std::uint64_t hb = hash_of(b.id, b.name);
       if (ha != hb) return ha < hb;
-      return ascii_lower(a.name) < ascii_lower(b.name);
-    });
-  } else if (order_lower == "votes") {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
-      if (a.votes != b.votes) {
-        return reverse ? a.votes > b.votes : a.votes < b.votes;
-      }
-      const int cmp = ascii_lower(a.name).compare(ascii_lower(b.name));
-      return cmp < 0;
+      return ascii_icompare(a.name, b.name) < 0;
     });
   } else {
-    std::ranges::sort(matched, [reverse = filter.reverse](const Station& a, const Station& b) {
+    sort_top([&, reverse = filter.reverse](const Station& a, const Station& b) {
       if (a.votes != b.votes) {
         return reverse ? a.votes > b.votes : a.votes < b.votes;
       }
-      const int cmp = ascii_lower(a.name).compare(ascii_lower(b.name));
-      return cmp < 0;
+      return ascii_icompare(a.name, b.name) < 0;
     });
   }
 
-  const std::size_t off = static_cast<std::size_t>(std::max<std::int32_t>(0, filter.offset));
-  const std::size_t lim = static_cast<std::size_t>(std::clamp<std::int32_t>(filter.limit, 1, 1000));
-  if (off >= matched.size()) {
-    return {};
-  }
-  const std::size_t end = std::min(matched.size(), off + lim);
   std::vector<Station> slice;
   slice.reserve(end - off);
   for (std::size_t i = off; i < end; ++i) {
-    slice.push_back(std::move(matched[i]));
+    slice.push_back(catalog[matched_idx[i]]);
   }
   return slice;
 }

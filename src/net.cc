@@ -767,7 +767,8 @@ std::optional<ParsedHead> parse_response_head(std::string_view head) {
   return out;
 }
 
-std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, bool is_redirect, std::string_view method) {
+std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, bool is_redirect,
+                               std::string_view method, bool cross_origin_redirect = false) {
   std::string out;
   out.reserve(512 + req.body.size());
   out += method;
@@ -785,6 +786,11 @@ std::string build_http_request(const HttpRequest& req, const ParsedUrl& url, boo
   for (const auto& [k, v] : req.headers) {
     const std::string lk = to_lower_ascii(k);
     if (is_redirect && (lk == "host" || lk == "content-length" || lk == "transfer-encoding")) {
+      continue;
+    }
+    if (cross_origin_redirect &&
+        (lk == "authorization" || lk == "cookie" ||
+         lk == "proxy-authorization" || lk == "x-api-key")) {
       continue;
     }
     if (lk == "host") {
@@ -956,10 +962,13 @@ struct OpenedResponse {
 
 std::expected<OpenedResponse, std::string> open_with_redirects(const HttpRequest& req, bool streaming,
                                                                std::stop_token stop) {
+  (void)streaming;
   std::string current_url = req.url;
   std::string current_method = req.method.empty() ? "GET" : req.method;
   HttpRequest current_req = req;
   bool is_redirect = false;
+  bool cross_origin = false;
+  const ParsedUrl initial_parsed = parse_url(req.url);
 
   for (std::int32_t redirects = 0;; ++redirects) {
     if (stop.stop_requested()) {
@@ -982,7 +991,8 @@ std::expected<OpenedResponse, std::string> open_with_redirects(const HttpRequest
     out.final_url = current_url;
     out.method = current_method;
 
-    const std::string wire = build_http_request(attempt, parsed, is_redirect, current_method);
+    const std::string wire =
+        build_http_request(attempt, parsed, is_redirect, current_method, cross_origin);
     if (!out.conn.write_all(wire, attempt.connect_timeout_ms, stop, err)) {
       return std::unexpected(std::move(err));
     }
@@ -1005,7 +1015,15 @@ std::expected<OpenedResponse, std::string> open_with_redirects(const HttpRequest
       if (redirects >= std::max(0, req.max_redirects)) {
         return std::unexpected("too many HTTP redirects");
       }
-      current_url = playlist::resolve_url(current_url, loc_it->second);
+      const std::string next_url = playlist::resolve_url(current_url, loc_it->second);
+      const ParsedUrl next_parsed = parse_url(next_url);
+      if (!next_parsed.valid ||
+          to_lower_ascii(next_parsed.scheme) != to_lower_ascii(initial_parsed.scheme) ||
+          to_lower_ascii(next_parsed.host) != to_lower_ascii(initial_parsed.host) ||
+          next_parsed.port != initial_parsed.port) {
+        cross_origin = true;
+      }
+      current_url = next_url;
       if (out.head.status == 303 ||
           ((out.head.status == 301 || out.head.status == 302) && current_method != "GET" && current_method != "HEAD")) {
         current_method = "GET";
@@ -1136,6 +1154,8 @@ HttpResponse request(const HttpRequest& req, std::stop_token stop) {
       if (!reader.error.empty()) {
         res.error = reader.error;
         res.cancelled = stop.stop_requested() || (res.error == "cancelled");
+      } else if (content_length && res.body.size() < *content_length) {
+        res.error = "unexpected EOF (truncated response body)";
       }
       break;
     }
@@ -1271,9 +1291,11 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
   }
 }
 
-std::string format_http_request_for_test(const HttpRequest& req, const ParsedUrl& url, bool is_redirect = false) {
+std::string format_http_request_for_test(const HttpRequest& req, const ParsedUrl& url,
+                                         bool is_redirect = false,
+                                         bool cross_origin_redirect = false) {
   const std::string_view method = req.method.empty() ? std::string_view{"GET"} : std::string_view{req.method};
-  return detail::build_http_request(req, url, is_redirect, method);
+  return detail::build_http_request(req, url, is_redirect, method, cross_origin_redirect);
 }
 
 }  // namespace pradio::net

@@ -114,7 +114,7 @@ struct ViewState {
   std::string stream_translation;
   std::string translation_status;
   bool translation_in_flight = false;
-  std::string app_version = "0.6.0";
+  std::string app_version = "0.7.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };
@@ -485,16 +485,19 @@ public:
   ToggleSwitch(app::RequestQueue* queue,
                app::Request action,
                bool on,
-               const theme::Paints& p)
-      : queue_(queue), action_(std::move(action)), on_(on), paints_(p) {
+               const theme::Paints& p,
+               bool interactive = true)
+      : queue_(queue), action_(std::move(action)), on_(on), interactive_(interactive), paints_(p) {
     skiff::scene::Spec spec;
     spec.width = 46.0f;
     spec.height = 26.0f;
     this->apply(spec);
-    fState.setCursor(skiff::scene::cursor::hand{});
+    if (interactive_) {
+      fState.setCursor(skiff::scene::cursor::hand{});
+    }
   }
 
-  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool acceptsInput() const { return interactive_; }
 
   void drawSelf(skia::SkCanvas* canvas, float alpha) {
     if (canvas == nullptr) return;
@@ -520,7 +523,7 @@ public:
   }
 
   [[nodiscard]] bool onClick(float x, float y) {
-    if (!fState.fBounds.contains(x, y)) return false;
+    if (!interactive_ || !fState.fBounds.contains(x, y)) return false;
     if (queue_ != nullptr) queue_->push(action_);
     return true;
   }
@@ -529,6 +532,7 @@ private:
   app::RequestQueue* queue_ = nullptr;
   app::Request action_;
   bool on_ = false;
+  bool interactive_ = true;
   theme::Paints paints_;
 };
 
@@ -539,8 +543,12 @@ public:
             app::Request action,
             bool on,
             const theme::Paints& p)
-      : label_(label, metrics::kFontLabel, p.text_primary, true, false),
-        toggle_(queue, std::move(action), on, p) {
+      : queue_(queue),
+        action_(action),
+        label_str_(label),
+        on_(on),
+        label_(label, metrics::kFontLabel, p.text_primary, true, false),
+        toggle_(queue, std::move(action), on, p, false) {
     this->setHorizontal();
     this->setGap(12.0f);
     this->fStack.wrap = false;
@@ -561,7 +569,27 @@ public:
     spec.height = 44.0f;
     spec.autoSize = skiff::scene::axes::kNone;
     spec.padding = {0.0f, 6.0f, 0.0f, 6.0f};
+    spec.cornerRadius = 10.0f;
+    spec.hoverBackground = p.button_hover;
     this->apply(spec);
+    fState.setCursor(skiff::scene::cursor::hand{});
+  }
+
+  [[nodiscard]] bool acceptsInput() const { return true; }
+  [[nodiscard]] bool hoverChangesAppearance() const { return true; }
+
+  [[nodiscard]] skiff::scene::Semantics semantics() const {
+    return skiff::scene::Semantics{
+        .fRole = skiff::scene::semantic_role::button{},
+        .fLabel = label_str_,
+        .fValue = on_ ? "On" : "Off",
+    };
+  }
+
+  [[nodiscard]] bool onClick(float x, float y) {
+    if (!fState.fBounds.contains(x, y)) return false;
+    if (queue_ != nullptr) queue_->push(action_);
+    return true;
   }
 
   void forEachChild(auto&& f) {
@@ -576,6 +604,10 @@ private:
       if (item) f(*item);
     }
   };
+  app::RequestQueue* queue_ = nullptr;
+  app::Request action_;
+  std::string label_str_;
+  bool on_ = false;
   TextLabel label_;
   LabelCol label_col_;
   ToggleSwitch toggle_;
@@ -878,6 +910,15 @@ public:
                   std::nullopt,
                   36.0f,
                   14.0f),
+        prev_btn_(queue,
+                  app::req::PrevStation{},
+                  "Prev",
+                  v.paints.button_bg,
+                  v.paints.button_hover,
+                  v.paints.text_primary,
+                  icons::previous(),
+                  36.0f,
+                  18.0f),
         toggle_btn_(queue,
                     is_active_state(v.playback_state)
                         ? app::Request{app::req::StopPlayback{}}
@@ -893,17 +934,26 @@ public:
                     is_active_state(v.playback_state) ? icons::stop() : icons::play(),
                     36.0f,
                     18.0f),
+        next_station_btn_(queue,
+                          app::req::NextStation{},
+                          "Next",
+                          v.paints.button_bg,
+                          v.paints.button_hover,
+                          v.paints.text_primary,
+                          icons::next_unique(),
+                          36.0f,
+                          18.0f),
         next_btn_(queue,
                   app::req::SwitchToNextUnique{},
                   "Unique",
                   v.paints.button_bg,
                   v.paints.button_hover,
                   v.paints.text_primary,
-                  icons::next_unique(),
+                  icons::sparkles(),
                   36.0f,
                   18.0f) {
     this->setHorizontal();
-    this->setGap(10.0f);
+    this->setGap(8.0f);
     fStack.crossAlign = skiff::scene::align::kMiddle;
     skiff::scene::Spec spec;
     spec.fillX = true;
@@ -917,7 +967,9 @@ public:
   void forEachChild(auto&& f) {
     f(title_col_);
     f(open_btn_);
+    f(prev_btn_);
     f(toggle_btn_);
+    f(next_station_btn_);
     f(next_btn_);
   }
 
@@ -941,7 +993,9 @@ private:
   };
   TitleCol title_col_;
   ActionPill open_btn_;
+  ActionPill prev_btn_;
   ActionPill toggle_btn_;
+  ActionPill next_station_btn_;
   ActionPill next_btn_;
 };
 

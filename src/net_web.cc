@@ -308,8 +308,17 @@ struct FetchTransfer {
     }
     self->status = (f->status > 0 && f->status <= 599) ? static_cast<int>(f->status) : 0;
     self->collect_headers(f);
+    if (self->on_headers && !self->headers_called && self->status > 0) {
+      self->headers_called = true;
+      StreamHeaders sh{.status = self->status,
+                       .final_url = self->final_url,
+                       .headers_lower = self->headers_lower};
+      self->on_headers(sh, self->user);
+    }
     if (self->error.empty()) {
-      self->error = "browser fetch failed (network, TLS, or CORS policy)";
+      self->error = self->status > 0
+                        ? ("HTTP " + std::to_string(self->status))
+                        : "browser fetch failed (network, TLS, or CORS policy)";
     }
   }
 };
@@ -326,31 +335,27 @@ HttpResponse request(const HttpRequest& req, std::stop_token stop) {
     return res;
   }
 
+  const bool on_pthread = !emscripten_is_main_runtime_thread();
+  if (!on_pthread) {
+    res.error = "synchronous browser fetch requires a worker pthread";
+    return res;
+  }
+
   FetchTransfer transfer;
   transfer.final_url = req.url;
 
+  // Omit browser-forbidden headers (User-Agent, Connection, Host) and
+  // non-safelisted stream headers to avoid triggering unnecessary CORS blocks.
   std::vector<std::string> header_storage;
-  header_storage.reserve(req.headers.size() * 2 + 4);
-  bool has_ua = false;
-  bool has_conn = false;
+  header_storage.reserve(req.headers.size() * 2);
   for (const auto& [k, v] : req.headers) {
     const std::string lk = to_lower_ascii(k);
-    if (lk == "user-agent") {
-      has_ua = true;
-    }
-    if (lk == "connection") {
-      has_conn = true;
+    if (lk == "user-agent" || lk == "connection" || lk == "host" ||
+        lk == "content-length" || lk == "icy-metadata") {
+      continue;
     }
     header_storage.push_back(k);
     header_storage.push_back(v);
-  }
-  if (!has_ua) {
-    header_storage.emplace_back("User-Agent");
-    header_storage.emplace_back(kDefaultUserAgent);
-  }
-  if (!has_conn) {
-    header_storage.emplace_back("Connection");
-    header_storage.emplace_back("close");
   }
   std::vector<const char*> flat_headers;
   flat_headers.reserve(header_storage.size() + 1);
@@ -366,9 +371,7 @@ HttpResponse request(const HttpRequest& req, std::stop_token stop) {
   const std::string method = req.method.empty() ? "GET" : req.method;
   std::ranges::copy(method, attr.requestMethod);
   attr.requestMethod[std::min<std::size_t>(method.size(), sizeof(attr.requestMethod) - 1)] = '\0';
-  const bool on_pthread = !emscripten_is_main_runtime_thread();
-  attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY |
-                    (on_pthread ? EMSCRIPTEN_FETCH_SYNCHRONOUS : 0);
+  attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_SYNCHRONOUS;
   attr.requestHeaders = flat_headers.data();
   if (!body_copy.empty()) {
     attr.requestData = body_copy.data();
@@ -405,6 +408,11 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
     return std::unexpected("cancelled");
   }
 
+  const bool on_pthread = !emscripten_is_main_runtime_thread();
+  if (!on_pthread) {
+    return std::unexpected("synchronous browser stream_get requires a worker pthread");
+  }
+
   FetchTransfer transfer;
   transfer.final_url = req.url;
   transfer.on_headers = on_headers;
@@ -412,33 +420,15 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
   transfer.user = user;
 
   std::vector<std::string> header_storage;
-  header_storage.reserve(req.headers.size() * 2 + 4);
-  bool has_ua = false;
-  bool has_conn = false;
-  bool has_icy = false;
+  header_storage.reserve(req.headers.size() * 2);
   for (const auto& [k, v] : req.headers) {
     const std::string lk = to_lower_ascii(k);
-    if (lk == "user-agent") {
-      has_ua = true;
-    } else if (lk == "connection") {
-      has_conn = true;
-    } else if (lk == "icy-metadata") {
-      has_icy = true;
+    if (lk == "user-agent" || lk == "connection" || lk == "host" ||
+        lk == "content-length" || lk == "icy-metadata") {
+      continue;
     }
     header_storage.push_back(k);
     header_storage.push_back(v);
-  }
-  if (!has_ua) {
-    header_storage.emplace_back("User-Agent");
-    header_storage.emplace_back(kDefaultUserAgent);
-  }
-  if (!has_conn) {
-    header_storage.emplace_back("Connection");
-    header_storage.emplace_back("close");
-  }
-  if (!has_icy) {
-    header_storage.emplace_back("Icy-MetaData");
-    header_storage.emplace_back("1");
   }
   std::vector<const char*> flat_headers;
   flat_headers.reserve(header_storage.size() + 1);
@@ -452,9 +442,8 @@ std::expected<void, std::string> stream_get(const HttpRequest& req, HeaderCallba
   const std::string method = req.method.empty() ? "GET" : req.method;
   std::ranges::copy(method, attr.requestMethod);
   attr.requestMethod[std::min<std::size_t>(method.size(), sizeof(attr.requestMethod) - 1)] = '\0';
-  const bool on_pthread = !emscripten_is_main_runtime_thread();
   attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_STREAM_DATA |
-                    (on_pthread ? EMSCRIPTEN_FETCH_SYNCHRONOUS : 0);
+                    EMSCRIPTEN_FETCH_SYNCHRONOUS;
   attr.requestHeaders = flat_headers.data();
   attr.timeoutMSecs = static_cast<unsigned long>(
       std::clamp<std::int32_t>(std::max<std::int32_t>(req.read_timeout_ms, 15000), 1000, 2147483647));

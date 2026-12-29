@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.theme;
-
 import std;
 import pradio.core;
 import pradio.theme.palette;
 import pradio.theme;
+
+#include "tests.h"
 
 using namespace pradio;
 using namespace pradio::theme;

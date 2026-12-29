@@ -230,7 +230,8 @@ private:
                      a.buffer_ms == ms);
         }
         begin_group("Recording Max Duration");
-        constexpr std::array<std::pair<std::int32_t, std::string_view>, 8> kRecDurations = {{
+        constexpr std::array<std::pair<std::int32_t, std::string_view>, 9> kRecDurations = {{
+            {0, "Unlimited"},
             {30, "30 sec"},
             {60, "1 min"},
             {180, "3 min"},
@@ -669,14 +670,18 @@ private:
                            v.settings.audio_id.sample_seconds,
                            v.settings.audio_id.api_key.empty() ? "(not set)" : "(configured)");
       case 4:
-        return std::format("Announcer: {} | Backend={} | Station={} | Track={} | Duck={}% | Quiet={}-{}",
-                           v.settings.tts.enabled ? "Enabled" : "Disabled",
-                           to_string(v.settings.tts.backend),
-                           v.settings.tts.announce_station ? "Yes" : "No",
-                           v.settings.tts.announce_track ? "Yes" : "No",
-                           static_cast<int>(std::lround(v.settings.tts.duck_ratio * 100.0)),
-                           v.settings.tts.quiet_start,
-                           v.settings.tts.quiet_end);
+        return std::format(
+            "Announcer: {} | Backend={} | Station={} | Track={} | Duck={}% | Quiet={}-{} | Remote={}/{} ({})",
+            v.settings.tts.enabled ? "Enabled" : "Disabled",
+            to_string(v.settings.tts.backend),
+            v.settings.tts.announce_station ? "Yes" : "No",
+            v.settings.tts.announce_track ? "Yes" : "No",
+            static_cast<int>(std::lround(v.settings.tts.duck_ratio * 100.0)),
+            v.settings.tts.quiet_start,
+            v.settings.tts.quiet_end,
+            v.settings.tts.remote_model,
+            v.settings.tts.remote_voice,
+            v.settings.tts.remote_api_key.empty() ? "no key" : "key set");
       case 5:
         return std::format("Appearance: {} | Seed={} | Style={} | Scale={}%",
                            to_string(v.settings.appearance.theme_mode),

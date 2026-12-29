@@ -128,6 +128,15 @@ public:
                        false,
                        false),
         novelty_bar_(v.acoustic.novelty_score, v.paints.card_elevated, uniqueness_badge_colour(v), 10.0f),
+        prev_btn_(queue,
+                  app::req::PrevStation{},
+                  "Prev",
+                  v.paints.button_bg,
+                  v.paints.button_hover,
+                  v.paints.text_primary,
+                  icons::previous(),
+                  48.0f,
+                  24.0f),
         play_stop_btn_(queue,
                        playback_is_active(v.playback_state)
                            ? app::Request{app::req::StopPlayback{}}
@@ -147,13 +156,31 @@ public:
                        playback_is_active(v.playback_state) ? icons::stop() : icons::play(),
                        48.0f,
                        24.0f),
+        next_btn_(queue,
+                  app::req::NextStation{},
+                  "Next",
+                  v.paints.button_bg,
+                  v.paints.button_hover,
+                  v.paints.text_primary,
+                  icons::next_unique(),
+                  48.0f,
+                  24.0f),
+        shuffle_btn_(queue,
+                     app::req::ShuffleStation{},
+                     "Shuffle",
+                     v.paints.button_bg,
+                     v.paints.button_hover,
+                     v.paints.text_primary,
+                     icons::shuffle(),
+                     48.0f,
+                     24.0f),
         next_unique_btn_(queue,
                          app::req::SwitchToNextUnique{},
                          "Next Unique",
                          v.paints.button_bg,
                          v.paints.button_hover,
                          v.paints.text_primary,
-                         icons::next_unique(),
+                         icons::sparkles(),
                          48.0f,
                          24.0f),
         mute_btn_(queue,
@@ -224,11 +251,16 @@ public:
                     icons::timer(),
                     40.0f,
                     16.0f),
+        recording_note_(v.recording_status,
+                        metrics::kFontCaption,
+                        v.recording_active ? v.paints.danger : v.paints.text_secondary,
+                        v.recording_active,
+                        false),
         translation_note_(build_translation_note(v),
                           metrics::kFontCaption,
                           v.translation_in_flight ? v.paints.accent : v.paints.text_secondary,
                           false,
-                          true),
+                          false),
         audio_id_note_(build_audio_id_note(v),
                        metrics::kFontCaption,
                        v.last_audio_id && v.last_audio_id->matched ? v.paints.unique_badge
@@ -351,7 +383,8 @@ public:
                          36.0f,
                          14.0f),
         sleep_custom_btn_(queue,
-                          app::req::ToggleCustomSleepForm{.show = true},
+                          app::req::ToggleCustomSleepForm{
+                              .show = !(v.show_custom_sleep_dialog || v.show_custom_sleep_form)},
                           "Custom...",
                           (v.show_custom_sleep_dialog || v.show_custom_sleep_form) ? v.paints.accent
                                                                                     : v.paints.button_bg,
@@ -453,7 +486,8 @@ public:
     util_card_.apply(util_spec);
 
     chips_row_.items = {&codec_chip_, &unique_chip_};
-    transport_row_.items = {&play_stop_btn_, &next_unique_btn_, &mute_btn_};
+    transport_row_.items = {&prev_btn_, &play_stop_btn_, &next_btn_, &shuffle_btn_,
+                            &next_unique_btn_, &mute_btn_};
     actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_, &record_btn_};
     vol_row_.mode = &vol_mode_btn_;
     vol_row_.down = &vol_down_btn_;
@@ -469,7 +503,9 @@ public:
     hero_card_.nov_bar = &novelty_bar_;
     hero_card_.transport = &transport_row_;
     hero_card_.actions = &actions_row_;
-    hero_card_.translation_note = &translation_note_;
+    hero_card_.recording_note = v.recording_status.empty() ? nullptr : &recording_note_;
+    hero_card_.translation_note =
+        build_translation_note(v).empty() ? nullptr : &translation_note_;
     hero_card_.audio_id_note = &audio_id_note_;
     hero_card_.action_note = &action_note_;
 
@@ -528,11 +564,7 @@ private:
 
   [[nodiscard]] static std::string build_translation_note(const ViewState& v) {
     std::string out;
-    if (!v.recording_status.empty()) {
-      out += v.recording_status;
-    }
     if (!v.translated_station_name.empty()) {
-      if (!out.empty()) out += "\n";
       out += "Station: " + v.translated_station_name;
     }
     if (!v.translated_track_title.empty()) {
@@ -622,6 +654,7 @@ private:
     MeterBar* nov_bar = nullptr;
     ButtonsRow* transport = nullptr;
     ButtonsRow* actions = nullptr;
+    TextLabel* recording_note = nullptr;
     TextLabel* translation_note = nullptr;
     TextLabel* audio_id_note = nullptr;
     TextLabel* action_note = nullptr;
@@ -634,6 +667,7 @@ private:
       f(*nov_bar);
       f(*transport);
       f(*actions);
+      if (recording_note) f(*recording_note);
       if (translation_note) f(*translation_note);
       if (audio_id_note) f(*audio_id_note);
       if (action_note) f(*action_note);
@@ -673,7 +707,10 @@ private:
   SpectrumVisualizer visualizer_;
   TextLabel novelty_label_;
   MeterBar novelty_bar_;
+  ActionPill prev_btn_;
   ActionPill play_stop_btn_;
+  ActionPill next_btn_;
+  ActionPill shuffle_btn_;
   ActionPill next_unique_btn_;
   ActionPill mute_btn_;
   ActionPill mark_heard_btn_;
@@ -682,6 +719,7 @@ private:
   ActionPill identify_btn_;
   ActionPill check_btn_;
   ActionPill record_btn_;
+  TextLabel recording_note_;
   TextLabel translation_note_;
   TextLabel audio_id_note_;
   TextLabel action_note_;

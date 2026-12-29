@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <time.h>
 #include "ios_bridge.h"
 
 import std;
@@ -150,14 +151,28 @@ struct FacetsPending {
   FacetsResult res;
 };
 
-struct IosTranslationResult {
-  bool is_stream = false;
+struct IosMetadataTranslationResult {
+  std::string key;
+  std::string target_language;
+  std::string orig_station_name;
+  std::string orig_track_title;
   std::string station_name;
   std::string track_title;
+  std::string error;
+  std::uint64_t generation = 0;
+};
+
+struct IosStreamTranslationResult {
   std::string transcript;
   std::string translation;
   std::string error;
   std::uint64_t generation = 0;
+};
+
+struct IosPcmTapChunk {
+  std::vector<float> samples;
+  std::int32_t sample_rate = 48000;
+  std::int32_t channels = 2;
 };
 
 class IosBridge {
@@ -274,9 +289,13 @@ class IosBridge {
     catalog_syncing_ = false;
     facets_loading_ = false;
     finalize_last_history(now_epoch_ms());
-    if (translation_worker_.joinable()) {
-      translation_worker_.request_stop();
-      translation_worker_.join();
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.request_stop();
+      metadata_translation_worker_.join();
+    }
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+      stream_translation_worker_.join();
     }
     engine_.stop_recording();
     engine_.stop();
@@ -297,6 +316,7 @@ class IosBridge {
     const std::int64_t now_ms = now_epoch_ms();
     poll_audio_and_dsp(now_ms);
     maybe_auto_identify(now_ms);
+    tick_recording();
     tick_ios_translation(now_ms);
     poll_ios_translation_results();
     poll_async_workers(now_ms);
@@ -598,6 +618,30 @@ class IosBridge {
     start_station(st, true, now_epoch_ms());
   }
 
+  void play() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const PlaybackState state = engine_.state();
+    const bool active = (state == PlaybackState::playing ||
+                         state == PlaybackState::connecting ||
+                         state == PlaybackState::buffering);
+    if (active) {
+      return;
+    }
+    const Station* target = nullptr;
+    if (current_station_) {
+      target = find_station(current_station_->id);
+    }
+    if (target == nullptr && !library_.saved_stations.empty()) {
+      target = &library_.saved_stations.front();
+    }
+    if (target != nullptr) {
+      start_station(*target, true, now_epoch_ms());
+    } else if (current_station_) {
+      start_station(*current_station_, true, now_epoch_ms());
+    }
+  }
+
   void toggle_play_stop() {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
@@ -648,6 +692,12 @@ class IosBridge {
     (void)config::save_settings(settings_);
   }
 
+  void set_ducking(bool active) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    engine_.set_ducking(active, static_cast<float>(settings_.tts.duck_ratio));
+  }
+
   void next_unique() {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
@@ -685,33 +735,112 @@ class IosBridge {
     show_toast("Switched to " + target.name);
   }
 
+  void shuffle_station() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::int64_t now = now_epoch_ms();
+    std::vector<Station> list = stations_in_folder(settings_.uniqueness.active_folder_id);
+    if (list.size() <= 1) list = library_.saved_stations;
+    if (list.empty()) {
+      show_toast("No stations available to shuffle");
+      return;
+    }
+    if (list.size() == 1) {
+      start_station(list.front(), true, now);
+      show_toast("Playing " + list.front().name);
+      return;
+    }
+    const std::string cur_id = current_station_ ? current_station_->id : std::string{};
+    std::vector<std::size_t> candidates;
+    candidates.reserve(list.size());
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (list[i].id != cur_id) candidates.push_back(i);
+    }
+    if (candidates.empty()) candidates.push_back(0);
+    std::mt19937_64 rng(static_cast<std::uint64_t>(now) ^
+                        static_cast<std::uint64_t>(shuffle_counter_++ * 0x9e3779b97f4a7c15ULL));
+    std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
+    const Station target = list[candidates[dist(rng)]];
+    start_station(target, true, now);
+    show_toast("Shuffled to " + target.name);
+  }
+
+  [[nodiscard]] static std::string format_clock(std::int32_t sec) {
+    if (sec < 0) sec = 0;
+    return std::format("{:02d}:{:02d}", sec / 60, sec % 60);
+  }
+
+  void finish_recording_locked(bool notify) {
+    const bool was_active = recording_active_ || engine_.is_recording();
+    const std::string path = engine_.recording_path();
+    const std::string final_path = path.empty() ? recording_path_ : path;
+    if (was_active) {
+      engine_.stop_recording();
+    }
+    recording_active_ = false;
+    recording_last_elapsed_sec_ = -1;
+    if (was_active && !final_path.empty()) {
+      recording_path_ = final_path;
+      recording_status_ = "Saved recording: " + std::filesystem::path(final_path).filename().string();
+      if (notify) {
+        show_toast(recording_status_, 4500);
+      }
+    }
+  }
+
+  void tick_recording() {
+    if (!recording_active_) return;
+    if (!engine_.is_recording()) {
+      finish_recording_locked(true);
+      return;
+    }
+    const std::int32_t elapsed = engine_.recording_elapsed_sec();
+    if (elapsed != recording_last_elapsed_sec_) {
+      recording_last_elapsed_sec_ = elapsed;
+      const std::string name = std::filesystem::path(recording_path_).filename().string();
+      if (recording_limit_sec_ <= 0) {
+        recording_status_ =
+            std::format("Recording {} ({} / Unlimited)", name, format_clock(elapsed));
+      } else {
+        recording_status_ =
+            std::format("Recording {} ({}/{})", name, format_clock(elapsed),
+                        format_clock(recording_limit_sec_));
+      }
+    }
+  }
+
   void toggle_recording() {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
     const std::int64_t now = now_epoch_ms();
-    if (engine_.is_recording()) {
-      const std::string path = engine_.recording_path();
-      engine_.stop_recording();
-      recording_path_ = path;
-      recording_status_ = "Saved recording: " + std::filesystem::path(path).filename().string();
-      show_toast(recording_status_, 4500);
+    if (recording_active_ || engine_.is_recording()) {
+      finish_recording_locked(true);
       return;
     }
     const auto dir = config::app_data_dir() / "recordings";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string path = (dir / std::format("radio-{}.wav", now)).string();
-    const std::int32_t duration = std::clamp<std::int32_t>(
-        settings_.audio.record_duration_sec, 1, 3600);
+    const std::string filename = std::format("radio-{}.wav", now);
+    const std::string path = (dir / filename).string();
+    const std::int32_t raw_dur = settings_.audio.record_duration_sec;
+    const std::int32_t duration = (raw_dur <= 0) ? 0 : std::clamp<std::int32_t>(raw_dur, 1, 86400);
     if (!engine_.start_recording(path, duration)) {
+      recording_active_ = false;
       recording_status_ = "Recording failed to start";
       show_toast(recording_status_, 4000);
       return;
     }
+    recording_active_ = true;
+    recording_limit_sec_ = duration;
+    recording_last_elapsed_sec_ = 0;
     recording_path_ = path;
-    recording_status_ = std::format("Recording {} (limit {}s)",
-                                    std::filesystem::path(path).filename().string(), duration);
-    show_toast(recording_status_, 4000);
+    if (duration == 0) {
+      recording_status_ = std::format("Recording {} (Unlimited)", filename);
+      show_toast("Recording started (Unlimited)", 4000);
+    } else {
+      recording_status_ = std::format("Recording {} (limit {})", filename, format_clock(duration));
+      show_toast(std::format("Recording started (up to {})", format_clock(duration)), 4000);
+    }
   }
 
   void mark_heard() {
@@ -1063,6 +1192,7 @@ class IosBridge {
     explore_language_ = lang;
     explore_codec_ = codec_str;
     explore_bitrate_min_ = bitrate_min_val;
+    explore_votes_min_ = votes_min_val;
     explore_https_only_ = https_flag;
     explore_order_ = order_str;
     directory_offset_ = clamped_offset;
@@ -1080,6 +1210,7 @@ class IosBridge {
       f.language = lang;
       f.codec = codec_str;
       f.bitrate_min = bitrate_min_val;
+      f.votes_min = votes_min_val;
       f.https_only = https_flag;
       f.order = order_str;
       f.reverse = reverse_flag;
@@ -1122,7 +1253,7 @@ class IosBridge {
       directory_worker_.join();
     }
     directory_worker_ = std::jthread(
-        [this, q, t, c, cc, lang, codec_str, bitrate_min_val, https_flag, order_str,
+        [this, q, t, c, cc, lang, codec_str, bitrate_min_val, votes_min_val, https_flag, order_str,
          reverse_flag, page_size, clamped_offset, want_append, mirror, gen](
             std::stop_token stop) {
           directory::SearchFilter f;
@@ -1133,6 +1264,7 @@ class IosBridge {
           f.language = lang;
           f.codec = codec_str;
           f.bitrate_min = bitrate_min_val;
+          f.votes_min = votes_min_val;
           f.https_only = https_flag;
           f.order = order_str;
           f.reverse = reverse_flag;
@@ -1160,6 +1292,7 @@ class IosBridge {
     explore_language_.clear();
     explore_codec_.clear();
     explore_bitrate_min_ = 0;
+    explore_votes_min_ = 0;
     explore_https_only_ = false;
     explore_order_ = by_votes ? "votes" : "clickcount";
     directory_offset_ = 0;
@@ -1220,18 +1353,10 @@ class IosBridge {
     engine_.set_muted(settings_.audio.muted);
     last_auto_id_key_.clear();
     last_auto_id_attempt_ms_ = 0;
-    ++translation_generation_;
-    if (translation_worker_.joinable()) translation_worker_.request_stop();
-    { std::scoped_lock tlock(translation_mu_); pending_translation_.reset(); }
-    translated_station_name_.clear();
-    translated_track_title_.clear();
-    metadata_translation_status_.clear();
-    stream_transcript_.clear();
-    stream_translation_.clear();
-    translation_status_.clear();
-    translation_in_flight_ = false;
-    last_metadata_translation_key_.clear();
-    last_stream_capture_ms_ = 0;
+    cancel_ios_translations_locked();
+    if (settings_.translation.enabled && settings_.translation.translate_metadata) {
+      schedule_ios_metadata_translation(true);
+    }
     audio_id_status_ = settings_.audio_id.provider == AudioIdProviderKind::off
                            ? "Audio ID is off (configure in Settings > Audio ID)"
                            : std::format("Audio ID ready ({})",
@@ -1251,16 +1376,10 @@ class IosBridge {
     std::scoped_lock lock(mu_);
     if (!initialized_) return;
     settings_ = config::default_settings();
-    ++translation_generation_;
-    if (translation_worker_.joinable()) translation_worker_.request_stop();
-    { std::scoped_lock tlock(translation_mu_); pending_translation_.reset(); }
-    translated_station_name_.clear();
-    translated_track_title_.clear();
-    metadata_translation_status_.clear();
-    stream_transcript_.clear();
-    stream_translation_.clear();
-    translation_status_.clear();
-    translation_in_flight_ = false;
+    finish_recording_locked(true);
+    sleep_deadline_ms_ = 0;
+    sleep_remaining_sec_ = 0;
+    cancel_ios_translations_locked();
     engine_.set_buffer_ms(settings_.audio.buffer_ms);
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
@@ -1545,6 +1664,80 @@ class IosBridge {
     return !trim(l.api_key).empty();
   }
 
+  [[nodiscard]] bool can_auto_announce_locked(std::int64_t now_ms, bool is_station_change) {
+    if (!settings_.tts.enabled || settings_.tts.backend == TtsBackendKind::off) {
+      return false;
+    }
+    if (settings_.tts.quiet_hours_enabled) {
+      const std::time_t now_t = std::time(nullptr);
+      struct tm local_tm{};
+      if (::localtime_r(&now_t, &local_tm) != nullptr) {
+        if (tts::is_in_quiet_hours(settings_.tts.quiet_start, settings_.tts.quiet_end,
+                                   local_tm.tm_hour, local_tm.tm_min)) {
+          return false;
+        }
+      }
+    }
+    if (is_station_change) {
+      if (last_tts_station_ms_ > 0 &&
+          (now_ms - last_tts_station_ms_) < settings_.tts.debounce_ms) {
+        return false;
+      }
+      last_tts_station_ms_ = now_ms;
+      return true;
+    }
+    if (last_tts_track_ms_ > 0 &&
+        (now_ms - last_tts_track_ms_) < settings_.tts.min_gap_ms) {
+      return false;
+    }
+    last_tts_track_ms_ = now_ms;
+    return true;
+  }
+
+  [[nodiscard]] std::string lookup_metadata_cache(std::string_view text,
+                                                  std::string_view lang) const {
+    if (text.empty()) return {};
+    const std::string key = std::string(lang) + "|" + std::string(text);
+    auto it = metadata_translation_cache_.find(key);
+    return it == metadata_translation_cache_.end() ? std::string{} : it->second;
+  }
+
+  void store_metadata_cache(std::string_view text, std::string_view lang,
+                            std::string_view translated) {
+    if (text.empty() || translated.empty()) return;
+    const std::string key = std::string(lang) + "|" + std::string(text);
+    metadata_translation_cache_[key] = std::string(translated);
+    if (metadata_translation_cache_.size() > 512) {
+      metadata_translation_cache_.erase(metadata_translation_cache_.begin());
+    }
+  }
+
+  void cancel_ios_translations_locked() {
+    ++metadata_translation_generation_;
+    ++stream_translation_generation_;
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.request_stop();
+    }
+    if (stream_translation_worker_.joinable()) {
+      stream_translation_worker_.request_stop();
+    }
+    {
+      std::scoped_lock tlock(translation_mu_);
+      pending_metadata_translation_.reset();
+      pending_stream_translation_.reset();
+    }
+    translated_station_name_.clear();
+    translated_track_title_.clear();
+    metadata_translation_status_.clear();
+    stream_transcript_.clear();
+    stream_translation_.clear();
+    translation_status_.clear();
+    translation_in_flight_ = false;
+    last_metadata_translation_key_.clear();
+    pending_metadata_key_.clear();
+    last_stream_capture_ms_ = 0;
+  }
+
   void schedule_ios_metadata_translation(bool force) {
     const auto& tcfg = settings_.translation;
     if (!tcfg.enabled || !tcfg.translate_metadata) {
@@ -1552,6 +1745,7 @@ class IosBridge {
       translated_track_title_.clear();
       metadata_translation_status_.clear();
       last_metadata_translation_key_.clear();
+      pending_metadata_key_.clear();
       return;
     }
     if (!current_station_) {
@@ -1563,66 +1757,100 @@ class IosBridge {
       metadata_translation_status_ = "Translation: configure LLM API or local server";
       return;
     }
+    const std::string station_name = current_station_->name;
+    const std::string track_title = current_track_.raw_title;
+    if (station_name.empty() && track_title.empty()) return;
     const std::string key = tcfg.target_language + "|" + current_station_->id + "|" +
-                            current_station_->name + "|" + current_track_.raw_title;
+                            station_name + "|" + track_title;
     if (!force && key == last_metadata_translation_key_) return;
     last_metadata_translation_key_ = key;
-    if (translation_worker_running_.load(std::memory_order_acquire)) {
+    if (metadata_worker_running_.load(std::memory_order_acquire)) {
       pending_metadata_key_ = key;
       return;
     }
-    if (translation_worker_.joinable()) translation_worker_.join();
+    if (metadata_translation_worker_.joinable()) metadata_translation_worker_.join();
+
+    const std::string cached_station = lookup_metadata_cache(station_name, tcfg.target_language);
+    const std::string cached_track = lookup_metadata_cache(track_title, tcfg.target_language);
+    if ((station_name.empty() || !cached_station.empty()) &&
+        (track_title.empty() || !cached_track.empty())) {
+      translated_station_name_ = station_name.empty() ? std::string{} : cached_station;
+      translated_track_title_ = track_title.empty() ? std::string{} : cached_track;
+      metadata_translation_status_ = "Metadata translated";
+      return;
+    }
+
     const LlmConfig cfg = settings_.llm;
     const std::string lang = tcfg.target_language;
-    const std::string station_name = current_station_->name;
-    const std::string track_title = current_track_.raw_title;
-    const std::uint64_t gen = ++translation_generation_;
-    translation_worker_running_.store(true, std::memory_order_release);
+    const double temp = tcfg.temperature;
+    const std::uint64_t gen = ++metadata_translation_generation_;
+    metadata_worker_running_.store(true, std::memory_order_release);
     metadata_translation_status_ = "Translating metadata...";
-    translation_worker_ = std::jthread([this, cfg, lang, station_name, track_title, gen](
-                                           std::stop_token stop) {
-      IosTranslationResult res;
-      res.is_stream = false;
-      res.generation = gen;
-      if (!station_name.empty() && !stop.stop_requested()) {
-        auto tr = translate::translate_text(cfg, station_name, lang, stop);
-        if (tr) res.station_name = *tr;
-        else if (!stop.stop_requested()) res.error = tr.error();
-      }
-      if (!track_title.empty() && !stop.stop_requested()) {
-        auto tr = translate::translate_text(cfg, track_title, lang, stop);
-        if (tr) res.track_title = *tr;
-        else if (!stop.stop_requested() && res.error.empty()) res.error = tr.error();
-      }
-      {
-        std::scoped_lock lock(translation_mu_);
-        pending_translation_ = std::move(res);
-      }
-      translation_worker_running_.store(false, std::memory_order_release);
-    });
+    metadata_translation_worker_ = std::jthread(
+        [this, cfg, lang, temp, station_name, track_title, cached_station, cached_track, key, gen](
+            std::stop_token stop) {
+          IosMetadataTranslationResult res;
+          res.key = key;
+          res.target_language = lang;
+          res.orig_station_name = station_name;
+          res.orig_track_title = track_title;
+          res.generation = gen;
+          if (!station_name.empty() && !stop.stop_requested()) {
+            if (!cached_station.empty()) {
+              res.station_name = cached_station;
+            } else {
+              auto tr = translate::translate_text(cfg, station_name, lang, stop, temp);
+              if (tr) res.station_name = *tr;
+              else if (!stop.stop_requested()) res.error = tr.error();
+            }
+          }
+          if (!track_title.empty() && !stop.stop_requested()) {
+            if (!cached_track.empty()) {
+              res.track_title = cached_track;
+            } else {
+              auto tr = translate::translate_text(cfg, track_title, lang, stop, temp);
+              if (tr) res.track_title = *tr;
+              else if (!stop.stop_requested() && res.error.empty()) res.error = tr.error();
+            }
+          }
+          {
+            std::scoped_lock lock(translation_mu_);
+            pending_metadata_translation_ = std::move(res);
+          }
+          metadata_worker_running_.store(false, std::memory_order_release);
+        });
   }
 
   void tick_ios_translation(std::int64_t now_ms) {
     const auto& tcfg = settings_.translation;
-    if (!tcfg.enabled) return;
+    if (!tcfg.enabled) {
+      translation_in_flight_ = false;
+      return;
+    }
     if (!tcfg.translate_stream) {
       if (!stream_transcript_.empty() || !stream_translation_.empty() || !translation_status_.empty()) {
+        ++stream_translation_generation_;
+        if (stream_translation_worker_.joinable()) stream_translation_worker_.request_stop();
         stream_transcript_.clear();
         stream_translation_.clear();
         translation_status_.clear();
+        translation_in_flight_ = false;
         last_stream_capture_ms_ = 0;
       }
       return;
     }
     if (playback_state_ != PlaybackState::playing || !current_station_) {
       if (!translation_status_.empty() && translation_status_ != "Stopped") {
+        ++stream_translation_generation_;
+        if (stream_translation_worker_.joinable()) stream_translation_worker_.request_stop();
         stream_transcript_.clear();
         stream_translation_.clear();
         translation_status_ = "Play a station to translate speech";
+        translation_in_flight_ = false;
       }
       return;
     }
-    if (translation_worker_running_.load(std::memory_order_acquire) || translation_in_flight_) return;
+    if (stream_worker_running_.load(std::memory_order_acquire) || translation_in_flight_) return;
     if (translation_status_.empty()) translation_status_ = "Listening for speech...";
     const std::int32_t chunk = std::clamp<std::int32_t>(tcfg.chunk_seconds, 4, 10);
     const std::int64_t interval_ms = static_cast<std::int64_t>(chunk) * 1000LL;
@@ -1634,17 +1862,20 @@ class IosBridge {
     double sum_sq = 0.0;
     for (const float v : pcm) sum_sq += static_cast<double>(v) * v;
     if (std::sqrt(sum_sq / static_cast<double>(pcm.size())) < 0.0008) return;
+    if (!ios_llm_configured() && tcfg.stt_base_url.empty()) {
+      translation_status_ = "Stream translation: configure STT and LLM settings";
+      return;
+    }
     const TranslationConfig tcopy = tcfg;
     const LlmConfig lcopy = settings_.llm;
-    const std::uint64_t gen = ++translation_generation_;
-    translation_worker_running_.store(true, std::memory_order_release);
+    const std::uint64_t gen = ++stream_translation_generation_;
+    stream_worker_running_.store(true, std::memory_order_release);
     translation_in_flight_ = true;
     translation_status_ = "Transcribing & translating speech...";
-    if (translation_worker_.joinable()) translation_worker_.join();
-    translation_worker_ = std::jthread(
+    if (stream_translation_worker_.joinable()) stream_translation_worker_.join();
+    stream_translation_worker_ = std::jthread(
         [this, tcopy, lcopy, pcm = std::move(pcm), sample_rate, gen](std::stop_token stop) {
-          IosTranslationResult res;
-          res.is_stream = true;
+          IosStreamTranslationResult res;
           res.generation = gen;
           auto tr = translate::transcribe_wav(tcopy, lcopy, pcm, sample_rate, stop);
           if (!tr) {
@@ -1652,8 +1883,8 @@ class IosBridge {
           } else {
             res.transcript = *tr;
             if (!res.transcript.empty() && !stop.stop_requested()) {
-              auto translated = translate::translate_text(lcopy, res.transcript,
-                                                          tcopy.target_language, stop);
+              auto translated = translate::translate_text(
+                  lcopy, res.transcript, tcopy.target_language, stop, tcopy.temperature);
               if (!translated) {
                 if (!stop.stop_requested()) res.error = translated.error();
               } else {
@@ -1663,47 +1894,84 @@ class IosBridge {
           }
           {
             std::scoped_lock lock(translation_mu_);
-            pending_translation_ = std::move(res);
+            pending_stream_translation_ = std::move(res);
           }
-          translation_worker_running_.store(false, std::memory_order_release);
+          stream_worker_running_.store(false, std::memory_order_release);
         });
   }
 
   void poll_ios_translation_results() {
-    std::optional<IosTranslationResult> done;
+    std::optional<IosMetadataTranslationResult> meta_done;
+    std::optional<IosStreamTranslationResult> stream_done;
     {
       std::scoped_lock lock(translation_mu_);
-      if (pending_translation_) {
-        done = std::move(*pending_translation_);
-        pending_translation_.reset();
+      if (pending_metadata_translation_) {
+        meta_done = std::move(*pending_metadata_translation_);
+        pending_metadata_translation_.reset();
+      }
+      if (pending_stream_translation_) {
+        stream_done = std::move(*pending_stream_translation_);
+        pending_stream_translation_.reset();
       }
     }
-    if (!done) return;
     const auto& tcfg = settings_.translation;
-    if (!tcfg.enabled) return;
-    if (!done->is_stream) {
-      if (!done->error.empty()) {
-        metadata_translation_status_ = "Metadata translation error: " + done->error;
-      } else {
-        translated_station_name_ = done->station_name;
-        translated_track_title_ = done->track_title;
-        metadata_translation_status_ = "Metadata translated";
+    if (meta_done) {
+      if (meta_done->error.empty()) {
+        if (!meta_done->orig_station_name.empty() && !meta_done->station_name.empty()) {
+          store_metadata_cache(meta_done->orig_station_name, meta_done->target_language,
+                               meta_done->station_name);
+        }
+        if (!meta_done->orig_track_title.empty() && !meta_done->track_title.empty()) {
+          store_metadata_cache(meta_done->orig_track_title, meta_done->target_language,
+                               meta_done->track_title);
+        }
       }
-      if (!pending_metadata_key_.empty() &&
-          pending_metadata_key_ != last_metadata_translation_key_) {
+      const std::string current_key =
+          tcfg.target_language + "|" +
+          (current_station_ ? current_station_->id : std::string{}) + "|" +
+          (current_station_ ? current_station_->name : std::string{}) + "|" +
+          current_track_.raw_title;
+      if (meta_done->generation == metadata_translation_generation_ &&
+          meta_done->key == current_key && tcfg.enabled && tcfg.translate_metadata &&
+          current_station_) {
+        if (!meta_done->error.empty()) {
+          metadata_translation_status_ = "Metadata translation error: " + meta_done->error;
+        } else {
+          translated_station_name_ = meta_done->station_name;
+          translated_track_title_ = meta_done->track_title;
+          metadata_translation_status_ = "Metadata translated";
+        }
+      }
+      if (!pending_metadata_key_.empty()) {
         pending_metadata_key_.clear();
+        if (meta_done->key != current_key && tcfg.enabled && tcfg.translate_metadata) {
+          last_metadata_translation_key_.clear();
+          schedule_ios_metadata_translation(true);
+        }
       }
-    } else {
+    }
+    if (metadata_translation_worker_.joinable() &&
+        !metadata_worker_running_.load(std::memory_order_acquire)) {
+      metadata_translation_worker_.join();
+    }
+    if (stream_done) {
       translation_in_flight_ = false;
-      if (!done->error.empty()) {
-        translation_status_ = "Stream translation error: " + done->error;
-      } else if (done->transcript.empty()) {
-        translation_status_ = "No speech detected in recent audio";
-      } else {
-        stream_transcript_ = done->transcript;
-        stream_translation_ = done->translation;
-        translation_status_ = "Stream translated";
+      if (stream_done->generation == stream_translation_generation_ && tcfg.enabled &&
+          tcfg.translate_stream) {
+        if (!stream_done->error.empty()) {
+          translation_status_ = "Stream translation error: " + stream_done->error;
+        } else if (stream_done->transcript.empty()) {
+          translation_status_ = "No speech detected in recent audio";
+        } else {
+          stream_transcript_ = stream_done->transcript;
+          stream_translation_ = stream_done->translation;
+          translation_status_ = "Stream translated";
+        }
       }
+    }
+    if (stream_translation_worker_.joinable() &&
+        !stream_worker_running_.load(std::memory_order_acquire)) {
+      stream_translation_worker_.join();
     }
   }
 
@@ -1727,6 +1995,7 @@ class IosBridge {
     {
       std::scoped_lock dlock(dsp_mu_);
       analyzer_.reset();
+      pcm_queue_.clear();
       latest_window_.reset();
     }
 
@@ -1738,7 +2007,7 @@ class IosBridge {
     playback_state_ = PlaybackState::connecting;
     playback_detail_ = "Connecting to " + st.name;
 
-    if (settings_.tts.enabled && settings_.tts.announce_station) {
+    if (settings_.tts.announce_station && can_auto_announce_locked(now_ms, true)) {
       const std::string txt = tts::format_announcement(
           settings_.tts.station_template, st, TrackMeta{},
           folder_name(settings_.uniqueness.active_folder_id));
@@ -1747,15 +2016,7 @@ class IosBridge {
       }
     }
 
-    translated_station_name_.clear();
-    translated_track_title_.clear();
-    metadata_translation_status_.clear();
-    stream_transcript_.clear();
-    stream_translation_.clear();
-    translation_status_.clear();
-    translation_in_flight_ = false;
-    last_metadata_translation_key_.clear();
-    last_stream_capture_ms_ = 0;
+    cancel_ios_translations_locked();
     schedule_ios_metadata_translation(true);
     restart_prober();
     (void)config::save_settings(settings_);
@@ -1763,13 +2024,9 @@ class IosBridge {
   }
 
   void stop_locked() {
-    engine_.stop_recording();
-    translated_station_name_.clear();
-    translated_track_title_.clear();
-    stream_transcript_.clear();
-    stream_translation_.clear();
+    finish_recording_locked(true);
+    cancel_ios_translations_locked();
     translation_status_ = "Stopped";
-    translation_in_flight_ = false;
     engine_.stop();
     prober_.stop();
     playback_state_ = PlaybackState::stopped;
@@ -1811,8 +2068,22 @@ class IosBridge {
                          std::int32_t channels,
                          void* user) {
     auto* self = static_cast<IosBridge*>(user);
+    if (interleaved.empty() || sample_rate <= 0 || channels <= 0) return;
+    IosPcmTapChunk chunk;
+    chunk.sample_rate = sample_rate;
+    chunk.channels = channels;
+    chunk.samples.assign(interleaved.begin(), interleaved.end());
     std::scoped_lock lock(self->dsp_mu_);
-    self->analyzer_.push_pcm(interleaved, sample_rate, channels);
+    self->pcm_queue_.push_back(std::move(chunk));
+    const std::size_t max_samples =
+        static_cast<std::size_t>(std::max<std::int32_t>(8000, sample_rate)) *
+        static_cast<std::size_t>(std::max<std::int32_t>(1, channels)) * 8u;
+    std::size_t total = 0;
+    for (const auto& c : self->pcm_queue_) total += c.samples.size();
+    while (total > max_samples && self->pcm_queue_.size() > 1) {
+      total -= self->pcm_queue_.front().samples.size();
+      self->pcm_queue_.erase(self->pcm_queue_.begin());
+    }
   }
 
   static void on_meta_update(const TrackMeta& meta, void* user) {
@@ -1858,14 +2129,17 @@ class IosBridge {
           last_auto_id_key_.clear();
           last_auto_id_attempt_ms_ = 0;
           schedule_ios_metadata_translation(true);
-          audio_id_status_ = "Track changed — waiting for auto-ID";
+          audio_id_status_ =
+              settings_.audio_id.provider == AudioIdProviderKind::off
+                  ? "Audio ID is off (configure in Settings > Audio ID)"
+                  : std::string("Track changed — recognized track will appear here");
           recent_tracks_.push_back(m);
           if (recent_tracks_.size() > 16) {
             recent_tracks_.erase(recent_tracks_.begin());
           }
           if (m.raw_title != last_track_announced_) {
             last_track_announced_ = m.raw_title;
-            if (settings_.tts.enabled && settings_.tts.announce_track) {
+            if (settings_.tts.announce_track && can_auto_announce_locked(now_ms, false)) {
               const std::string tmpl = settings_.tts.track_template.empty()
                                            ? "{title}"
                                            : settings_.tts.track_template;
@@ -1886,7 +2160,14 @@ class IosBridge {
 
     std::optional<dsp::AnalysisWindow> ready;
     {
-      std::scoped_lock lock(dsp_mu_);
+      std::vector<IosPcmTapChunk> incoming;
+      {
+        std::scoped_lock lock(dsp_mu_);
+        incoming.swap(pcm_queue_);
+      }
+      for (const IosPcmTapChunk& chunk : incoming) {
+        analyzer_.push_pcm(chunk.samples, chunk.sample_rate, chunk.channels);
+      }
       acoustic_.spectrum_bars = analyzer_.latest_spectrum();
       acoustic_.rms_db = analyzer_.latest_rms_db();
       if (analyzer_.has_window()) {
@@ -1907,7 +2188,8 @@ class IosBridge {
       acoustic_.matched_station_id = match.matched_station_id;
       acoustic_.matched_title = match.matched_title;
 
-      if (match.novelty_score >= settings_.uniqueness.novelty_threshold &&
+      if (settings_.uniqueness.mode != UniquenessMode::off &&
+          match.novelty_score >= settings_.uniqueness.novelty_threshold &&
           match.heuristic_type != ContentType::silence &&
           match.heuristic_type != ContentType::ad) {
         const std::string sid = current_station_ ? current_station_->id : std::string{};
@@ -2145,13 +2427,8 @@ class IosBridge {
         (ucfg.mode == UniquenessMode::llm) ||
         (ucfg.mode == UniquenessMode::hybrid && (forced || !algo_unique || nov < 0.80)) ||
         (forced && ucfg.mode != UniquenessMode::off);
-    const bool local_no_url_needed =
-        settings_.llm.local_ai_profile == LocalAiProfile::embedded_llama ||
-        settings_.llm.local_ai_profile == LocalAiProfile::low_ram_compat;
     const bool llm_ready =
-        local_no_url_needed ||
-        (!settings_.llm.base_url.empty() &&
-         llm_analyzer_.can_request(settings_.llm, now_ms));
+        ios_llm_configured() && llm_analyzer_.can_request(settings_.llm, now_ms);
 
     if (want_llm && !llm_check_in_flight_ && llm_ready) {
       last_action_note_ = "AI check in progress...";
@@ -2363,6 +2640,7 @@ class IosBridge {
   std::string selected_folder_id_;
 
   audio::RadioEngine engine_;
+  std::vector<IosPcmTapChunk> pcm_queue_;
   dsp::AcousticAnalyzer analyzer_;
   std::optional<dsp::AnalysisWindow> latest_window_;
   fingerprint::FingerprintVault vault_;
@@ -2417,6 +2695,7 @@ class IosBridge {
   std::string explore_language_;
   std::string explore_codec_;
   std::int32_t explore_bitrate_min_ = 0;
+  std::int32_t explore_votes_min_ = 0;
   bool explore_https_only_ = false;
   std::string explore_order_ = "votes";
   bool directory_has_more_ = false;
@@ -2448,9 +2727,13 @@ class IosBridge {
 
   bool llm_check_in_flight_ = false;
   std::mutex translation_mu_;
-  std::jthread translation_worker_;
-  std::atomic<bool> translation_worker_running_{false};
-  std::optional<IosTranslationResult> pending_translation_;
+  std::jthread metadata_translation_worker_;
+  std::jthread stream_translation_worker_;
+  std::atomic<bool> metadata_worker_running_{false};
+  std::atomic<bool> stream_worker_running_{false};
+  std::optional<IosMetadataTranslationResult> pending_metadata_translation_;
+  std::optional<IosStreamTranslationResult> pending_stream_translation_;
+  std::map<std::string, std::string> metadata_translation_cache_;
   std::string translated_station_name_;
   std::string translated_track_title_;
   std::string metadata_translation_status_;
@@ -2458,12 +2741,19 @@ class IosBridge {
   std::string stream_translation_;
   std::string translation_status_;
   bool translation_in_flight_ = false;
+  bool recording_active_ = false;
+  std::int32_t recording_limit_sec_ = 300;
+  std::int32_t recording_last_elapsed_sec_ = -1;
   std::string recording_status_;
   std::string recording_path_;
   std::string last_metadata_translation_key_;
   std::int64_t last_stream_capture_ms_ = 0;
-  std::uint64_t translation_generation_ = 0;
+  std::uint64_t metadata_translation_generation_ = 0;
+  std::uint64_t stream_translation_generation_ = 0;
   std::string pending_metadata_key_;
+  std::int64_t last_tts_station_ms_ = 0;
+  std::int64_t last_tts_track_ms_ = 0;
+  std::uint64_t shuffle_counter_ = 1;
   std::int64_t last_check_ms_ = 0;
   std::int64_t sleep_deadline_ms_ = 0;
   std::int32_t sleep_remaining_sec_ = 0;
@@ -2521,6 +2811,10 @@ void pradio_ios_play_stream(const char* name, const char* url, const char* count
   bridge().play_stream(name, url, country);
 }
 
+void pradio_ios_play(void) {
+  bridge().play();
+}
+
 void pradio_ios_toggle_play_stop(void) {
   bridge().toggle_play_stop();
 }
@@ -2537,12 +2831,20 @@ void pradio_ios_toggle_mute(void) {
   bridge().toggle_mute();
 }
 
+void pradio_ios_set_ducking(int active) {
+  bridge().set_ducking(active != 0);
+}
+
 void pradio_ios_next_station(void) {
   bridge().switch_station_relative(1);
 }
 
 void pradio_ios_previous_station(void) {
   bridge().switch_station_relative(-1);
+}
+
+void pradio_ios_shuffle_station(void) {
+  bridge().shuffle_station();
 }
 
 void pradio_ios_toggle_recording(void) {

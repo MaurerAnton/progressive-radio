@@ -39,12 +39,17 @@ public:
         audio_id_key_box_("Audio ID API Key (stored locally, masked)"),
         tts_station_box_("Station template (e.g. Now playing {station})"),
         tts_track_box_("Track template (e.g. {station}: {title})"),
+        tts_remote_url_box_("Remote TTS Base URL (e.g. https://api.openai.com/v1)"),
+        tts_remote_key_box_("Remote TTS API Key (stored locally, masked)"),
+        tts_remote_model_box_("Remote TTS Model (e.g. tts-1)"),
+        tts_remote_voice_box_("Remote TTS Voice (e.g. alloy, nova, echo)"),
         translation_stt_url_box_("STT Base URL (e.g. https://api.openai.com/v1)"),
         translation_stt_key_box_("STT API Key (optional, falls back to LLM key)"),
         translation_stt_model_box_("STT Model (e.g. whisper-1 / whisper-large-v3)"),
         translation_target_box_("Target language code (e.g. en, ru, de)") {
     llm_key_box_.setMasked(true);
     audio_id_key_box_.setMasked(true);
+    tts_remote_key_box_.setMasked(true);
     translation_stt_key_box_.setMasked(true);
     explore_box_.setSearchIcon(true);
     this->setGap(8.0f);
@@ -70,6 +75,10 @@ public:
       audio_id_key_box_.setTheme(wt);
       tts_station_box_.setTheme(wt);
       tts_track_box_.setTheme(wt);
+      tts_remote_url_box_.setTheme(wt);
+      tts_remote_key_box_.setTheme(wt);
+      tts_remote_model_box_.setTheme(wt);
+      tts_remote_voice_box_.setTheme(wt);
       translation_stt_url_box_.setTheme(wt);
       translation_stt_key_box_.setTheme(wt);
       translation_stt_model_box_.setTheme(wt);
@@ -88,6 +97,10 @@ public:
       audio_id_key_box_.setText(v.settings.audio_id.api_key);
       tts_station_box_.setText(v.settings.tts.station_template);
       tts_track_box_.setText(v.settings.tts.track_template);
+      tts_remote_url_box_.setText(v.settings.tts.remote_base_url);
+      tts_remote_key_box_.setText(v.settings.tts.remote_api_key);
+      tts_remote_model_box_.setText(v.settings.tts.remote_model);
+      tts_remote_voice_box_.setText(v.settings.tts.remote_voice);
       translation_stt_url_box_.setText(v.settings.translation.stt_base_url);
       translation_stt_key_box_.setText(v.settings.translation.stt_api_key);
       translation_stt_model_box_.setText(v.settings.translation.stt_model);
@@ -116,6 +129,19 @@ public:
       }
       if (v.settings.tts.track_template != current_tts_.track_template) {
         tts_track_box_.setText(v.settings.tts.track_template);
+      }
+      if (v.settings.tts.remote_base_url != current_tts_.remote_base_url) {
+        tts_remote_url_box_.setText(v.settings.tts.remote_base_url);
+      }
+      if (v.settings.tts.remote_api_key != current_tts_.remote_api_key &&
+          v.settings.tts.remote_api_key.empty()) {
+        tts_remote_key_box_.setText(v.settings.tts.remote_api_key);
+      }
+      if (v.settings.tts.remote_model != current_tts_.remote_model) {
+        tts_remote_model_box_.setText(v.settings.tts.remote_model);
+      }
+      if (v.settings.tts.remote_voice != current_tts_.remote_voice) {
+        tts_remote_voice_box_.setText(v.settings.tts.remote_voice);
       }
       if (v.settings.translation.stt_base_url != current_translation_.stt_base_url) {
         translation_stt_url_box_.setText(v.settings.translation.stt_base_url);
@@ -161,6 +187,8 @@ public:
     const bool show_llama_path = show_llm;
     const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
     const bool show_tts = (active_tab_ == NavTab::settings && settings_section_ == 4);
+    const bool show_tts_remote =
+        show_tts && (v.settings.tts.backend == TtsBackendKind::remote_openai);
     const bool show_translation = (active_tab_ == NavTab::settings && settings_section_ == 6);
     const bool any_visible =
         show_explore || show_new_folder || show_add_station ||
@@ -179,6 +207,10 @@ public:
     audio_id_key_box_.setVisible(show_audio_id);
     tts_station_box_.setVisible(show_tts);
     tts_track_box_.setVisible(show_tts);
+    tts_remote_url_box_.setVisible(show_tts_remote);
+    tts_remote_key_box_.setVisible(show_tts_remote);
+    tts_remote_model_box_.setVisible(show_tts_remote);
+    tts_remote_voice_box_.setVisible(show_tts_remote);
     translation_stt_url_box_.setVisible(show_translation);
     translation_stt_key_box_.setVisible(show_translation);
     translation_stt_model_box_.setVisible(show_translation);
@@ -296,9 +328,13 @@ public:
               TtsConfig updated = current_tts_;
               updated.station_template = tts_station_box_.text();
               updated.track_template = tts_track_box_.text();
+              updated.remote_base_url = tts_remote_url_box_.text();
+              updated.remote_api_key = tts_remote_key_box_.text();
+              updated.remote_model = tts_remote_model_box_.text();
+              updated.remote_voice = tts_remote_voice_box_.text();
               return app::Request{app::req::UpdateTtsConfig{std::move(updated)}};
             },
-            "Apply TTS Templates",
+            "Apply TTS Settings",
             paints_.accent,
             paints_.accent_hover,
             paints_.on_accent,
@@ -345,6 +381,10 @@ public:
     if (audio_id_key_box_.fState.fVisible) f(audio_id_key_box_);
     if (tts_station_box_.fState.fVisible) f(tts_station_box_);
     if (tts_track_box_.fState.fVisible) f(tts_track_box_);
+    if (tts_remote_url_box_.fState.fVisible) f(tts_remote_url_box_);
+    if (tts_remote_key_box_.fState.fVisible) f(tts_remote_key_box_);
+    if (tts_remote_model_box_.fState.fVisible) f(tts_remote_model_box_);
+    if (tts_remote_voice_box_.fState.fVisible) f(tts_remote_voice_box_);
     if (translation_stt_url_box_.fState.fVisible) f(translation_stt_url_box_);
     if (translation_stt_key_box_.fState.fVisible) f(translation_stt_key_box_);
     if (translation_stt_model_box_.fState.fVisible) f(translation_stt_model_box_);
@@ -390,6 +430,10 @@ private:
   skiff::widgets::TextBox<> audio_id_key_box_;
   skiff::widgets::TextBox<> tts_station_box_;
   skiff::widgets::TextBox<> tts_track_box_;
+  skiff::widgets::TextBox<> tts_remote_url_box_;
+  skiff::widgets::TextBox<> tts_remote_key_box_;
+  skiff::widgets::TextBox<> tts_remote_model_box_;
+  skiff::widgets::TextBox<> tts_remote_voice_box_;
   skiff::widgets::TextBox<> translation_stt_url_box_;
   skiff::widgets::TextBox<> translation_stt_key_box_;
   skiff::widgets::TextBox<> translation_stt_model_box_;
@@ -478,18 +522,56 @@ public:
           explore_scene_.paints = v.paints;
         }
         break;
-      case NavTab::now_playing:
-        now_playing_ = std::make_unique<NowPlayingPage>(queue, v);
-        break;
-      case NavTab::favorites:
-        favorites_ = std::make_unique<FavoritesPage>(queue, v);
-        break;
-      case NavTab::ai_monitor:
-        ai_monitor_ = std::make_unique<AiMonitorPage>(queue, v);
-        break;
-      case NavTab::settings:
-        settings_ = std::make_unique<SettingsPage>(queue, v);
-        break;
+      case NavTab::now_playing: {
+        // Never destroy NowPlayingPage while the user is actively dragging
+        // the volume slider, otherwise pointer capture is lost mid-drag.
+        if (now_playing_ && now_playing_->is_volume_dragging()) {
+          now_playing_->update_visualizer(
+              v.acoustic.spectrum_bars,
+              v.paints,
+              v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing);
+          return;
+        }
+        const NowPlayingSnapshot snap = make_now_playing_snapshot(v);
+        if (!now_playing_ || !(now_playing_scene_ == snap)) {
+          now_playing_ = std::make_unique<NowPlayingPage>(queue, v);
+          now_playing_scene_ = snap;
+          this->invalidateLayout();
+        } else {
+          now_playing_->update_visualizer(
+              v.acoustic.spectrum_bars,
+              v.paints,
+              v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing);
+        }
+        return;
+      }
+      case NavTab::favorites: {
+        const FavoritesSnapshot snap = make_favorites_snapshot(v);
+        if (!favorites_ || !(favorites_scene_ == snap)) {
+          favorites_ = std::make_unique<FavoritesPage>(queue, v);
+          favorites_scene_ = snap;
+          this->invalidateLayout();
+        }
+        return;
+      }
+      case NavTab::ai_monitor: {
+        const AiMonitorSnapshot snap = make_ai_monitor_snapshot(v);
+        if (!ai_monitor_ || !(ai_monitor_scene_ == snap)) {
+          ai_monitor_ = std::make_unique<AiMonitorPage>(queue, v);
+          ai_monitor_scene_ = snap;
+          this->invalidateLayout();
+        }
+        return;
+      }
+      case NavTab::settings: {
+        const SettingsSnapshot snap = make_settings_snapshot(v);
+        if (!settings_ || !(settings_scene_ == snap)) {
+          settings_ = std::make_unique<SettingsPage>(queue, v);
+          settings_scene_ = snap;
+          this->invalidateLayout();
+        }
+        return;
+      }
     }
     this->invalidateLayout();
   }
@@ -550,12 +632,198 @@ private:
     std::size_t catalog_size = 0;
     theme::Paints paints;
   };
+  struct NowPlayingSnapshot {
+    PlaybackState playback_state = PlaybackState::stopped;
+    std::string playback_detail;
+    AudioCodec active_codec = AudioCodec::unknown;
+    std::optional<Station> current_station;
+    TrackMeta current_track;
+    std::size_t saved_stations_count = 0;
+    std::string first_station_id;
+    bool track_pinned = false;
+    bool current_track_marked_heard = false;
+    std::int32_t sleep_remaining_sec = 0;
+    bool system_volume_supported = false;
+    double system_volume = 0.85;
+    bool show_custom_sleep_form = false;
+    bool show_custom_sleep_dialog = false;
+    bool audio_id_in_flight = false;
+    std::optional<AudioIdResult> last_audio_id;
+    std::string audio_id_status;
+    std::string last_action_note;
+    bool llm_check_in_flight = false;
+    bool tts_speaking = false;
+    double novelty_score = 1.0;
+    UniquenessDecision last_decision;
+    std::vector<HistoryEntry> history;
+    bool recording_active = false;
+    std::int32_t recording_elapsed_sec = 0;
+    std::string recording_status;
+    std::string translated_station_name;
+    std::string translated_track_title;
+    std::string metadata_translation_status;
+    std::string stream_transcript;
+    std::string stream_translation;
+    std::string translation_status;
+    bool translation_in_flight = false;
+    AudioConfig audio;
+    UniquenessMode uniqueness_mode = UniquenessMode::algorithmic;
+    TranslationConfig translation;
+    bool show_visualizer = true;
+    theme::Paints paints;
+
+    friend bool operator==(const NowPlayingSnapshot&, const NowPlayingSnapshot&) = default;
+  };
+
+  struct FavoritesSnapshot {
+    std::vector<FavoriteFolder> folders;
+    std::vector<Station> saved_stations;
+    std::string selected_folder_id;
+    std::string active_switch_folder_id;
+    bool show_new_folder_form = false;
+    bool show_add_station_form = false;
+    PlaybackState playback_state = PlaybackState::stopped;
+    std::string current_station_id;
+    theme::Paints paints;
+
+    friend bool operator==(const FavoritesSnapshot&, const FavoritesSnapshot&) = default;
+  };
+
+  struct AiMonitorSnapshot {
+    UniquenessConfig uniqueness;
+    LlmConfig llm;
+    AudioIdConfig audio_id;
+    bool embedded_llama_compiled = false;
+    bool audio_id_in_flight = false;
+    std::optional<AudioIdResult> last_audio_id;
+    std::string audio_id_status;
+    std::string last_action_note;
+    bool llm_check_in_flight = false;
+    AcousticFeatures acoustic;
+    UniquenessDecision last_decision;
+    std::vector<UniquenessDecision> recent_decisions;
+    std::vector<ProbeResult> probe_results;
+    std::size_t vault_blocks = 0;
+    std::size_t vault_landmarks = 0;
+    agent::BudgetStats llm_budget;
+    theme::Paints paints;
+
+    friend bool operator==(const AiMonitorSnapshot&, const AiMonitorSnapshot&) = default;
+  };
+
+  struct SettingsSnapshot {
+    std::int32_t settings_section = 0;
+    AppSettings settings;
+    bool audio_id_in_flight = false;
+    bool translation_in_flight = false;
+    std::string app_version;
+    theme::Paints paints;
+
+    friend bool operator==(const SettingsSnapshot&, const SettingsSnapshot&) = default;
+  };
+
+  [[nodiscard]] static NowPlayingSnapshot make_now_playing_snapshot(const ViewState& v) {
+    NowPlayingSnapshot s;
+    s.playback_state = v.playback_state;
+    s.playback_detail = v.playback_detail;
+    s.active_codec = v.active_codec;
+    s.current_station = v.current_station;
+    s.current_track = v.current_track;
+    s.saved_stations_count = v.library.saved_stations.size();
+    s.first_station_id =
+        v.library.saved_stations.empty() ? std::string{} : v.library.saved_stations.front().id;
+    s.track_pinned = v.track_pinned;
+    s.current_track_marked_heard = v.current_track_marked_heard;
+    s.sleep_remaining_sec = v.sleep_remaining_sec;
+    s.system_volume_supported = v.system_volume_supported;
+    s.system_volume = v.system_volume;
+    s.show_custom_sleep_form = v.show_custom_sleep_form;
+    s.show_custom_sleep_dialog = v.show_custom_sleep_dialog;
+    s.audio_id_in_flight = v.audio_id_in_flight;
+    s.last_audio_id = v.last_audio_id;
+    s.audio_id_status = v.audio_id_status;
+    s.last_action_note = v.last_action_note;
+    s.llm_check_in_flight = v.llm_check_in_flight;
+    s.tts_speaking = v.tts_speaking;
+    s.novelty_score = v.acoustic.novelty_score;
+    s.last_decision = v.last_decision;
+    s.history = v.history;
+    s.recording_active = v.recording_active;
+    s.recording_elapsed_sec = v.recording_elapsed_sec;
+    s.recording_status = v.recording_status;
+    s.translated_station_name = v.translated_station_name;
+    s.translated_track_title = v.translated_track_title;
+    s.metadata_translation_status = v.metadata_translation_status;
+    s.stream_transcript = v.stream_transcript;
+    s.stream_translation = v.stream_translation;
+    s.translation_status = v.translation_status;
+    s.translation_in_flight = v.translation_in_flight;
+    s.audio = v.settings.audio;
+    s.uniqueness_mode = v.settings.uniqueness.mode;
+    s.translation = v.settings.translation;
+    s.show_visualizer = v.settings.appearance.show_visualizer;
+    s.paints = v.paints;
+    return s;
+  }
+
+  [[nodiscard]] static FavoritesSnapshot make_favorites_snapshot(const ViewState& v) {
+    FavoritesSnapshot s;
+    s.folders = v.library.folders;
+    s.saved_stations = v.library.saved_stations;
+    s.selected_folder_id = v.selected_folder_id;
+    s.active_switch_folder_id = v.settings.uniqueness.active_folder_id;
+    s.show_new_folder_form = v.show_new_folder_form;
+    s.show_add_station_form = v.show_add_station_form;
+    s.playback_state = v.playback_state;
+    s.current_station_id = v.current_station ? v.current_station->id : std::string{};
+    s.paints = v.paints;
+    return s;
+  }
+
+  [[nodiscard]] static AiMonitorSnapshot make_ai_monitor_snapshot(const ViewState& v) {
+    AiMonitorSnapshot s;
+    s.uniqueness = v.settings.uniqueness;
+    s.llm = v.settings.llm;
+    s.audio_id = v.settings.audio_id;
+    s.embedded_llama_compiled = v.embedded_llama_compiled;
+    s.audio_id_in_flight = v.audio_id_in_flight;
+    s.last_audio_id = v.last_audio_id;
+    s.audio_id_status = v.audio_id_status;
+    s.last_action_note = v.last_action_note;
+    s.llm_check_in_flight = v.llm_check_in_flight;
+    s.acoustic = v.acoustic;
+    s.acoustic.spectrum_bars = {};
+    s.last_decision = v.last_decision;
+    s.recent_decisions = v.recent_decisions;
+    s.probe_results = v.probe_results;
+    s.vault_blocks = v.vault_blocks;
+    s.vault_landmarks = v.vault_landmarks;
+    s.llm_budget = v.llm_budget;
+    s.paints = v.paints;
+    return s;
+  }
+
+  [[nodiscard]] static SettingsSnapshot make_settings_snapshot(const ViewState& v) {
+    SettingsSnapshot s;
+    s.settings_section = v.settings_section;
+    s.settings = v.settings;
+    s.audio_id_in_flight = v.audio_id_in_flight;
+    s.translation_in_flight = v.translation_in_flight;
+    s.app_version = v.app_version;
+    s.paints = v.paints;
+    return s;
+  }
+
   std::unique_ptr<NowPlayingPage> now_playing_;
+  NowPlayingSnapshot now_playing_scene_;
   std::unique_ptr<FavoritesPage> favorites_;
+  FavoritesSnapshot favorites_scene_;
   std::unique_ptr<ExplorePage> explore_;
   ExploreSnapshot explore_scene_;
   std::unique_ptr<AiMonitorPage> ai_monitor_;
+  AiMonitorSnapshot ai_monitor_scene_;
   std::unique_ptr<SettingsPage> settings_;
+  SettingsSnapshot settings_scene_;
 };
 
 class SleepTimerModal : public skiff::nodes::Stack {
@@ -566,7 +834,8 @@ public:
   SleepTimerModal(app::RequestQueue* queue,
                   const ViewState& v,
                   const theme::Paints& p)
-      : title_("Custom Sleep Timer", metrics::kFontHeadline, p.text_primary, true, false),
+      : queue_(queue),
+        title_("Custom Sleep Timer", metrics::kFontHeadline, p.text_primary, true, false),
         readout_(std::format("{:02d}:{:02d}", v.sleep_draft_hours, v.sleep_draft_minutes),
                  metrics::kFontTitle,
                  p.text_primary,
@@ -679,7 +948,12 @@ public:
   }
 
   [[nodiscard]] bool acceptsInput() const { return true; }
-  [[nodiscard]] bool onClick(float, float) { return true; }
+  [[nodiscard]] bool onClick(float x, float y) {
+    if (!card_.fState.fBounds.contains(x, y) && queue_ != nullptr) {
+      queue_->push(app::req::CancelCustomSleepTimer{});
+    }
+    return true;
+  }
 
   void forEachChild(auto&& f) { f(card_); }
 
@@ -719,6 +993,7 @@ private:
     presets_row_.items.push_back(&storage_.back());
   }
 
+  app::RequestQueue* queue_ = nullptr;
   TextLabel title_;
   TextLabel readout_;
   TextLabel hours_label_;
@@ -834,19 +1109,51 @@ public:
       scroll_.scrollToStart();
     }
 
-    toast_.reset();
-    if (!v.toast_message.empty()) {
+    if (v.toast_message.empty()) {
+      toast_.reset();
+      last_toast_message_.clear();
+    } else if (!toast_ || last_toast_message_ != v.toast_message || last_toast_paints_ != v.paints) {
       toast_ = std::make_unique<SnackbarBanner>(queue_, v.toast_message, v.paints);
+      last_toast_message_ = v.toast_message;
+      last_toast_paints_ = v.paints;
     }
 
-    sleep_modal_.reset();
-    if (v.show_custom_sleep_dialog || v.show_custom_sleep_form) {
+    const bool show_sleep = (v.show_custom_sleep_dialog || v.show_custom_sleep_form);
+    if (!show_sleep) {
+      sleep_modal_.reset();
+    } else if (!sleep_modal_ ||
+               last_sleep_hours_ != v.sleep_draft_hours ||
+               last_sleep_minutes_ != v.sleep_draft_minutes ||
+               std::fabs(last_sleep_vw_ - v.viewport_width) > 1.0f ||
+               std::fabs(last_sleep_vh_ - v.viewport_height) > 1.0f ||
+               last_sleep_paints_ != v.paints) {
       sleep_modal_ = std::make_unique<SleepTimerModal>(queue_, v);
+      last_sleep_hours_ = v.sleep_draft_hours;
+      last_sleep_minutes_ = v.sleep_draft_minutes;
+      last_sleep_vw_ = v.viewport_width;
+      last_sleep_vh_ = v.viewport_height;
+      last_sleep_paints_ = v.paints;
     }
 
-    mini_player_.reset();
-    if (v.active_tab != NavTab::now_playing && (wide || !v.keyboard_open)) {
+    const bool show_mini = (v.active_tab != NavTab::now_playing && (wide || !v.keyboard_open));
+    const std::string mini_station_id = v.current_station ? v.current_station->id : std::string{};
+    const std::string mini_station_name = v.current_station ? v.current_station->name : std::string{};
+    const std::string mini_track =
+        !v.current_track.raw_title.empty() ? v.current_track.raw_title : v.playback_detail;
+    if (!show_mini) {
+      mini_player_.reset();
+    } else if (!mini_player_ ||
+               last_mini_station_id_ != mini_station_id ||
+               last_mini_station_name_ != mini_station_name ||
+               last_mini_track_ != mini_track ||
+               last_mini_state_ != v.playback_state ||
+               last_mini_paints_ != v.paints) {
       mini_player_ = std::make_unique<MiniPlayerBar>(queue_, v);
+      last_mini_station_id_ = mini_station_id;
+      last_mini_station_name_ = mini_station_name;
+      last_mini_track_ = mini_track;
+      last_mini_state_ = v.playback_state;
+      last_mini_paints_ = v.paints;
     }
 
     if (layout_changed || nav_tab_ != v.active_tab || nav_paints_ != v.paints) {
@@ -920,6 +1227,18 @@ private:
   bool last_explore_expand_tags_ = false;
   NavTab nav_tab_ = NavTab::now_playing;
   theme::Paints nav_paints_;
+  std::string last_toast_message_;
+  theme::Paints last_toast_paints_;
+  std::int32_t last_sleep_hours_ = -1;
+  std::int32_t last_sleep_minutes_ = -1;
+  float last_sleep_vw_ = 0.0f;
+  float last_sleep_vh_ = 0.0f;
+  theme::Paints last_sleep_paints_;
+  std::string last_mini_station_id_;
+  std::string last_mini_station_name_;
+  std::string last_mini_track_;
+  PlaybackState last_mini_state_ = PlaybackState::stopped;
+  theme::Paints last_mini_paints_;
   std::unique_ptr<SnackbarBanner> toast_;
   std::unique_ptr<SleepTimerModal> sleep_modal_;
   InputBar inputs_;

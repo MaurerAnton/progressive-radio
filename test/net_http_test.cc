@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.net_http;
-
 import std;
 import pradio.core;
 import pradio.net;
 import pradio.directory;
+
+#include "tests.h"
 
 using namespace pradio;
 
@@ -56,19 +54,29 @@ PRADIO_TEST(net_http, build_http_request_redirect_regenerates_host) {
   req.url = "https://old.example.org/stream.mp3";
   req.headers.emplace_back("Host", "old.example.org");
   req.headers.emplace_back("Content-Length", "123");
-  req.headers.emplace_back("User-Agent", "ProgressiveRadio/0.2.0");
+  req.headers.emplace_back("Authorization", "Bearer secret-token");
+  req.headers.emplace_back("Cookie", "session=abc");
+  req.headers.emplace_back("x-api-key", "key-999");
+  req.headers.emplace_back("User-Agent", "ProgressiveRadio/0.7.0");
 
   const auto redirect_url = pradio::net::parse_url("https://icecast.radiofrance.fr/fip-midfi.mp3");
   EXPECT_TRUE(redirect_url.valid);
 
   const std::string wire =
-      pradio::net::format_http_request_for_test(req, redirect_url, true);
+      pradio::net::format_http_request_for_test(req, redirect_url, true, true);
   EXPECT_NE(wire.find("GET /fip-midfi.mp3 HTTP/1.1\r\n"), std::string::npos);
   EXPECT_NE(wire.find("Host: icecast.radiofrance.fr\r\n"), std::string::npos);
   EXPECT_EQ(wire.find("Host: old.example.org"), std::string::npos);
   EXPECT_EQ(wire.find("Content-Length: 123"), std::string::npos);
-  EXPECT_EQ(wire.find("User-Agent: ProgressiveRadio/0.2.0\r\n"), std::string::npos);
+  EXPECT_EQ(wire.find("Authorization:"), std::string::npos);
+  EXPECT_EQ(wire.find("Cookie:"), std::string::npos);
+  EXPECT_EQ(wire.find("x-api-key:"), std::string::npos);
   EXPECT_NE(wire.find("User-Agent: ProgressiveRadio/"), std::string::npos);
+
+  // Same-origin redirect keeps Authorization while still regenerating Host.
+  const std::string same_origin =
+      pradio::net::format_http_request_for_test(req, redirect_url, true, false);
+  EXPECT_NE(same_origin.find("Authorization: Bearer secret-token\r\n"), std::string::npos);
 }
 
 PRADIO_TEST(net_http, directory_fallback_mirrors_are_live) {

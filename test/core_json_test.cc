@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.core_json;
-
 import std;
 import pradio.core;
 import pradio.json;
 import pradio.config;
+
+#include "tests.h"
 
 using namespace pradio;
 

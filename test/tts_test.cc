@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.tts;
-
 import std;
 import pradio.core;
 import pradio.tts;
+
+#include "tests.h"
 
 using namespace pradio;
 using namespace pradio::tts;
@@ -52,11 +50,21 @@ PRADIO_TEST(tts, announcer_debounce_and_toggles) {
   cfg.backend = TtsBackendKind::remote_openai;
   cfg.remote_api_key = "";
   ann.configure(cfg);
+  int callback_invocations = 0;
+  ann.set_remote_audio_callback(
+      [&](const std::vector<std::uint8_t>& /*mp3*/, double /*vol*/, double /*est_sec*/) {
+        ++callback_invocations;
+      });
   // Test direct template expansion & quiet-hours gating remain deterministic.
   EXPECT_EQ(format_announcement(cfg.station_template, st, tm1, "Favorites"),
             "Now playing Radio Paradise");
   EXPECT_EQ(format_announcement(cfg.track_template, st, tm2, "Favorites"),
             "Radio Paradise: Cirrus");
+  EXPECT_EQ(callback_invocations, 0);
+
+  // Stop must join cleanly even when no remote audio was started.
+  ann.stop();
+  EXPECT_FALSE(ann.is_speaking(20000));
 }
 
 int main() { return pradio::tests::run(); }

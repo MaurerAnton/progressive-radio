@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.config;
-
 import std;
 import pradio.core;
 import pradio.json;
 import pradio.config;
+
+#include "tests.h"
 
 using namespace pradio;
 
@@ -19,7 +17,7 @@ PRADIO_TEST(config, default_settings_baseline) {
   EXPECT_EQ(defaults.audio.muted, false);
   EXPECT_EQ(defaults.audio.volume_mode, VolumeControlMode::system);
   EXPECT_EQ(defaults.audio.sleep_timer_minutes, 0);
-  EXPECT_EQ(defaults.audio.buffer_ms, 450);
+  EXPECT_EQ(defaults.audio.buffer_ms, 600);
   EXPECT_EQ(defaults.audio.background_playback, true);
   EXPECT_EQ(defaults.audio.keep_screen_on, false);
 

@@ -49,7 +49,7 @@ std::int32_t adts_sample_rate(std::span<const std::uint8_t> data) {
 }
 
 std::int32_t adts_channels(std::span<const std::uint8_t> data) {
-  if (data.size() < 3) {
+  if (data.size() < 4) {
     return 2;
   }
   const std::int32_t ch = ((data[2] & 0x01u) << 2) | ((data[3] >> 6) & 0x03u);

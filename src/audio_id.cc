@@ -427,11 +427,16 @@ std::string parse_shazam_response(const knot::value& root, AudioIdResult& res) {
     }
 
     std::string endpoint = detail::trimmed_url(cfg.endpoint_url);
+    const std::string ep_lower = to_lower_ascii(endpoint);
+    const bool is_default_audd_url =
+        (ep_lower == "https://api.audd.io" || ep_lower == "http://api.audd.io");
     if (cfg.provider == AudioIdProviderKind::audd && endpoint.empty()) {
       endpoint = "https://api.audd.io";
-    } else if (cfg.provider == AudioIdProviderKind::acoustid && endpoint.empty()) {
+    } else if (cfg.provider == AudioIdProviderKind::acoustid &&
+               (endpoint.empty() || is_default_audd_url)) {
       endpoint = "https://api.acoustid.org/v2/lookup";
-    } else if (cfg.provider == AudioIdProviderKind::shazam_compatible && endpoint.empty()) {
+    } else if (cfg.provider == AudioIdProviderKind::shazam_compatible &&
+               (endpoint.empty() || is_default_audd_url)) {
       result.error = "Shazam-compatible provider requires a custom endpoint URL";
       return result;
     }
@@ -440,10 +445,15 @@ std::string parse_shazam_response(const knot::value& root, AudioIdResult& res) {
       return result;
     }
 
+    const std::string final_ep_lower = to_lower_ascii(endpoint);
+    const bool is_local_endpoint =
+        final_ep_lower.contains("127.0.0.1") ||
+        final_ep_lower.contains("localhost") ||
+        final_ep_lower.contains("[::1]");
     const bool needs_key =
         cfg.provider == AudioIdProviderKind::audd ||
         cfg.provider == AudioIdProviderKind::acoustid ||
-        (!endpoint.contains("127.0.0.1") && !endpoint.contains("localhost"));
+        !is_local_endpoint;
     if (needs_key && trim(cfg.api_key).empty()) {
       result.error = "missing API key for audio identification provider";
       return result;
@@ -500,16 +510,15 @@ std::string parse_shazam_response(const knot::value& root, AudioIdResult& res) {
       }
       req.body = knot::to_json_string(knot::value(std::move(body_obj)));
     } else {
-      // AcoustID expects application/x-www-form-urlencoded parameters.
-      // Note: native chromaprint fingerprints are optional overhead; we pass a
-      // compact acoustic hash derived from the PCM snippet as fingerprint data.
-      std::uint64_t hash = 14695981039346656037ULL;
-      for (std::size_t i = 0; i < trimmed.size(); i += std::max<std::size_t>(1, trimmed.size() / 256)) {
-        const auto quantized = static_cast<std::int16_t>(
-            std::clamp(trimmed[i], -1.0f, 1.0f) * 32767.0f);
-        hash ^= static_cast<std::uint64_t>(static_cast<std::uint16_t>(quantized));
-        hash *= 1099511628211ULL;
+      // Official AcoustID requires a libchromaprint fingerprint, which is not
+      // bundled. Fail honestly for api.acoustid.org rather than submitting a
+      // dummy hash; custom AcoustID-compatible proxy endpoints receive WAV.
+      if (final_ep_lower.contains("acoustid.org")) {
+        result.error =
+            "AcoustID requires Chromaprint fingerprinting (not bundled); use AudD or a Shazam-compatible WAV endpoint";
+        return result;
       }
+      const std::string b64 = base64_encode(wav);
       const std::string duration_sec = std::to_string(
           std::max<std::int32_t>(1, max_seconds));
       req.headers.emplace_back("Content-Type", "application/x-www-form-urlencoded");
@@ -517,7 +526,7 @@ std::string parse_shazam_response(const knot::value& root, AudioIdResult& res) {
       req.body = "client=" + net::url_encode(trim(cfg.api_key)) +
                  "&meta=" + net::url_encode("recordings releasegroups") +
                  "&duration=" + net::url_encode(duration_sec) +
-                 "&fingerprint=" + std::format("{:016x}", hash);
+                 "&audio_wav_base64=" + net::url_encode(b64);
     }
 
     const net::HttpResponse resp = net::request(req, stop);

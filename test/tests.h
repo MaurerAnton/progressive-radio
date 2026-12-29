@@ -1,15 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lightweight C++26 module-friendly unit test harness.
-// Included inside the global module fragment before `export module ...;`.
+// Include AFTER `import std;` in a non-module test translation unit so static
+// test registrars run unconditionally before main().
 #ifndef PRADIO_TESTS_H
 #define PRADIO_TESTS_H
-
-#include <cmath>
-#include <cstdio>
-#include <source_location>
-#include <string>
-#include <string_view>
-#include <vector>
 
 namespace pradio::tests {
 
@@ -72,6 +66,11 @@ inline void expect_near(double lhs,
 }
 
 inline int run() {
+  if (registry().empty()) {
+    std::printf("FAIL: 0 test cases registered (harness misconfigured)\n");
+    std::fflush(nullptr);
+    return 1;
+  }
   for (const test_case& tc : registry()) {
     const std::size_t before = failures().size();
     tc.fn();
@@ -80,13 +79,23 @@ inline int run() {
                 tc.name.data());
   }
   if (!failures().empty()) {
-    std::printf("\n%zu of %zu checks failed:\n", failures().size(), checks());
+    std::printf("\n%zu of %zu checks failed across %zu tests:\n",
+                failures().size(), checks(), registry().size());
     for (const std::string& msg : failures()) {
       std::printf("  %s\n", msg.c_str());
     }
+    std::fflush(nullptr);
     return 1;
   }
-  std::printf("\nAll %zu checks passed.\n", checks());
+  if (checks() == 0) {
+    std::printf("\nFAIL: %zu test(s) ran but 0 checks executed.\n",
+                registry().size());
+    std::fflush(nullptr);
+    return 1;
+  }
+  std::printf("\nAll %zu checks passed across %zu tests.\n",
+              checks(), registry().size());
+  std::fflush(nullptr);
   return 0;
 }
 

@@ -732,7 +732,7 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     if (a.auto_reconnect) out.audio.auto_reconnect = *a.auto_reconnect;
     if (a.keep_screen_on) out.audio.keep_screen_on = *a.keep_screen_on;
     if (a.background_playback) out.audio.background_playback = *a.background_playback;
-    if (a.record_duration_sec) out.audio.record_duration_sec = std::clamp<std::int32_t>(*a.record_duration_sec, 1, 3600);
+    if (a.record_duration_sec) out.audio.record_duration_sec = std::clamp<std::int32_t>(*a.record_duration_sec, 0, 86400);
   }
   if (doc.uniqueness) {
     const auto& u = *doc.uniqueness;

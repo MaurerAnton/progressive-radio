@@ -431,7 +431,10 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, strong) PRSpectrumView *spectrumView;
 @property(nonatomic, strong) UIProgressView *noveltyBar;
 @property(nonatomic, strong) UILabel *noveltyCaption;
+@property(nonatomic, strong) UIButton *prevButton;
 @property(nonatomic, strong) UIButton *playStopButton;
+@property(nonatomic, strong) UIButton *nextButton;
+@property(nonatomic, strong) UIButton *shuffleButton;
 @property(nonatomic, strong) UIButton *nextUniqueButton;
 @property(nonatomic, strong) UIButton *muteButton;
 @property(nonatomic, strong) UIButton *markHeardButton;
@@ -439,6 +442,9 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, strong) UIButton *speakButton;
 @property(nonatomic, strong) UIButton *identifyButton;
 @property(nonatomic, strong) UIButton *checkButton;
+@property(nonatomic, strong) UIButton *recordButton;
+@property(nonatomic, strong) UILabel *recordingNote;
+@property(nonatomic, strong) UILabel *translationNote;
 @property(nonatomic, strong) UILabel *audioIdNote;
 @property(nonatomic, strong) UILabel *volumeLabel;
 @property(nonatomic, strong) UISlider *volumeSlider;
@@ -451,20 +457,11 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, copy) NSString *lastToast;
 @property(nonatomic, assign) BOOL sliderDragging;
 @property(nonatomic, assign) NSInteger sleepRemainingSec;
-@property(nonatomic, assign) CFTimeInterval lastExternalVolumeChangeTime;
-@property(nonatomic, assign) float lastAppliedSystemVolume;
-@property(nonatomic, assign) BOOL volumeKvoActive;
 @end
 
 @implementation PRNowPlayingViewController
 
 - (void)dealloc {
-  if (self.volumeKvoActive) {
-    @try {
-      [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"];
-    } @catch (__unused NSException *e) {
-    }
-  }
   [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -477,59 +474,14 @@ static UIView *PRMakeCardView(void) {
                                                         (long)(sleepSec / 60),
                                                         (long)(sleepSec % 60)]
                            : @"Off";
-  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+  self.volumeLabel.text = [NSString stringWithFormat:@"App Volume: %d%%  •  Sleep Timer: %@",
                                                      (int)lround(clamped * 100.0), sleepStr];
-}
-
-- (void)handleSystemVolumeChange:(float)volume {
-  float clamped = MAX(0.0f, MIN(1.0f, volume));
-  __weak typeof(self) weakSelf = self;
-  void (^apply)(void) = ^{
-    __strong typeof(weakSelf) strongSelf = weakSelf;
-    if (!strongSelf) return;
-    strongSelf.lastExternalVolumeChangeTime = CACurrentMediaTime();
-    if (strongSelf.sliderDragging) {
-      return;
-    }
-    [strongSelf updateVolumeUI:clamped];
-    if (strongSelf.lastAppliedSystemVolume < 0.0f ||
-        fabs((double)clamped - (double)strongSelf.lastAppliedSystemVolume) > 0.001) {
-      strongSelf.lastAppliedSystemVolume = clamped;
-      // Synchronize in-app gain and state with hardware volume changes immediately.
-      pradio_ios_set_volume((double)clamped);
-    }
-  };
-  if ([NSThread isMainThread]) {
-    apply();
-  } else {
-    dispatch_async(dispatch_get_main_queue(), apply);
-  }
-}
-
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-  (void)object;
-  (void)change;
-  (void)context;
-  if ([keyPath isEqualToString:@"outputVolume"]) {
-    [self handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
-  }
 }
 
 - (void)viewDidLoad {
   [super viewDidLoad];
   self.title = @"Now Playing";
   self.view.backgroundColor = PRGroupedBackgroundColor();
-  self.lastAppliedSystemVolume = -1.0f;
-  if (!self.volumeKvoActive) {
-    [[AVAudioSession sharedInstance] addObserver:self
-                                      forKeyPath:@"outputVolume"
-                                         options:NSKeyValueObservingOptionNew
-                                         context:NULL];
-    self.volumeKvoActive = YES;
-  }
 
   self.scrollView = [[UIScrollView alloc] init];
   self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -667,9 +619,16 @@ static UIView *PRMakeCardView(void) {
 
   UIStackView *transportRow = [[UIStackView alloc] init];
   transportRow.axis = UILayoutConstraintAxisHorizontal;
-  transportRow.spacing = 10.0;
-  transportRow.distribution = UIStackViewDistributionFill;
+  transportRow.spacing = 8.0;
+  transportRow.distribution = UIStackViewDistributionFillEqually;
   transportRow.alignment = UIStackViewAlignmentFill;
+
+  self.prevButton = PRMakePillButton(@"Prev",
+                                     [UIColor tertiarySystemFillColor],
+                                     [UIColor labelColor]);
+  [self.prevButton addTarget:self
+                      action:@selector(onPrevTapped)
+            forControlEvents:UIControlEventTouchUpInside];
 
   self.playStopButton = PRMakePillButton(@"Play", PRAccentColor(), [UIColor whiteColor]);
   self.playStopButton.titleLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightBold];
@@ -678,12 +637,12 @@ static UIView *PRMakeCardView(void) {
                           action:@selector(onPlayStopTapped)
                 forControlEvents:UIControlEventTouchUpInside];
 
-  self.nextUniqueButton = PRMakePillButton(@"Next Unique",
-                                           [UIColor tertiarySystemFillColor],
-                                           [UIColor labelColor]);
-  [self.nextUniqueButton addTarget:self
-                             action:@selector(onNextUniqueTapped)
-                   forControlEvents:UIControlEventTouchUpInside];
+  self.nextButton = PRMakePillButton(@"Next",
+                                     [UIColor tertiarySystemFillColor],
+                                     [UIColor labelColor]);
+  [self.nextButton addTarget:self
+                      action:@selector(onNextTapped)
+            forControlEvents:UIControlEventTouchUpInside];
 
   self.muteButton = PRMakePillButton(@"Mute",
                                      [UIColor tertiarySystemFillColor],
@@ -692,9 +651,40 @@ static UIView *PRMakeCardView(void) {
                        action:@selector(onMuteTapped)
              forControlEvents:UIControlEventTouchUpInside];
 
+  [transportRow addArrangedSubview:self.prevButton];
   [transportRow addArrangedSubview:self.playStopButton];
-  [transportRow addArrangedSubview:self.nextUniqueButton];
+  [transportRow addArrangedSubview:self.nextButton];
   [transportRow addArrangedSubview:self.muteButton];
+
+  UIStackView *switchRow = [[UIStackView alloc] init];
+  switchRow.axis = UILayoutConstraintAxisHorizontal;
+  switchRow.spacing = 8.0;
+  switchRow.distribution = UIStackViewDistributionFillEqually;
+
+  self.shuffleButton = PRMakePillButton(@"Shuffle",
+                                        [UIColor tertiarySystemFillColor],
+                                        [UIColor labelColor]);
+  [self.shuffleButton addTarget:self
+                         action:@selector(onShuffleTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
+  self.nextUniqueButton = PRMakePillButton(@"Next Unique",
+                                           [UIColor tertiarySystemFillColor],
+                                           [UIColor labelColor]);
+  [self.nextUniqueButton addTarget:self
+                             action:@selector(onNextUniqueTapped)
+                   forControlEvents:UIControlEventTouchUpInside];
+
+  self.recordButton = PRMakePillButton(@"Record",
+                                       [UIColor tertiarySystemFillColor],
+                                       [UIColor labelColor]);
+  [self.recordButton addTarget:self
+                        action:@selector(onRecordTapped)
+              forControlEvents:UIControlEventTouchUpInside];
+
+  [switchRow addArrangedSubview:self.shuffleButton];
+  [switchRow addArrangedSubview:self.nextUniqueButton];
+  [switchRow addArrangedSubview:self.recordButton];
 
   UIStackView *actionsRow1 = [[UIStackView alloc] init];
   actionsRow1.axis = UILayoutConstraintAxisHorizontal;
@@ -748,6 +738,14 @@ static UIView *PRMakeCardView(void) {
   [actionsRow2 addArrangedSubview:self.identifyButton];
   [actionsRow2 addArrangedSubview:self.checkButton];
 
+  self.recordingNote = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+                                   [UIColor secondaryLabelColor]);
+  self.recordingNote.hidden = YES;
+
+  self.translationNote = PRMakeLabel([UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular],
+                                     [UIColor secondaryLabelColor]);
+  self.translationNote.hidden = YES;
+
   self.audioIdNote = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular],
                                  [UIColor tertiaryLabelColor]);
   self.audioIdNote.text = @"Audio ID ready";
@@ -759,8 +757,11 @@ static UIView *PRMakeCardView(void) {
   [stack addArrangedSubview:self.noveltyBar];
   [stack addArrangedSubview:self.noveltyCaption];
   [stack addArrangedSubview:transportRow];
+  [stack addArrangedSubview:switchRow];
   [stack addArrangedSubview:actionsRow1];
   [stack addArrangedSubview:actionsRow2];
+  [stack addArrangedSubview:self.recordingNote];
+  [stack addArrangedSubview:self.translationNote];
   [stack addArrangedSubview:self.audioIdNote];
 
   [self.contentStack addArrangedSubview:card];
@@ -1005,6 +1006,70 @@ static UIView *PRMakeCardView(void) {
   [self.checkButton setTitle:(checkingAI ? @"Checking..." : @"Check AI")
                     forState:UIControlStateNormal];
 
+  BOOL recording = [state[@"recording_active"] isKindOfClass:[NSNumber class]] &&
+                   [state[@"recording_active"] boolValue];
+  NSInteger recSec = [state[@"recording_elapsed_sec"] isKindOfClass:[NSNumber class]]
+                         ? [state[@"recording_elapsed_sec"] integerValue]
+                         : 0;
+  [self.recordButton setTitle:(recording
+                                   ? [NSString stringWithFormat:@"Stop %02ld:%02ld",
+                                                                (long)(recSec / 60),
+                                                                (long)(recSec % 60)]
+                                   : @"Record")
+                     forState:UIControlStateNormal];
+  self.recordButton.backgroundColor =
+      recording ? [UIColor systemRedColor] : [UIColor tertiarySystemFillColor];
+  [self.recordButton setTitleColor:(recording ? [UIColor whiteColor] : [UIColor labelColor])
+                          forState:UIControlStateNormal];
+
+  NSString *recStatus = [state[@"recording_status"] isKindOfClass:[NSString class]]
+                            ? state[@"recording_status"]
+                            : @"";
+  self.recordingNote.hidden = (recStatus.length == 0);
+  self.recordingNote.text = recStatus;
+  self.recordingNote.textColor = recording ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+
+  NSMutableArray<NSString *> *trLines = [NSMutableArray array];
+  NSString *trStation = [state[@"translated_station_name"] isKindOfClass:[NSString class]]
+                            ? state[@"translated_station_name"]
+                            : @"";
+  NSString *trTrack = [state[@"translated_track_title"] isKindOfClass:[NSString class]]
+                          ? state[@"translated_track_title"]
+                          : @"";
+  NSString *trSpeech = [state[@"stream_transcript"] isKindOfClass:[NSString class]]
+                           ? state[@"stream_transcript"]
+                           : @"";
+  NSString *trStream = [state[@"stream_translation"] isKindOfClass:[NSString class]]
+                           ? state[@"stream_translation"]
+                           : @"";
+  NSString *trStatus = [state[@"translation_status"] isKindOfClass:[NSString class]]
+                           ? state[@"translation_status"]
+                           : @"";
+  NSString *trMetaStatus = [state[@"metadata_translation_status"] isKindOfClass:[NSString class]]
+                               ? state[@"metadata_translation_status"]
+                               : @"";
+  NSDictionary *trSettings = [settings[@"translation"] isKindOfClass:[NSDictionary class]]
+                                 ? settings[@"translation"]
+                                 : nil;
+  BOOL showOriginal = ![trSettings[@"show_original"] isKindOfClass:[NSNumber class]] ||
+                      [trSettings[@"show_original"] boolValue];
+  if (trStation.length > 0) [trLines addObject:[NSString stringWithFormat:@"Station: %@", trStation]];
+  if (trTrack.length > 0) [trLines addObject:[NSString stringWithFormat:@"Track: %@", trTrack]];
+  if (trSpeech.length > 0 && showOriginal) {
+    [trLines addObject:[NSString stringWithFormat:@"Speech: %@", trSpeech]];
+  }
+  if (trStream.length > 0) [trLines addObject:[NSString stringWithFormat:@"Translated: %@", trStream]];
+  if (trStatus.length > 0 && ![trStatus isEqualToString:@"Stopped"]) {
+    [trLines addObject:trStatus];
+  } else if (trMetaStatus.length > 0 && trStation.length == 0 && trTrack.length == 0) {
+    [trLines addObject:trMetaStatus];
+  }
+  self.translationNote.hidden = (trLines.count == 0);
+  self.translationNote.text = [trLines componentsJoinedByString:@"\n"];
+  BOOL trInFlight = [state[@"translation_in_flight"] isKindOfClass:[NSNumber class]] &&
+                    [state[@"translation_in_flight"] boolValue];
+  self.translationNote.textColor = trInFlight ? PRAccentColor() : [UIColor secondaryLabelColor];
+
   NSString *audioIdStatus = [state[@"audio_id_status"] isKindOfClass:[NSString class]]
                                 ? state[@"audio_id_status"]
                                 : @"";
@@ -1059,16 +1124,8 @@ static UIView *PRMakeCardView(void) {
                                                         (long)(sleepSec % 60)]
                            : @"Off";
   float stateVolume = MAX(0.0f, MIN(1.0f, (float)volume));
-  float displayVolume = stateVolume;
-  if (self.sliderDragging) {
-    displayVolume = self.volumeSlider.value;
-  } else if (CACurrentMediaTime() - self.lastExternalVolumeChangeTime < 0.35 &&
-             fabs((double)stateVolume - (double)self.volumeSlider.value) > 0.005) {
-    // Avoid overwriting an immediate external hardware volume update with a
-    // slightly stale state snapshot from the 100 ms tick.
-    displayVolume = self.volumeSlider.value;
-  }
-  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+  float displayVolume = self.sliderDragging ? self.volumeSlider.value : stateVolume;
+  self.volumeLabel.text = [NSString stringWithFormat:@"App Volume: %d%%  •  Sleep Timer: %@",
                                                      (int)lround(displayVolume * 100.0), sleepStr];
   if (!self.sliderDragging) {
     self.volumeSlider.value = displayVolume;
@@ -1105,12 +1162,28 @@ static UIView *PRMakeCardView(void) {
   }
 }
 
+- (void)onPrevTapped {
+  pradio_ios_previous_station();
+}
+
 - (void)onPlayStopTapped {
   pradio_ios_toggle_play_stop();
 }
 
+- (void)onNextTapped {
+  pradio_ios_next_station();
+}
+
+- (void)onShuffleTapped {
+  pradio_ios_shuffle_station();
+}
+
 - (void)onNextUniqueTapped {
   pradio_ios_next_unique();
+}
+
+- (void)onRecordTapped {
+  pradio_ios_toggle_recording();
 }
 
 - (void)onMuteTapped {
@@ -1144,7 +1217,6 @@ static UIView *PRMakeCardView(void) {
 
 - (void)onVolumeTouchUp:(UISlider *)sender {
   self.sliderDragging = NO;
-  self.lastAppliedSystemVolume = -1.0f;
   pradio_ios_set_volume((double)sender.value);
   [self updateVolumeUI:(float)sender.value];
 }
@@ -1157,7 +1229,7 @@ static UIView *PRMakeCardView(void) {
                                                         (long)(sleepSec / 60),
                                                         (long)(sleepSec % 60)]
                            : @"Off";
-  self.volumeLabel.text = [NSString stringWithFormat:@"Volume: %d%%  •  Sleep Timer: %@",
+  self.volumeLabel.text = [NSString stringWithFormat:@"App Volume: %d%%  •  Sleep Timer: %@",
                                                      (int)lround((double)sender.value * 100.0),
                                                      sleepStr];
 }
@@ -3579,7 +3651,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.6.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.7.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3697,7 +3769,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 1) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.6.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.7.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];
@@ -3946,7 +4018,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
 #pragma mark - AppDelegate
 
-@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@interface AppDelegate : UIResponder <UIApplicationDelegate, AVSpeechSynthesizerDelegate>
 @property(nonatomic, strong) UIWindow *window;
 @property(nonatomic, strong) UITabBarController *tabController;
 @property(nonatomic, strong) PRNowPlayingViewController *nowPlayingVC;
@@ -3960,7 +4032,8 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 @property(nonatomic, strong) NSTimer *tickTimer;
 @property(nonatomic, assign) BOOL wasPlayingBeforeInterruption;
 @property(nonatomic, copy) NSString *lastNowPlayingSignature;
-@property(nonatomic, assign) BOOL volumeKvoActive;
+@property(nonatomic, assign) float ttsRate;
+@property(nonatomic, assign) float ttsVolume;
 @end
 
 @implementation AppDelegate
@@ -3980,6 +4053,9 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   pradio_ios_init(docsDir.UTF8String, cacheDir.UTF8String);
 
   self.speechSynth = [[AVSpeechSynthesizer alloc] init];
+  self.speechSynth.delegate = self;
+  self.ttsRate = 1.0f;
+  self.ttsVolume = 0.9f;
   self.lastNowPlayingSignature = @"";
 
   [self setupAudioSession];
@@ -4095,7 +4171,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
   [cc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
     (void)event;
-    pradio_ios_toggle_play_stop();
+    pradio_ios_play();
     return MPRemoteCommandHandlerStatusSuccess;
   }];
   [cc.pauseCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
@@ -4138,24 +4214,30 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
          selector:@selector(onRouteChange:)
              name:AVAudioSessionRouteChangeNotification
            object:nil];
-  if (!self.volumeKvoActive) {
-    [[AVAudioSession sharedInstance] addObserver:self
-                                      forKeyPath:@"outputVolume"
-                                         options:NSKeyValueObservingOptionNew
-                                         context:NULL];
-    self.volumeKvoActive = YES;
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+  didStartSpeechUtterance:(AVSpeechUtterance *)utterance {
+  (void)synthesizer;
+  (void)utterance;
+  pradio_ios_set_ducking(1);
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+ didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+  (void)synthesizer;
+  (void)utterance;
+  if (!synthesizer.isSpeaking) {
+    pradio_ios_set_ducking(0);
   }
 }
 
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-  (void)object;
-  (void)change;
-  (void)context;
-  if ([keyPath isEqualToString:@"outputVolume"]) {
-    [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+ didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+  (void)synthesizer;
+  (void)utterance;
+  if (!synthesizer.isSpeaking) {
+    pradio_ios_set_ducking(0);
   }
 }
 
@@ -4248,8 +4330,10 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
     pradio_ios_free_string(ann);
     if (text.length > 0) {
       AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:text];
-      utterance.rate = AVSpeechUtteranceDefaultSpeechRate;
-      utterance.volume = 1.0;
+      float scaledRate = AVSpeechUtteranceDefaultSpeechRate * MAX(0.5f, MIN(2.0f, self.ttsRate));
+      utterance.rate = MAX(AVSpeechUtteranceMinimumSpeechRate,
+                           MIN(AVSpeechUtteranceMaximumSpeechRate, scaledRate));
+      utterance.volume = MAX(0.0f, MIN(1.0f, self.ttsVolume));
       [self.speechSynth speakUtterance:utterance];
     }
   }
@@ -4263,6 +4347,27 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   NSDictionary *state =
       [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
   if (![state isKindOfClass:[NSDictionary class]]) return;
+
+  NSDictionary *settings = [state[@"settings"] isKindOfClass:[NSDictionary class]]
+                               ? state[@"settings"]
+                               : nil;
+  NSDictionary *audioSettings = [settings[@"audio"] isKindOfClass:[NSDictionary class]]
+                                    ? settings[@"audio"]
+                                    : nil;
+  BOOL keepScreenOn = [audioSettings[@"keep_screen_on"] isKindOfClass:[NSNumber class]] &&
+                      [audioSettings[@"keep_screen_on"] boolValue];
+  if ([UIApplication sharedApplication].idleTimerDisabled != keepScreenOn) {
+    [UIApplication sharedApplication].idleTimerDisabled = keepScreenOn;
+  }
+  NSDictionary *ttsSettings = [settings[@"tts"] isKindOfClass:[NSDictionary class]]
+                                  ? settings[@"tts"]
+                                  : nil;
+  if ([ttsSettings[@"rate"] isKindOfClass:[NSNumber class]]) {
+    self.ttsRate = [ttsSettings[@"rate"] floatValue];
+  }
+  if ([ttsSettings[@"volume"] isKindOfClass:[NSNumber class]]) {
+    self.ttsVolume = [ttsSettings[@"volume"] floatValue];
+  }
 
   UIViewController *selected = self.tabController.selectedViewController;
   if ([selected isKindOfClass:[PRStateViewController class]]) {
@@ -4328,18 +4433,11 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
 - (void)applicationWillEnterForeground:(UIApplication *)application {
   (void)application;
-  [self.nowPlayingVC handleSystemVolumeChange:[AVAudioSession sharedInstance].outputVolume];
 }
 
 - (void)applicationWillTerminate:(UIApplication *)application {
   (void)application;
-  if (self.volumeKvoActive) {
-    @try {
-      [[AVAudioSession sharedInstance] removeObserver:self forKeyPath:@"outputVolume"];
-    } @catch (__unused NSException *e) {
-    }
-    self.volumeKvoActive = NO;
-  }
+  [UIApplication sharedApplication].idleTimerDisabled = NO;
   [self.tickTimer invalidate];
   [self.audioEngine stop];
   pradio_ios_shutdown();

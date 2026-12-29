@@ -53,6 +53,6 @@ jobs:
       - name: Build and run CTest unit tests
         run: |
           cmake --build build --parallel 4 -- -k 0
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --verbose
       - name: Android packaging checks on host
         run: python3 test/android_apk_test.py

@@ -71,7 +71,7 @@ public:
 
     announcer_.configure(state_.settings.tts);
     announcer_.set_remote_audio_callback(
-        [this](const std::vector<std::uint8_t>& mp3_bytes, double volume) {
+        [this](const std::vector<std::uint8_t>& mp3_bytes, double volume, double /*estimated_sec*/) {
           decode_and_play_remote_tts(mp3_bytes, volume);
         });
 
@@ -249,6 +249,9 @@ public:
     if (stream_translation_worker_.joinable()) {
       stream_translation_worker_.request_stop();
     }
+    if (directory_worker_.joinable()) directory_worker_.join();
+    if (llm_worker_.joinable()) llm_worker_.join();
+    if (audio_id_worker_.joinable()) audio_id_worker_.join();
     if (catalog_boot_worker_.joinable()) catalog_boot_worker_.join();
     if (catalog_worker_.joinable()) catalog_worker_.join();
     if (facets_worker_.joinable()) facets_worker_.join();
@@ -572,14 +575,16 @@ private:
                 start_station(m.station, true, now_ms);
               },
               [&](const req::StopPlayback&) {
-                finish_recording(now_ms, true);
-                engine_.stop();
-                prober_.stop();
-                state_.playback_state = PlaybackState::stopped;
-                state_.playback_detail = "Stopped";
-                clear_stream_translation("Stopped");
-                sync_background_service(false);
-                dirty_ = true;
+                stop_playback(now_ms);
+              },
+              [&](const req::PrevStation&) {
+                switch_station_relative(-1, now_ms);
+              },
+              [&](const req::NextStation&) {
+                switch_station_relative(1, now_ms);
+              },
+              [&](const req::ShuffleStation&) {
+                shuffle_station(now_ms);
               },
               [&](const req::ToggleMute&) {
                 state_.settings.audio.muted = !state_.settings.audio.muted;
@@ -990,6 +995,9 @@ private:
                 state_.vault_blocks = 0;
                 state_.vault_landmarks = 0;
                 state_.current_track_marked_heard = false;
+                if (state_.settings.uniqueness.persist_fingerprints) {
+                  (void)vault_.save_binary(vault_path());
+                }
                 show_toast("Cleared fingerprint vault");
               },
               [&](const req::SaveFingerprintVault&) {
@@ -1144,10 +1152,17 @@ private:
               },
               [&](const req::ResetSettings&) {
                 finish_recording(now_ms, true);
+                sleep_deadline_ms_ = 0;
+                state_.sleep_remaining_sec = 0;
+                state_.show_custom_sleep_dialog = false;
+                state_.show_custom_sleep_form = false;
                 ++translation_generation_;
                 cancel_translation_workers();
                 clear_translation_state();
                 state_.settings = config::default_settings();
+                state_.audio_id_status = "Audio ID is off (configure in Settings > Audio ID)";
+                last_auto_id_key_.clear();
+                last_auto_id_attempt_ms_ = 0;
                 ++state_.settings_reset_epoch;
                 refresh_theme();
                 engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
@@ -1219,6 +1234,10 @@ private:
     switch (section) {
       case 0:
         state_.settings.audio = defaults.audio;
+        sleep_deadline_ms_ = 0;
+        state_.sleep_remaining_sec = 0;
+        state_.show_custom_sleep_dialog = false;
+        state_.show_custom_sleep_form = false;
         engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
         engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
         apply_engine_volume();
@@ -1255,8 +1274,21 @@ private:
         clear_translation_state();
         break;
       default:
+        finish_recording(now_epoch_ms(), true);
+        sleep_deadline_ms_ = 0;
+        state_.sleep_remaining_sec = 0;
+        state_.show_custom_sleep_dialog = false;
+        state_.show_custom_sleep_form = false;
+        ++translation_generation_;
+        cancel_translation_workers();
+        clear_translation_state();
         state_.settings = defaults;
         refresh_theme();
+        engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+        engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+        apply_engine_volume();
+        engine_.set_muted(state_.settings.audio.muted);
+        platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
         announcer_.configure(state_.settings.tts);
         state_.audio_id_status = "Audio ID is off (configure in Settings > Audio ID)";
         last_auto_id_key_.clear();
@@ -1496,7 +1528,10 @@ private:
                                         folder_name(state_.settings.uniqueness.active_folder_id),
                                         now_ms);
           }
-          sync_background_service(state_.playback_state == PlaybackState::playing);
+          sync_background_service(
+              state_.playback_state == PlaybackState::playing ||
+              state_.playback_state == PlaybackState::buffering ||
+              state_.playback_state == PlaybackState::connecting);
           schedule_metadata_translation(now_ms, false);
         }
         dirty_ = true;
@@ -1533,7 +1568,8 @@ private:
       state_.acoustic.matched_station_id = match.matched_station_id;
       state_.acoustic.matched_title = match.matched_title;
 
-      if (match.novelty_score >= state_.settings.uniqueness.novelty_threshold &&
+      if (state_.settings.uniqueness.mode != UniquenessMode::off &&
+          match.novelty_score >= state_.settings.uniqueness.novelty_threshold &&
           match.heuristic_type != ContentType::silence &&
           match.heuristic_type != ContentType::ad) {
         const std::string sid = state_.current_station ? state_.current_station->id : std::string{};
@@ -1725,6 +1761,16 @@ private:
     f.reverse = (f.order != "name");
 
     if (!state_.catalog_stations.empty()) {
+      // Cancel any in-flight remote search so stale network responses cannot
+      // overwrite the local catalog slice.
+      if (directory_worker_.joinable()) {
+        directory_worker_.request_stop();
+        directory_worker_.join();
+      }
+      {
+        std::scoped_lock lock(async_mu_);
+        pending_directory_.reset();
+      }
       // Local filtering clamps limit to [1, 1000], so request one extra row
       // beyond the page size to detect whether another page exists.
       directory::SearchFilter page_filter = f;
@@ -1736,9 +1782,14 @@ private:
         page.resize(static_cast<std::size_t>(page_size));
       }
       if (req_msg.append) {
-        state_.directory_results.insert(state_.directory_results.end(),
-                                        std::make_move_iterator(page.begin()),
-                                        std::make_move_iterator(page.end()));
+        std::unordered_set<std::string> seen;
+        seen.reserve(state_.directory_results.size() + page.size());
+        for (const auto& s : state_.directory_results) seen.insert(s.id);
+        for (auto& s : page) {
+          if (seen.insert(s.id).second) {
+            state_.directory_results.push_back(std::move(s));
+          }
+        }
       } else {
         state_.directory_results = std::move(page);
       }
@@ -2019,9 +2070,14 @@ private:
       if (*dir_done) {
         const std::size_t got = (*dir_done)->size();
         if (dir_append) {
-          state_.directory_results.insert(state_.directory_results.end(),
-                                          std::make_move_iterator((*dir_done)->begin()),
-                                          std::make_move_iterator((*dir_done)->end()));
+          std::unordered_set<std::string> seen;
+          seen.reserve(state_.directory_results.size() + (*dir_done)->size());
+          for (const auto& s : state_.directory_results) seen.insert(s.id);
+          for (auto& s : **dir_done) {
+            if (seen.insert(s.id).second) {
+              state_.directory_results.push_back(std::move(s));
+            }
+          }
         } else {
           state_.directory_results = std::move(**dir_done);
         }
@@ -2075,7 +2131,10 @@ private:
           state_.current_track.artist = aid_done->artist;
           state_.current_track.title = aid_done->title;
           state_.current_track.updated_epoch_ms = now_ms;
-          sync_background_service(state_.playback_state == PlaybackState::playing);
+          sync_background_service(
+              state_.playback_state == PlaybackState::playing ||
+              state_.playback_state == PlaybackState::buffering ||
+              state_.playback_state == PlaybackState::connecting);
           last_track_announced_.clear();
           // Replace the placeholder history entry created on station start,
           // or append the recognized song to the track log.
@@ -2113,6 +2172,9 @@ private:
 
   struct MetadataTranslationResult {
     std::string key;
+    std::string target_language;
+    std::string orig_station_name;
+    std::string orig_track_title;
     std::string station_name;
     std::string track_title;
     std::string error;
@@ -2250,21 +2312,25 @@ private:
     }
     const LlmConfig cfg = state_.settings.llm;
     const std::string lang = tcfg.target_language;
+    const double temp = tcfg.temperature;
     const std::uint64_t gen = ++translation_generation_;
     metadata_worker_running_.store(true, std::memory_order_release);
     state_.metadata_translation_status = "Translating metadata...";
     dirty_ = true;
     metadata_translation_worker_ = std::jthread(
-        [this, cfg, lang, station_name, track_title, cached_station, cached_track, key, gen](
+        [this, cfg, lang, temp, station_name, track_title, cached_station, cached_track, key, gen](
             std::stop_token stop) {
           MetadataTranslationResult res;
           res.key = key;
+          res.target_language = lang;
+          res.orig_station_name = station_name;
+          res.orig_track_title = track_title;
           res.generation = gen;
           if (!station_name.empty()) {
             if (!cached_station.empty()) {
               res.station_name = cached_station;
             } else {
-              auto tr = translate::translate_text(cfg, station_name, lang, stop);
+              auto tr = translate::translate_text(cfg, station_name, lang, stop, temp);
               if (!tr) {
                 if (!stop.stop_requested()) res.error = tr.error();
               } else {
@@ -2276,7 +2342,7 @@ private:
             if (!cached_track.empty()) {
               res.track_title = cached_track;
             } else {
-              auto tr = translate::translate_text(cfg, track_title, lang, stop);
+              auto tr = translate::translate_text(cfg, track_title, lang, stop, temp);
               if (!tr) {
                 if (!stop.stop_requested() && res.error.empty()) res.error = tr.error();
               } else {
@@ -2326,8 +2392,23 @@ private:
     }
     const auto& tcfg = state_.settings.translation;
     if (meta_done) {
-      if (meta_done->generation == translation_generation_ && tcfg.enabled &&
-          tcfg.translate_metadata && state_.current_station) {
+      if (meta_done->error.empty()) {
+        if (!meta_done->orig_station_name.empty() && !meta_done->station_name.empty()) {
+          store_metadata_cache(meta_done->orig_station_name, meta_done->target_language,
+                               meta_done->station_name);
+        }
+        if (!meta_done->orig_track_title.empty() && !meta_done->track_title.empty()) {
+          store_metadata_cache(meta_done->orig_track_title, meta_done->target_language,
+                               meta_done->track_title);
+        }
+      }
+      const std::string current_key =
+          tcfg.target_language + "|" +
+          (state_.current_station ? state_.current_station->id : std::string{}) + "|" +
+          (state_.current_station ? state_.current_station->name : std::string{}) + "|" +
+          state_.current_track.raw_title;
+      if (meta_done->generation == translation_generation_ && meta_done->key == current_key &&
+          tcfg.enabled && tcfg.translate_metadata && state_.current_station) {
         if (!meta_done->error.empty()) {
           state_.metadata_translation_status =
               "Metadata translation error: " + meta_done->error;
@@ -2335,29 +2416,20 @@ private:
           state_.translated_station_name = meta_done->station_name;
           state_.translated_track_title = meta_done->track_title;
           state_.metadata_translation_status = "Metadata translated";
-          if (!state_.current_station->name.empty()) {
-            store_metadata_cache(state_.current_station->name, tcfg.target_language,
-                                 meta_done->station_name);
-          }
-          if (!state_.current_track.raw_title.empty()) {
-            store_metadata_cache(state_.current_track.raw_title, tcfg.target_language,
-                                 meta_done->track_title);
-          }
         }
         dirty_ = true;
       }
       if (!pending_metadata_translation_key_.empty()) {
-        const std::string key = std::exchange(pending_metadata_translation_key_, std::string{});
-        const std::string current_key =
-            tcfg.target_language + "|" +
-            (state_.current_station ? state_.current_station->id : std::string{}) + "|" +
-            (state_.current_station ? state_.current_station->name : std::string{}) + "|" +
-            state_.current_track.raw_title;
-        if (key != current_key) {
+        pending_metadata_translation_key_.clear();
+        if (meta_done->key != current_key && tcfg.enabled && tcfg.translate_metadata) {
           last_metadata_translation_key_.clear();
           schedule_metadata_translation(now_ms, true);
         }
       }
+    }
+    if (metadata_translation_worker_.joinable() &&
+        !metadata_worker_running_.load(std::memory_order_acquire)) {
+      metadata_translation_worker_.join();
     }
     if (meta_done && state_.translation_status.empty() && tcfg.enabled && tcfg.translate_stream &&
         state_.playback_state == PlaybackState::playing) {
@@ -2460,7 +2532,8 @@ private:
             res.transcript = *tr;
             if (!res.transcript.empty() && !stop.stop_requested()) {
               auto translated =
-                  translate::translate_text(lcopy, res.transcript, tcopy.target_language, stop);
+                  translate::translate_text(lcopy, res.transcript, tcopy.target_language,
+                                            stop, tcopy.temperature);
               if (!translated) {
                 if (!stop.stop_requested()) res.error = translated.error();
               } else {
@@ -2482,8 +2555,8 @@ private:
     std::filesystem::create_directories(dir, ec);
     const std::string filename = std::format("radio-{}.wav", now_ms);
     const std::string path = (dir / filename).string();
-    const std::int32_t duration = std::clamp<std::int32_t>(
-        state_.settings.audio.record_duration_sec, 1, 3600);
+    const std::int32_t raw_dur = state_.settings.audio.record_duration_sec;
+    const std::int32_t duration = (raw_dur <= 0) ? 0 : std::clamp<std::int32_t>(raw_dur, 1, 86400);
     if (!engine_.start_recording(path, duration)) {
       state_.recording_active = false;
       state_.recording_status = "Recording failed to start";
@@ -2491,12 +2564,18 @@ private:
       dirty_ = true;
       return;
     }
+    recording_limit_sec_ = duration;
     state_.recording_active = true;
     state_.recording_elapsed_sec = 0;
     state_.recording_path = path;
-    state_.recording_status = std::format("Recording {} (limit {})",
-                                          filename, format_clock(duration));
-    show_toast(std::format("Recording started (up to {})", format_clock(duration)), 4000);
+    if (duration == 0) {
+      state_.recording_status = std::format("Recording {} (Unlimited)", filename);
+      show_toast("Recording started (Unlimited)", 4000);
+    } else {
+      state_.recording_status = std::format("Recording {} (limit {})",
+                                            filename, format_clock(duration));
+      show_toast(std::format("Recording started (up to {})", format_clock(duration)), 4000);
+    }
     dirty_ = true;
   }
 
@@ -2532,56 +2611,91 @@ private:
     const std::int32_t elapsed = engine_.recording_elapsed_sec();
     if (elapsed != state_.recording_elapsed_sec) {
       state_.recording_elapsed_sec = elapsed;
-      const std::int32_t limit = std::clamp<std::int32_t>(
-          state_.settings.audio.record_duration_sec, 1, 3600);
       const std::string name = std::filesystem::path(state_.recording_path).filename().string();
-      state_.recording_status =
-          std::format("Recording {} ({}/{})", name, format_clock(elapsed), format_clock(limit));
+      if (recording_limit_sec_ <= 0) {
+        state_.recording_status =
+            std::format("Recording {} ({} / Unlimited)", name, format_clock(elapsed));
+      } else {
+        state_.recording_status =
+            std::format("Recording {} ({}/{})", name, format_clock(elapsed),
+                        format_clock(recording_limit_sec_));
+      }
       dirty_ = true;
     }
   }
 
+  void stop_playback(std::int64_t now_ms) {
+    finish_recording(now_ms, true);
+    engine_.stop();
+    prober_.stop();
+    state_.playback_state = PlaybackState::stopped;
+    state_.playback_detail = "Stopped";
+    ++translation_generation_;
+    if (metadata_translation_worker_.joinable()) {
+      metadata_translation_worker_.request_stop();
+    }
+    state_.translated_station_name.clear();
+    state_.translated_track_title.clear();
+    state_.metadata_translation_status.clear();
+    last_metadata_translation_key_.clear();
+    pending_metadata_translation_key_.clear();
+    clear_stream_translation("Stopped");
+    sync_background_service(false);
+    dirty_ = true;
+  }
+
   void poll_media_commands(std::int64_t now_ms) {
-    const platform::MediaCommand cmd = platform::take_media_command();
-    if (cmd == platform::MediaCommand::none) return;
-    if (cmd == platform::MediaCommand::toggle_play_pause) {
-      const bool active = state_.playback_state == PlaybackState::playing ||
-                          state_.playback_state == PlaybackState::connecting ||
-                          state_.playback_state == PlaybackState::buffering;
-      if (active) {
-        finish_recording(now_ms, true);
-        engine_.stop();
-        prober_.stop();
-        state_.playback_state = PlaybackState::stopped;
-        state_.playback_detail = "Stopped";
-        clear_stream_translation("Stopped");
-        sync_background_service(false);
-        dirty_ = true;
-      } else if (state_.current_station) {
-        start_station(*state_.current_station, true, now_ms);
-      } else if (!state_.library.saved_stations.empty()) {
-        start_station(state_.library.saved_stations.front(), true, now_ms);
+    for (;;) {
+      const platform::MediaCommand cmd = platform::take_media_command();
+      if (cmd == platform::MediaCommand::none) break;
+      if (cmd == platform::MediaCommand::toggle_play_pause) {
+        const bool active = state_.playback_state == PlaybackState::playing ||
+                            state_.playback_state == PlaybackState::connecting ||
+                            state_.playback_state == PlaybackState::buffering;
+        if (active) {
+          stop_playback(now_ms);
+        } else if (state_.current_station) {
+          start_station(*state_.current_station, true, now_ms);
+        } else if (!state_.library.saved_stations.empty()) {
+          start_station(state_.library.saved_stations.front(), true, now_ms);
+        }
+      } else if (cmd == platform::MediaCommand::next_station) {
+        switch_station_relative(1, now_ms);
+      } else if (cmd == platform::MediaCommand::previous_station) {
+        switch_station_relative(-1, now_ms);
+      } else if (cmd == platform::MediaCommand::stop) {
+        stop_playback(now_ms);
       }
+    }
+  }
+
+  void shuffle_station(std::int64_t now_ms) {
+    std::vector<Station> list = stations_in_folder(state_.settings.uniqueness.active_folder_id);
+    if (list.size() <= 1) {
+      list = state_.library.saved_stations;
+    }
+    if (list.empty()) {
+      show_toast("No stations available to shuffle");
       return;
     }
-    if (cmd == platform::MediaCommand::next_station) {
-      switch_station_relative(1, now_ms);
+    if (list.size() == 1) {
+      start_station(list.front(), true, now_ms);
+      show_toast("Playing " + list.front().name);
       return;
     }
-    if (cmd == platform::MediaCommand::previous_station) {
-      switch_station_relative(-1, now_ms);
-      return;
+    const std::string cur_id = state_.current_station ? state_.current_station->id : std::string{};
+    std::vector<std::size_t> candidates;
+    candidates.reserve(list.size());
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (list[i].id != cur_id) candidates.push_back(i);
     }
-    if (cmd == platform::MediaCommand::stop) {
-      finish_recording(now_ms, true);
-      engine_.stop();
-      prober_.stop();
-      state_.playback_state = PlaybackState::stopped;
-      state_.playback_detail = "Stopped";
-      clear_stream_translation("Stopped");
-      sync_background_service(false);
-      dirty_ = true;
-    }
+    if (candidates.empty()) candidates.push_back(0);
+    std::mt19937_64 rng(static_cast<std::uint64_t>(now_ms) ^
+                        static_cast<std::uint64_t>(shuffle_counter_++ * 0x9e3779b97f4a7c15ULL));
+    std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
+    const Station target = list[candidates[dist(rng)]];
+    start_station(target, true, now_ms);
+    show_toast("Shuffled to " + target.name);
   }
 
   void switch_station_relative(int delta, std::int64_t now_ms) {
@@ -2678,14 +2792,17 @@ private:
     audio::StreamDecoder dec;
     dec.reset(AudioCodec::mp3);
     dec.feed(mp3_bytes);
-    const auto chunks = dec.decode_available();
-    for (const auto& c : chunks) {
-      if (c.samples.empty()) continue;
-      std::vector<float> scaled = c.samples;
-      const float g = static_cast<float>(std::clamp(volume, 0.0, 1.0));
-      for (float& s : scaled) s *= g;
-      engine_.push_announcer_pcm(scaled, c.sample_rate, c.channels);
-    }
+    const float g = static_cast<float>(std::clamp(volume, 0.0, 1.0));
+    auto emit = [&](const std::vector<audio::PcmChunk>& chunks) {
+      for (const auto& c : chunks) {
+        if (c.samples.empty()) continue;
+        std::vector<float> scaled = c.samples;
+        for (float& s : scaled) s *= g;
+        engine_.push_announcer_pcm(scaled, c.sample_rate, c.channels);
+      }
+    };
+    emit(dec.decode_available());
+    emit(dec.flush());
   }
 
   std::mutex translation_mu_;
@@ -2758,6 +2875,8 @@ private:
   std::int64_t last_volume_request_ms_ = -1000000;
   double last_hw_volume_ = 0.85;
   std::int64_t sleep_deadline_ms_ = 0;
+  std::int32_t recording_limit_sec_ = 300;
+  std::uint64_t shuffle_counter_ = 1;
   std::int64_t toast_expires_ms_ = 0;
   std::int64_t settings_save_due_ms_ = 0;
   bool bg_service_active_ = false;

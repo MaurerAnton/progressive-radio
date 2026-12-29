@@ -58,6 +58,31 @@ using skiff::nodes::Mark;
   return s;
 }
 
+[[nodiscard]] inline IconShape previous() {
+  IconShape s;
+  s.marks.push_back(Mark{mark::line{-5.5f, -6.0f, -5.5f, 6.0f}, 2.2f, false});
+  s.marks.push_back(Mark{
+      mark::path{{
+          step::move{7.0f, -6.0f},
+          step::line{-2.0f, 0.0f},
+          step::line{7.0f, 6.0f},
+          step::close{},
+      }},
+      1.6f,
+      true,
+  });
+  return s;
+}
+
+[[nodiscard]] inline IconShape shuffle() {
+  IconShape s;
+  s.marks.push_back(Mark{mark::line{-7.5f, -4.5f, 7.0f, 4.5f}, 1.8f, false});
+  s.marks.push_back(Mark{mark::line{-7.5f, 4.5f, 7.0f, -4.5f}, 1.8f, false});
+  s.marks.push_back(Mark{mark::line{4.0f, -6.5f, 7.5f, -4.5f}, 1.8f, false});
+  s.marks.push_back(Mark{mark::line{4.0f, 6.5f, 7.5f, 4.5f}, 1.8f, false});
+  return s;
+}
+
 [[nodiscard]] inline IconShape heart() {
   IconShape s;
   s.marks.push_back(Mark{

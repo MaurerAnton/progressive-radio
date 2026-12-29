@@ -19,6 +19,9 @@ struct PlayDirectStation {
 };
 
 struct StopPlayback {};
+struct PrevStation {};
+struct NextStation {};
+struct ShuffleStation {};
 struct ToggleMute {};
 struct SetVolume {
   double volume = 0.85;
@@ -214,6 +217,9 @@ using Request = std::variant<
     req::PlayStation,
     req::PlayDirectStation,
     req::StopPlayback,
+    req::PrevStation,
+    req::NextStation,
+    req::ShuffleStation,
     req::ToggleMute,
     req::SetVolume,
     req::AdjustVolume,

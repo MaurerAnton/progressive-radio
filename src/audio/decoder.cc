@@ -244,6 +244,7 @@ class StreamDecoder {
         id3_state_(other.id3_state_),
         id3_skip_remaining_(other.id3_skip_remaining_),
         id3_header_buf_(std::move(other.id3_header_buf_)),
+        pending_pre_id3_(std::move(other.pending_pre_id3_)),
         id3_done_(other.id3_done_),
         mp3_inited_(other.mp3_inited_),
         mp3_samples_(std::move(other.mp3_samples_)),
@@ -265,6 +266,7 @@ class StreamDecoder {
       id3_state_ = other.id3_state_;
       id3_skip_remaining_ = other.id3_skip_remaining_;
       id3_header_buf_ = std::move(other.id3_header_buf_);
+      pending_pre_id3_ = std::move(other.pending_pre_id3_);
       id3_done_ = other.id3_done_;
       mp3_inited_ = other.mp3_inited_;
       mp3_samples_ = std::move(other.mp3_samples_);
@@ -284,6 +286,7 @@ class StreamDecoder {
     id3_state_ = Id3State::detect;
     id3_skip_remaining_ = 0;
     id3_header_buf_.clear();
+    pending_pre_id3_.clear();
     id3_done_ = false;
     mp3_inited_ = false;
     mp3_samples_.clear();
@@ -385,6 +388,25 @@ class StreamDecoder {
         break;
       default:
         break;
+    }
+    return out;
+  }
+
+  // Drain any remaining buffered elementary frames at end-of-clip (e.g. TTS MP3).
+  std::vector<PcmChunk> flush() {
+    std::vector<PcmChunk> out;
+    if (!id3_done_ && !id3_header_buf_.empty()) {
+      id3_done_ = true;
+      std::vector<std::uint8_t> leftover = std::move(id3_header_buf_);
+      id3_header_buf_.clear();
+      feed(leftover);
+    }
+    out = decode_available();
+    if (codec_ == AudioCodec::mp3 && mp3_inited_ && !mp3_samples_.empty()) {
+      // Pad zeros so minimp3 flushes the final valid frame at EOF.
+      mp3_samples_.insert(mp3_samples_.end(), 1024u, 0u);
+      decode_mp3(out);
+      mp3_samples_.clear();
     }
     return out;
   }

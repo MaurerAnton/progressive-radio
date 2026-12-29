@@ -365,6 +365,7 @@ class FingerprintVault {
   FingerprintVault() = default;
 
   void set_max_blocks(std::size_t max_blocks) {
+    std::lock_guard<std::mutex> lock(mu_);
     max_blocks_ = max_blocks == 0 ? 1 : max_blocks;
     evict_to_limit();
   }
@@ -373,6 +374,7 @@ class FingerprintVault {
       const dsp::AnalysisWindow& win,
       std::string_view track_title,
       const std::vector<std::string>& ad_keywords) const {
+    std::lock_guard<std::mutex> lock(mu_);
     MatchResult result;
     result.novelty_score = 1.0;
     result.hamming_similarity_max = 0.0;
@@ -626,6 +628,7 @@ class FingerprintVault {
                        std::string_view station_id,
                        std::string_view track_title,
                        bool manually_marked = false) {
+    std::lock_guard<std::mutex> lock(mu_);
     FingerprintBlock blk;
     blk.id = next_block_id_++;
     blk.station_id = std::string(station_id);
@@ -643,7 +646,7 @@ class FingerprintVault {
     lru_ids_.push_back(id);
 
     if (!track_title.empty()) {
-      record_title(station_id, track_title);
+      record_title_locked(station_id, track_title);
     }
 
     evict_to_limit();
@@ -651,35 +654,22 @@ class FingerprintVault {
   }
 
   void record_title(std::string_view station_id, std::string_view track_title) {
-    const std::string norm = normalize_track_title(track_title);
-    if (norm.empty()) {
-      return;
-    }
-    if (!recent_titles_.empty() &&
-        recent_titles_.back().normalized_title == norm &&
-        recent_titles_.back().station_id == station_id) {
-      recent_titles_.back().epoch_ms = now_epoch_ms();
-      return;
-    }
-    recent_titles_.push_back(TitleRecord{
-        .station_id = std::string(station_id),
-        .normalized_title = norm,
-        .epoch_ms = now_epoch_ms(),
-    });
-    while (recent_titles_.size() > kMaxTitleHistory) {
-      recent_titles_.pop_front();
-    }
+    std::lock_guard<std::mutex> lock(mu_);
+    record_title_locked(station_id, track_title);
   }
 
   std::size_t block_count() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
     return blocks_.size();
   }
 
   std::size_t landmark_count() const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
     return index_.size();
   }
 
   void clear() {
+    std::lock_guard<std::mutex> lock(mu_);
     blocks_.clear();
     index_.clear();
     recent_titles_.clear();
@@ -690,43 +680,46 @@ class FingerprintVault {
   std::expected<void, std::string> save_binary(
       const std::filesystem::path& path) const {
     std::vector<std::uint8_t> buf;
-    buf.reserve(64 + blocks_.size() * 256);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      buf.reserve(64 + blocks_.size() * 256);
 
-    // Header: magic "PRFP" + version 1.
-    constexpr char kMagic[4] = {'P', 'R', 'F', 'P'};
-    buf.insert(buf.end(), kMagic, kMagic + 4);
-    detail::append_pod<std::uint32_t>(buf, 1u);
-    detail::append_pod<std::uint32_t>(buf, next_block_id_);
-    detail::append_pod<std::uint32_t>(
-        buf, static_cast<std::uint32_t>(blocks_.size()));
+      // Header: magic "PRFP" + version 1.
+      constexpr char kMagic[4] = {'P', 'R', 'F', 'P'};
+      buf.insert(buf.end(), kMagic, kMagic + 4);
+      detail::append_pod<std::uint32_t>(buf, 1u);
+      detail::append_pod<std::uint32_t>(buf, next_block_id_);
+      detail::append_pod<std::uint32_t>(
+          buf, static_cast<std::uint32_t>(blocks_.size()));
 
-    for (const FingerprintBlock& blk : blocks_) {
-      detail::append_pod(buf, blk.id);
-      detail::append_string(buf, blk.station_id);
-      detail::append_string(buf, blk.track_title);
-      detail::append_pod(buf, blk.created_epoch_ms);
-      const std::uint8_t marked = blk.manually_marked ? 1u : 0u;
-      detail::append_pod(buf, marked);
+      for (const FingerprintBlock& blk : blocks_) {
+        detail::append_pod(buf, blk.id);
+        detail::append_string(buf, blk.station_id);
+        detail::append_string(buf, blk.track_title);
+        detail::append_pod(buf, blk.created_epoch_ms);
+        const std::uint8_t marked = blk.manually_marked ? 1u : 0u;
+        detail::append_pod(buf, marked);
+        detail::append_pod(buf,
+                           static_cast<std::uint32_t>(blk.sub_fps.size()));
+        for (std::uint32_t v : blk.sub_fps) {
+          detail::append_pod(buf, v);
+        }
+        detail::append_pod(
+            buf, static_cast<std::uint32_t>(blk.landmarks.size()));
+        for (const auto& lm : blk.landmarks) {
+          detail::append_pod(buf, lm.hash);
+          detail::append_pod(buf, lm.frame_offset);
+        }
+      }
+
+      // Title history section.
       detail::append_pod(buf,
-                         static_cast<std::uint32_t>(blk.sub_fps.size()));
-      for (std::uint32_t v : blk.sub_fps) {
-        detail::append_pod(buf, v);
+                         static_cast<std::uint32_t>(recent_titles_.size()));
+      for (const TitleRecord& rec : recent_titles_) {
+        detail::append_string(buf, rec.station_id);
+        detail::append_string(buf, rec.normalized_title);
+        detail::append_pod(buf, rec.epoch_ms);
       }
-      detail::append_pod(
-          buf, static_cast<std::uint32_t>(blk.landmarks.size()));
-      for (const auto& lm : blk.landmarks) {
-        detail::append_pod(buf, lm.hash);
-        detail::append_pod(buf, lm.frame_offset);
-      }
-    }
-
-    // Title history section.
-    detail::append_pod(buf,
-                       static_cast<std::uint32_t>(recent_titles_.size()));
-    for (const TitleRecord& rec : recent_titles_) {
-      detail::append_string(buf, rec.station_id);
-      detail::append_string(buf, rec.normalized_title);
-      detail::append_pod(buf, rec.epoch_ms);
     }
 
     std::error_code ec;
@@ -886,17 +879,41 @@ class FingerprintVault {
       }
     }
 
-    blocks_ = std::move(new_blocks);
-    index_ = std::move(new_index);
-    lru_ids_ = std::move(new_lru);
-    recent_titles_ = std::move(new_titles);
-    next_block_id_ = std::max(saved_next_id, max_id + 1);
-    evict_to_limit();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      blocks_ = std::move(new_blocks);
+      index_ = std::move(new_index);
+      lru_ids_ = std::move(new_lru);
+      recent_titles_ = std::move(new_titles);
+      next_block_id_ = std::max(saved_next_id, max_id + 1);
+      evict_to_limit();
+    }
     return {};
   }
 
  private:
   static constexpr std::size_t kMaxTitleHistory = 128;
+
+  void record_title_locked(std::string_view station_id, std::string_view track_title) {
+    const std::string norm = normalize_track_title(track_title);
+    if (norm.empty()) {
+      return;
+    }
+    if (!recent_titles_.empty() &&
+        recent_titles_.back().normalized_title == norm &&
+        recent_titles_.back().station_id == station_id) {
+      recent_titles_.back().epoch_ms = now_epoch_ms();
+      return;
+    }
+    recent_titles_.push_back(TitleRecord{
+        .station_id = std::string(station_id),
+        .normalized_title = norm,
+        .epoch_ms = now_epoch_ms(),
+    });
+    while (recent_titles_.size() > kMaxTitleHistory) {
+      recent_titles_.pop_front();
+    }
+  }
 
   void touch_lru(std::uint32_t block_id) const {
     const auto it = std::find(lru_ids_.begin(), lru_ids_.end(), block_id);
@@ -935,6 +952,7 @@ class FingerprintVault {
     }
   }
 
+  mutable std::mutex mu_;
   std::vector<FingerprintBlock> blocks_;
   std::unordered_map<std::uint32_t, std::vector<Posting>> index_;
   std::deque<TitleRecord> recent_titles_;

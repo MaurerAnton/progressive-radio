@@ -299,6 +299,9 @@ bool spawn_process(const char* executable,
   return true;
 }
 
+std::atomic<pid_t> g_fallback_pid{0};
+std::mutex g_tts_mutex;
+
 void reap_pid_async(pid_t pid) {
   if (pid <= 0) {
     return;
@@ -307,11 +310,10 @@ void reap_pid_async(pid_t pid) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
+    pid_t expected = pid;
+    (void)g_fallback_pid.compare_exchange_strong(expected, 0);
   }).detach();
 }
-
-std::atomic<pid_t> g_fallback_pid{0};
-std::mutex g_tts_mutex;
 
 bool try_fallback_spawn(std::string_view text, double rate, double volume) {
   if (text.empty()) {
@@ -336,7 +338,7 @@ bool try_fallback_spawn(std::string_view text, double rate, double volume) {
   pid_t pid = -1;
   if (spawn_process("spd-say",
                     {"spd-say", "-r", std::to_string(spd_rate), "-i",
-                     std::to_string(spd_vol), text_str},
+                     std::to_string(spd_vol), "--", text_str},
                     pid)) {
     g_fallback_pid.store(pid);
     reap_pid_async(pid);
@@ -344,7 +346,7 @@ bool try_fallback_spawn(std::string_view text, double rate, double volume) {
   }
   if (spawn_process("espeak-ng",
                     {"espeak-ng", "-s", std::to_string(espeak_speed), "-a",
-                     std::to_string(espeak_amp), text_str},
+                     std::to_string(espeak_amp), "--", text_str},
                     pid)) {
     g_fallback_pid.store(pid);
     reap_pid_async(pid);
@@ -352,7 +354,7 @@ bool try_fallback_spawn(std::string_view text, double rate, double volume) {
   }
   if (spawn_process("espeak",
                     {"espeak", "-s", std::to_string(espeak_speed), "-a",
-                     std::to_string(espeak_amp), text_str},
+                     std::to_string(espeak_amp), "--", text_str},
                     pid)) {
     g_fallback_pid.store(pid);
     reap_pid_async(pid);

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-module;
-#include "tests.h"
-export module pradio.test.icy_stream;
-
 import std;
 import pradio.core;
 import pradio.stream;
+
+#include "tests.h"
 
 using namespace pradio;
 using namespace pradio::stream;
@@ -85,6 +83,94 @@ PRADIO_TEST(stream, sniff_codecs_and_playlists) {
   std::vector<std::uint8_t> hls_bytes(hls_prefix.begin(), hls_prefix.end());
   EXPECT_TRUE(looks_like_playlist("application/vnd.apple.mpegurl", "https://a/b.m3u8", hls_bytes));
   EXPECT_FALSE(looks_like_playlist("audio/mpeg", "https://a/live", mp3_sync));
+}
+
+static std::vector<std::uint8_t> make_id3v2_tag(
+    std::uint8_t major,
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& frames) {
+  std::vector<std::uint8_t> body;
+  for (const auto& [fid, payload] : frames) {
+    body.insert(body.end(), fid.begin(), fid.end());
+    const std::size_t sz = payload.size();
+    if (major == 4) {
+      body.push_back(static_cast<std::uint8_t>((sz >> 21) & 0x7Fu));
+      body.push_back(static_cast<std::uint8_t>((sz >> 14) & 0x7Fu));
+      body.push_back(static_cast<std::uint8_t>((sz >> 7) & 0x7Fu));
+      body.push_back(static_cast<std::uint8_t>(sz & 0x7Fu));
+    } else {
+      body.push_back(static_cast<std::uint8_t>((sz >> 24) & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>((sz >> 16) & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>((sz >> 8) & 0xFFu));
+      body.push_back(static_cast<std::uint8_t>(sz & 0xFFu));
+    }
+    body.push_back(0);
+    body.push_back(0);
+    body.insert(body.end(), payload.begin(), payload.end());
+  }
+  const std::size_t bsz = body.size();
+  std::vector<std::uint8_t> tag = {
+      'I', 'D', '3', major, 0, 0,
+      static_cast<std::uint8_t>((bsz >> 21) & 0x7Fu),
+      static_cast<std::uint8_t>((bsz >> 14) & 0x7Fu),
+      static_cast<std::uint8_t>((bsz >> 7) & 0x7Fu),
+      static_cast<std::uint8_t>(bsz & 0x7Fu),
+  };
+  tag.insert(tag.end(), body.begin(), body.end());
+  return tag;
+}
+
+PRADIO_TEST(stream, id3v2_metadata_and_large_id3_aac_sniffing) {
+  // ID3v2.4 UTF-8 TIT2 + TPE1.
+  std::vector<std::uint8_t> tpe1 = {3};  // UTF-8
+  const std::string artist_s = "Boards of Canada";
+  tpe1.insert(tpe1.end(), artist_s.begin(), artist_s.end());
+  std::vector<std::uint8_t> tit2 = {3};
+  const std::string title_s = "Roygbiv";
+  tit2.insert(tit2.end(), title_s.begin(), title_s.end());
+
+  const auto tag_v4 = make_id3v2_tag(4, {{"TPE1", tpe1}, {"TIT2", tit2}});
+  const auto total = id3v2_total_size(tag_v4);
+  EXPECT_TRUE(total.has_value());
+  if (total) EXPECT_EQ(*total, tag_v4.size());
+
+  const auto parsed = parse_id3v2_metadata(tag_v4);
+  EXPECT_TRUE(parsed.has_value());
+  if (parsed) {
+    EXPECT_EQ(parsed->artist, "Boards of Canada");
+    EXPECT_EQ(parsed->title, "Roygbiv");
+    EXPECT_EQ(parsed->stream_title, "Boards of Canada - Roygbiv");
+  }
+
+  // ID3v2.3 TXXX JSON payload (common in HLS radio streams).
+  std::vector<std::uint8_t> txxx = {0};  // ISO-8859-1
+  const std::string desc = "info";
+  txxx.insert(txxx.end(), desc.begin(), desc.end());
+  txxx.push_back(0);
+  const std::string json_val = R"({"artist":"Four Tet","title":"Baby"})";
+  txxx.insert(txxx.end(), json_val.begin(), json_val.end());
+  const auto tag_json = make_id3v2_tag(3, {{"TXXX", txxx}});
+  const auto parsed_json = parse_id3v2_metadata(tag_json);
+  EXPECT_TRUE(parsed_json.has_value());
+  if (parsed_json) {
+    EXPECT_EQ(parsed_json->artist, "Four Tet");
+    EXPECT_EQ(parsed_json->title, "Baby");
+    EXPECT_EQ(parsed_json->stream_title, "Four Tet - Baby");
+  }
+
+  // Large (>54 byte) ID3v2 prefix followed by ADTS AAC sync: truncated prefix must
+  // return unknown (wait for more bytes) rather than misclassifying as MP3!
+  std::vector<std::uint8_t> big_payload(80, 'A');
+  big_payload[0] = 3;
+  auto id3_aac = make_id3v2_tag(4, {{"TIT2", big_payload}});
+  // Only feed the first 64 bytes -> tag incomplete -> must return unknown.
+  EXPECT_EQ(sniff_codec("", std::span<const std::uint8_t>(id3_aac.data(), 64)),
+            AudioCodec::unknown);
+  // Append ADTS AAC sync after complete ID3 tag -> must detect AAC!
+  id3_aac.push_back(0xFF);
+  id3_aac.push_back(0xF1);
+  id3_aac.push_back(0x50);
+  id3_aac.push_back(0x80);
+  EXPECT_EQ(sniff_codec("", id3_aac), AudioCodec::aac);
 }
 
 int main() { return pradio::tests::run(); }

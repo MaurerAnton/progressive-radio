@@ -14,6 +14,13 @@ struct IcyMetadata {
   std::string stream_url;
 };
 
+struct Id3Metadata {
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string stream_title;
+};
+
 namespace detail {
 
 std::string_view trim_sv(std::string_view sv) noexcept {
@@ -438,8 +445,12 @@ AudioCodec sniff_codec(std::string_view content_type, std::span<const std::uint8
     if (ct.find("aac") != std::string::npos || ct.find("mp4a") != std::string::npos) {
       return AudioCodec::aac;
     }
-    // Default for ID3-prefixed streams is MP3.
-    return AudioCodec::mp3;
+    if (ct.find("mpeg") != std::string::npos || ct.find("mp3") != std::string::npos) {
+      return AudioCodec::mp3;
+    }
+    // Wait until the full ID3v2 tag has been buffered so AAC-ADTS streams with
+    // leading ID3v2 metadata are not misclassified as MP3.
+    return AudioCodec::unknown;
   }
 
   if (looks_like_adts(prefix.subspan(scan_start))) {
@@ -526,6 +537,241 @@ bool looks_like_playlist(std::string_view content_type, std::string_view url, st
   }
 
   return false;
+}
+
+namespace detail_id3 {
+
+void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
+  if (cp == 0 || cp > 0x10FFFFu) return;
+  if (cp < 0x80u) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800u) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp < 0x10000u) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+std::string decode_utf16(std::span<const std::uint8_t> bytes, bool big_endian) {
+  std::string out;
+  std::size_t i = 0;
+  while (i + 1 < bytes.size()) {
+    const std::uint16_t u1 = big_endian
+        ? static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[i]) << 8) | bytes[i + 1])
+        : static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[i + 1]) << 8) | bytes[i]);
+    i += 2;
+    if (u1 == 0) break;
+    if (u1 >= 0xD800u && u1 <= 0xDBFFu && i + 1 < bytes.size()) {
+      const std::uint16_t u2 = big_endian
+          ? static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[i]) << 8) | bytes[i + 1])
+          : static_cast<std::uint16_t>((static_cast<std::uint16_t>(bytes[i + 1]) << 8) | bytes[i]);
+      if (u2 >= 0xDC00u && u2 <= 0xDFFFu) {
+        i += 2;
+        const std::uint32_t cp =
+            0x10000u + ((static_cast<std::uint32_t>(u1 - 0xD800u) << 10) |
+                        static_cast<std::uint32_t>(u2 - 0xDC00u));
+        append_utf8_codepoint(out, cp);
+        continue;
+      }
+    }
+    append_utf8_codepoint(out, u1);
+  }
+  return sanitize_to_utf8(out);
+}
+
+std::string decode_id3_text(std::uint8_t encoding, std::span<const std::uint8_t> payload) {
+  if (payload.empty()) return {};
+  if (encoding == 0 || encoding == 3) {
+    // ISO-8859-1 (0) or UTF-8 (3): stop at first NUL byte.
+    std::size_t len = 0;
+    while (len < payload.size() && payload[len] != 0) ++len;
+    return sanitize_to_utf8(std::string_view(reinterpret_cast<const char*>(payload.data()), len));
+  }
+  if (encoding == 1) {
+    // UTF-16 with BOM.
+    bool be = true;
+    std::size_t off = 0;
+    if (payload.size() >= 2) {
+      if (payload[0] == 0xFF && payload[1] == 0xFE) {
+        be = false;
+        off = 2;
+      } else if (payload[0] == 0xFE && payload[1] == 0xFF) {
+        be = true;
+        off = 2;
+      }
+    }
+    return decode_utf16(payload.subspan(off), be);
+  }
+  if (encoding == 2) {
+    // UTF-16BE without BOM.
+    return decode_utf16(payload, true);
+  }
+  return {};
+}
+
+// Extracts "artist" / "title" values from lightweight inline JSON payloads used
+// in HLS ID3 TXXX frames (e.g., {"title":"...","artist":"..."}).
+std::string extract_json_string_field(std::string_view text, std::string_view key) {
+  const std::string needle = "\"" + std::string(key) + "\"";
+  std::size_t pos = text.find(needle);
+  if (pos == std::string_view::npos) return {};
+  pos = text.find(':', pos + needle.size());
+  if (pos == std::string_view::npos) return {};
+  ++pos;
+  while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
+  if (pos >= text.size() || text[pos] != '"') return {};
+  ++pos;
+  std::string out;
+  while (pos < text.size()) {
+    const char c = text[pos++];
+    if (c == '\\' && pos < text.size()) {
+      out.push_back(text[pos++]);
+    } else if (c == '"') {
+      break;
+    } else {
+      out.push_back(c);
+    }
+  }
+  return sanitize_to_utf8(out);
+}
+
+}  // namespace detail_id3
+
+std::optional<std::size_t> id3v2_total_size(std::span<const std::uint8_t> data) {
+  if (data.size() < 10 || data[0] != 'I' || data[1] != 'D' || data[2] != '3') {
+    return std::nullopt;
+  }
+  const std::size_t tag_size =
+      ((static_cast<std::size_t>(data[6]) & 0x7Fu) << 21) |
+      ((static_cast<std::size_t>(data[7]) & 0x7Fu) << 14) |
+      ((static_cast<std::size_t>(data[8]) & 0x7Fu) << 7) |
+      (static_cast<std::size_t>(data[9]) & 0x7Fu);
+  const std::size_t footer = ((data[5] & 0x10u) != 0) ? 10u : 0u;
+  return 10u + tag_size + footer;
+}
+
+std::optional<Id3Metadata> parse_id3v2_metadata(std::span<const std::uint8_t> data) {
+  const auto total_opt = id3v2_total_size(data);
+  if (!total_opt || data.size() < *total_opt) {
+    return std::nullopt;
+  }
+  const std::uint8_t major = data[3];
+  if (major != 3 && major != 4) {
+    return std::nullopt;
+  }
+  const std::uint8_t flags = data[5];
+  const std::size_t body_end = 10u +
+      (((static_cast<std::size_t>(data[6]) & 0x7Fu) << 21) |
+       ((static_cast<std::size_t>(data[7]) & 0x7Fu) << 14) |
+       ((static_cast<std::size_t>(data[8]) & 0x7Fu) << 7) |
+       (static_cast<std::size_t>(data[9]) & 0x7Fu));
+  std::size_t pos = 10u;
+
+  // Skip optional extended header.
+  if ((flags & 0x40u) != 0 && pos + 4 <= body_end) {
+    std::size_t ext_size = 0;
+    if (major == 4) {
+      ext_size = ((static_cast<std::size_t>(data[pos]) & 0x7Fu) << 21) |
+                 ((static_cast<std::size_t>(data[pos + 1]) & 0x7Fu) << 14) |
+                 ((static_cast<std::size_t>(data[pos + 2]) & 0x7Fu) << 7) |
+                 (static_cast<std::size_t>(data[pos + 3]) & 0x7Fu);
+      pos += ext_size;
+    } else {
+      ext_size = (static_cast<std::size_t>(data[pos]) << 24) |
+                 (static_cast<std::size_t>(data[pos + 1]) << 16) |
+                 (static_cast<std::size_t>(data[pos + 2]) << 8) |
+                 static_cast<std::size_t>(data[pos + 3]);
+      pos += 4u + ext_size;
+    }
+  }
+
+  Id3Metadata meta;
+  std::string content_group;
+  while (pos + 10 <= body_end) {
+    if (data[pos] == 0) {
+      break;  // Padding reached.
+    }
+    const std::string_view fid(reinterpret_cast<const char*>(data.data() + pos), 4);
+    std::size_t frame_size = 0;
+    if (major == 4) {
+      frame_size = ((static_cast<std::size_t>(data[pos + 4]) & 0x7Fu) << 21) |
+                   ((static_cast<std::size_t>(data[pos + 5]) & 0x7Fu) << 14) |
+                   ((static_cast<std::size_t>(data[pos + 6]) & 0x7Fu) << 7) |
+                   (static_cast<std::size_t>(data[pos + 7]) & 0x7Fu);
+    } else {
+      frame_size = (static_cast<std::size_t>(data[pos + 4]) << 24) |
+                   (static_cast<std::size_t>(data[pos + 5]) << 16) |
+                   (static_cast<std::size_t>(data[pos + 6]) << 8) |
+                   static_cast<std::size_t>(data[pos + 7]);
+    }
+    pos += 10u;
+    if (frame_size == 0 || pos + frame_size > body_end) {
+      break;
+    }
+    const auto payload = data.subspan(pos, frame_size);
+    pos += frame_size;
+
+    if (payload.size() < 2) continue;
+    const std::uint8_t enc = payload[0];
+    const auto text_bytes = payload.subspan(1);
+    if (fid == "TIT2") {
+      meta.title = detail_id3::decode_id3_text(enc, text_bytes);
+    } else if (fid == "TPE1") {
+      meta.artist = detail_id3::decode_id3_text(enc, text_bytes);
+    } else if (fid == "TALB") {
+      meta.album = detail_id3::decode_id3_text(enc, text_bytes);
+    } else if (fid == "TIT1") {
+      content_group = detail_id3::decode_id3_text(enc, text_bytes);
+    } else if (fid == "TXXX") {
+      // TXXX = encoding byte + description + NUL(s) + value.
+      std::size_t sep = 0;
+      if (enc == 1 || enc == 2) {
+        while (sep + 1 < text_bytes.size() && !(text_bytes[sep] == 0 && text_bytes[sep + 1] == 0)) {
+          sep += 2;
+        }
+        sep = (sep + 2 <= text_bytes.size()) ? (sep + 2) : text_bytes.size();
+      } else {
+        while (sep < text_bytes.size() && text_bytes[sep] != 0) ++sep;
+        sep = (sep + 1 <= text_bytes.size()) ? (sep + 1) : text_bytes.size();
+      }
+      if (sep < text_bytes.size()) {
+        const std::string val = detail_id3::decode_id3_text(enc, text_bytes.subspan(sep));
+        if (!val.empty()) {
+          if (val.front() == '{') {
+            const std::string jt = detail_id3::extract_json_string_field(val, "title");
+            const std::string ja = detail_id3::extract_json_string_field(val, "artist");
+            if (meta.title.empty() && !jt.empty()) meta.title = jt;
+            if (meta.artist.empty() && !ja.empty()) meta.artist = ja;
+          } else if (meta.title.empty()) {
+            meta.title = val;
+          }
+        }
+      }
+    }
+  }
+
+  if (meta.title.empty() && !content_group.empty()) {
+    meta.title = content_group;
+  }
+  if (!meta.artist.empty() && !meta.title.empty()) {
+    meta.stream_title = meta.artist + " - " + meta.title;
+  } else if (!meta.title.empty()) {
+    meta.stream_title = meta.title;
+  } else if (!meta.artist.empty()) {
+    meta.stream_title = meta.artist;
+  }
+  if (meta.stream_title.empty()) {
+    return std::nullopt;
+  }
+  return meta;
 }
 
 }  // namespace pradio::stream

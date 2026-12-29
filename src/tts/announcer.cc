@@ -12,6 +12,7 @@ export namespace pradio::tts {
 
 using RemoteAudioCallback =
     std::function<void(const std::vector<std::uint8_t>& mp3_bytes,
+                       double volume,
                        double estimated_seconds)>;
 
 namespace detail {
@@ -142,58 +143,77 @@ bool is_in_quiet_hours(std::string_view start_hhmm,
 class Announcer {
  public:
   Announcer() = default;
+  ~Announcer() { stop(); }
+
+  Announcer(const Announcer&) = delete;
+  Announcer& operator=(const Announcer&) = delete;
 
   void configure(const TtsConfig& cfg) {
-    cfg_ = cfg;
-    if (!cfg_.enabled) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cfg_ = cfg;
+    }
+    if (!cfg.enabled) {
       stop();
     }
   }
 
   void set_remote_audio_callback(RemoteAudioCallback cb) {
+    std::lock_guard<std::mutex> lock(mu_);
     remote_cb_ = std::move(cb);
   }
 
   void on_station_changed(const Station& station,
                           std::string_view folder_name,
                           std::int64_t now_ms) {
-    if (!cfg_.enabled || !cfg_.announce_station) {
-      return;
+    std::string text;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!cfg_.enabled || !cfg_.announce_station) {
+        return;
+      }
+      text = format_announcement(cfg_.station_template, station, TrackMeta{}, folder_name);
+      if (text.empty()) {
+        return;
+      }
+      // Reset per-station track deduplication and debounce so the first track
+      // reported on the new station is not suppressed by the station announcement.
+      last_non_station_text_.clear();
+      last_was_station_ = true;
+      if (!should_emit_locked(text, now_ms, true)) {
+        return;
+      }
     }
-    const std::string text = format_announcement(
-        cfg_.station_template, station, TrackMeta{}, folder_name);
-    if (text.empty()) {
-      return;
-    }
-    // Reset debounce state so the subsequent first track event does not get
-    // collapsed into the station announcement.
-    last_was_station_ = true;
-    if (should_emit(text, now_ms)) {
-      (void)dispatch_speech(text, now_ms);
-    }
+    (void)dispatch_speech(text, now_ms, true);
   }
 
   void on_track_changed(const Station& station,
                         const TrackMeta& track,
                         std::string_view folder_name,
                         std::int64_t now_ms) {
-    if (!cfg_.enabled || !cfg_.announce_track) {
-      return;
+    std::string text;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!cfg_.enabled || !cfg_.announce_track) {
+        return;
+      }
+      const std::string template_to_use =
+          cfg_.track_template.empty() ? "{title}" : cfg_.track_template;
+      text = format_announcement(template_to_use, station, track, folder_name);
+      if (text.empty()) {
+        return;
+      }
+      if (text == last_non_station_text_) {
+        return;
+      }
+      last_non_station_text_ = text;
+      const bool after_station = last_was_station_;
+      if (!should_emit_locked(text, now_ms, after_station)) {
+        return;
+      }
+      last_was_station_ = false;
     }
-    const std::string template_to_use =
-        cfg_.track_template.empty() ? "{title}" : cfg_.track_template;
-    const std::string text = format_announcement(
-        template_to_use, station, track, folder_name);
-    if (text.empty()) {
-      return;
-    }
-    if (text == last_non_station_text_) {
-      return;
-    }
-    last_non_station_text_ = text;
-    if (should_emit(text, now_ms)) {
-      (void)dispatch_speech(text, now_ms);
-    }
+    (void)dispatch_speech(text, now_ms, false);
   }
 
   bool speak_now(std::string_view text, std::int64_t now_ms) {
@@ -201,16 +221,22 @@ class Announcer {
     if (cleaned.empty()) {
       return false;
     }
-    return dispatch_speech(cleaned, now_ms);
+    return dispatch_speech(cleaned, now_ms, false);
   }
 
   void stop() {
+    if (remote_worker_.joinable()) {
+      remote_worker_.request_stop();
+      remote_worker_.join();
+    }
     backend::stop_native();
+    std::lock_guard<std::mutex> lock(mu_);
     speaking_ = false;
     speaking_until_ms_ = 0;
   }
 
   bool is_speaking(std::int64_t now_ms) const noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
     if (!speaking_) {
       return false;
     }
@@ -218,11 +244,12 @@ class Announcer {
   }
 
   std::string last_spoken() const {
+    std::lock_guard<std::mutex> lock(mu_);
     return last_spoken_;
   }
 
  private:
-  bool quiet_hours_active(std::int64_t now_ms) const {
+  bool quiet_hours_active_locked(std::int64_t now_ms) const {
     if (!cfg_.quiet_hours_enabled) {
       return false;
     }
@@ -236,7 +263,7 @@ class Announcer {
                              local_tm->tm_hour, local_tm->tm_min);
   }
 
-  double estimate_duration_sec(std::string_view text) const {
+  double estimate_duration_sec_locked(std::string_view text) const {
     const double chars = static_cast<double>(detail::utf8_codepoint_count(text));
     const double rate = cfg_.rate > 0.05 ? cfg_.rate : 1.0;
     // Average TTS speech pace ~ 14 characters per second at normal rate.
@@ -244,54 +271,99 @@ class Announcer {
     return std::clamp(secs, 0.5, 30.0);
   }
 
-  bool should_emit(std::string_view text, std::int64_t now_ms) const {
-    if (text.empty() || quiet_hours_active(now_ms)) {
+  bool should_emit_locked(std::string_view text, std::int64_t now_ms,
+                          bool bypass_debounce) const {
+    if (text.empty() || quiet_hours_active_locked(now_ms)) {
       return false;
     }
-    if (now_ms < debounce_until_ms_) {
-      return false;
-    }
-    if (last_speak_ms_ > 0 &&
-        now_ms - last_speak_ms_ <
-            static_cast<std::int64_t>(std::max(0, cfg_.min_gap_ms))) {
-      return false;
+    if (!bypass_debounce) {
+      if (now_ms < debounce_until_ms_) {
+        return false;
+      }
+      if (last_speak_ms_ > 0 &&
+          now_ms - last_speak_ms_ <
+              static_cast<std::int64_t>(std::max(0, cfg_.min_gap_ms))) {
+        return false;
+      }
     }
     return true;
   }
 
-  bool dispatch_speech(const std::string& text, std::int64_t now_ms) {
-    const double est_sec = estimate_duration_sec(text);
+  bool dispatch_speech(const std::string& text, std::int64_t now_ms,
+                       bool is_station) {
+    TtsConfig cfg_copy;
+    RemoteAudioCallback cb_copy;
+    double est_sec = 1.0;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cfg_copy = cfg_;
+      cb_copy = remote_cb_;
+      est_sec = estimate_duration_sec_locked(text);
+    }
     const std::int64_t est_ms = static_cast<std::int64_t>(est_sec * 1000.0);
 
-    bool spoke = false;
-    if (cfg_.backend == TtsBackendKind::remote_openai) {
-      auto mp3_res = remote::fetch_openai_speech_mp3(cfg_, text);
-      if (mp3_res && !mp3_res->empty()) {
-        if (remote_cb_) {
-          remote_cb_(*mp3_res, est_sec);
-          spoke = true;
-        } else {
-          // Fall back to native if no remote audio playback callback is set.
-          spoke = backend::speak_native(text, cfg_.rate, cfg_.volume);
-        }
-      } else {
-        // Graceful fallback to system TTS on remote errors.
-        spoke = backend::speak_native(text, cfg_.rate, cfg_.volume);
-      }
-    } else if (cfg_.backend == TtsBackendKind::system) {
-      spoke = backend::speak_native(text, cfg_.rate, cfg_.volume);
+    if (cfg_copy.backend == TtsBackendKind::off) {
+      return false;
     }
 
+    if (cfg_copy.backend == TtsBackendKind::remote_openai) {
+      if (remote_worker_.joinable()) {
+        remote_worker_.request_stop();
+        remote_worker_.join();
+      }
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_spoken_ = text;
+        if (!is_station) {
+          last_speak_ms_ = now_ms;
+          debounce_until_ms_ = now_ms + std::max(0, cfg_.debounce_ms);
+        }
+        speaking_ = true;
+        speaking_until_ms_ = now_ms + est_ms + 3000;
+      }
+      // Perform remote OpenAI TTS HTTP synthesis asynchronously so UI never stalls.
+      remote_worker_ = std::jthread(
+          [this, cfg_copy, cb_copy, text, est_sec, est_ms](std::stop_token stop) {
+            auto mp3_res = remote::fetch_openai_speech_mp3(cfg_copy, text, stop);
+            if (stop.stop_requested()) {
+              return;
+            }
+            const std::int64_t done_ms = now_epoch_ms();
+            bool spoke = false;
+            if (mp3_res && !mp3_res->empty() && cb_copy) {
+              cb_copy(*mp3_res, cfg_copy.volume, est_sec);
+              spoke = true;
+            } else {
+              spoke = backend::speak_native(text, cfg_copy.rate, cfg_copy.volume);
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            if (spoke) {
+              speaking_ = true;
+              speaking_until_ms_ = done_ms + est_ms;
+            } else {
+              speaking_ = false;
+              speaking_until_ms_ = 0;
+            }
+          });
+      return true;
+    }
+
+    const bool spoke =
+        backend::speak_native(text, cfg_copy.rate, cfg_copy.volume);
     if (spoke) {
+      std::lock_guard<std::mutex> lock(mu_);
       last_spoken_ = text;
-      last_speak_ms_ = now_ms;
-      debounce_until_ms_ = now_ms + std::max(0, cfg_.debounce_ms);
+      if (!is_station) {
+        last_speak_ms_ = now_ms;
+        debounce_until_ms_ = now_ms + std::max(0, cfg_.debounce_ms);
+      }
       speaking_ = true;
       speaking_until_ms_ = now_ms + est_ms;
     }
     return spoke;
   }
 
+  mutable std::mutex mu_;
   TtsConfig cfg_{};
   RemoteAudioCallback remote_cb_{};
   std::string last_spoken_;
@@ -301,6 +373,7 @@ class Announcer {
   std::int64_t speaking_until_ms_ = 0;
   std::int64_t last_speak_ms_ = 0;
   std::int64_t debounce_until_ms_ = 0;
+  std::jthread remote_worker_;
 };
 
 }  // namespace pradio::tts

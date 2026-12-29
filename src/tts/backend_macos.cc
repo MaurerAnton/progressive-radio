@@ -22,6 +22,9 @@ bool can_exec_say() {
   return access("/usr/bin/say", X_OK) == 0;
 }
 
+std::atomic<pid_t> g_say_pid{0};
+std::mutex g_tts_mutex;
+
 void reap_pid_async(pid_t pid) {
   if (pid <= 0) {
     return;
@@ -30,11 +33,10 @@ void reap_pid_async(pid_t pid) {
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
+    pid_t expected = pid;
+    (void)g_say_pid.compare_exchange_strong(expected, 0);
   }).detach();
 }
-
-std::atomic<pid_t> g_say_pid{0};
-std::mutex g_tts_mutex;
 
 }  // namespace
 
@@ -57,7 +59,7 @@ bool speak_native(std::string_view text, double rate, double volume) {
   const std::string text_str(text);
 
   std::vector<std::string> args = {"/usr/bin/say", "-r",
-                                   std::to_string(wpm), text_str};
+                                   std::to_string(wpm), "--", text_str};
   std::vector<char*> argv;
   argv.reserve(args.size() + 1);
   for (std::string& a : args) {

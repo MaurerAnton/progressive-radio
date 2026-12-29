@@ -47,13 +47,16 @@ char* pradio_ios_take_announcement(void);
 // Playback and station actions.
 void pradio_ios_play_station_id(const char* station_id);
 void pradio_ios_play_stream(const char* name, const char* url, const char* country);
+void pradio_ios_play(void);
 void pradio_ios_toggle_play_stop(void);
 void pradio_ios_stop(void);
 void pradio_ios_set_volume(double volume);
 void pradio_ios_toggle_mute(void);
+void pradio_ios_set_ducking(int active);
 void pradio_ios_next_unique(void);
 void pradio_ios_next_station(void);
 void pradio_ios_previous_station(void);
+void pradio_ios_shuffle_station(void);
 void pradio_ios_toggle_recording(void);
 
 // Uniqueness, fingerprint vault, and announcement actions.
