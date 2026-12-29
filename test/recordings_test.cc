@@ -28,7 +28,7 @@ PRADIO_TEST(recordings, inspect_list_speed_resample_and_delete) {
   // Write a real 3-second 48 kHz stereo PCM16 WAV via WavRecorder.
   {
     audio::WavRecorder rec;
-    EXPECT_TRUE(rec.start(wav_path.string(), 48000, 2, 0));
+    EXPECT_TRUE(rec.start(wav_path.string(), 0, 48000, 2));
     std::vector<float> one_sec(48000u * 2u, 0.0f);
     for (std::size_t i = 0; i < 48000u; ++i) {
       const float s = static_cast<float>(0.35 * std::sin(2.0 * std::numbers::pi * 440.0 * i / 48000.0));
@@ -82,6 +82,34 @@ PRADIO_TEST(recordings, inspect_list_speed_resample_and_delete) {
   EXPECT_EQ(f_1x, 144000u);
   EXPECT_NEAR(static_cast<double>(f_2x), 72000.0, 8.0);
   EXPECT_NEAR(static_cast<double>(f_half), 288000.0, 8.0);
+
+  // Verify waveform continuity across 8192-frame streaming chunk boundaries (non-zero RMS).
+  {
+    WavReader reader;
+    EXPECT_TRUE(reader.open(wav_path, 48000));
+    std::vector<float> buf;
+    double sum_sq = 0.0;
+    std::size_t samples = 0u;
+    while (!reader.eof()) {
+      const std::size_t n = reader.read_resampled_stereo(buf, 3000u, 1.25);
+      if (n == 0u) break;
+      for (float v : buf) {
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        ++samples;
+      }
+    }
+    const double rms = std::sqrt(sum_sq / std::max<std::size_t>(1u, samples));
+    // Expected RMS of 0.35 * sin(...) is 0.35 / sqrt(2) ~= 0.2475.
+    EXPECT_NEAR(rms, 0.2475, 0.015);
+  }
+
+  // Non-WAV files are cleanly rejected by inspect_wav_file and WavReader.
+  EXPECT_FALSE(inspect_wav_file(noise_path).has_value());
+  {
+    WavReader bad_reader;
+    EXPECT_FALSE(bad_reader.open(noise_path, 48000));
+    EXPECT_FALSE(bad_reader.is_open());
+  }
 
   // Format helpers.
   EXPECT_EQ(format_duration(65), "01:05");

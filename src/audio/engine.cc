@@ -1775,16 +1775,23 @@ class RadioEngine {
   void throttle_output_queue(std::stop_token stop, std::uint64_t gen) {
     while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
       bool busy = false;
+      bool no_device = false;
       {
         std::lock_guard<std::mutex> lock(audio_mu_);
 #if defined(PRADIO_HAVE_SDL_AUDIO)
         if (radio_stream_) {
           const int queued = SDL_GetAudioStreamQueued(radio_stream_);
           busy = queued > static_cast<int>(kTargetSampleRate * kTargetChannels * sizeof(float) / 2);
+        } else {
+          no_device = true;
         }
 #else
         busy = output_ring_count_ > static_cast<std::size_t>(kTargetSampleRate);
 #endif
+      }
+      if (no_device) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return;
       }
       if (!busy) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(12));

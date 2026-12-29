@@ -201,8 +201,8 @@ struct WavFormatInfo {
   return {};
 }
 
-// Streaming PCM16 / Float32 WAV reader outputting 48 kHz interleaved stereo float32
-// with continuous linear playback speed resampling in [0.5x, 2.0x].
+// Constant-memory streaming PCM16 / Float32 WAV reader outputting interleaved
+// stereo float32 with continuous linear playback speed resampling in [0.5x, 2.0x].
 class WavReader {
  public:
   bool open(const std::filesystem::path& path, std::int32_t target_rate = 48000) {
@@ -210,66 +210,63 @@ class WavReader {
     std::error_code ec;
     const std::uint64_t fsize = std::filesystem::file_size(path, ec);
     if (ec || fsize < 44u) return false;
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) return false;
-    const auto fmt = detail::parse_wav_header(in, fsize);
-    if (!fmt) return false;
-    if (fmt->audio_format != 1u && fmt->audio_format != 3u) return false;
-    if (fmt->audio_format == 1u && fmt->bits_per_sample != 16u) return false;
-    if (fmt->audio_format == 3u && fmt->bits_per_sample != 32u) return false;
+    file_.open(path, std::ios::binary);
+    if (!file_.is_open()) return false;
+    const auto fmt = detail::parse_wav_header(file_, fsize);
+    if (!fmt) {
+      close();
+      return false;
+    }
+    if (fmt->audio_format != 1u && fmt->audio_format != 3u) {
+      close();
+      return false;
+    }
+    if (fmt->audio_format == 1u && fmt->bits_per_sample != 16u) {
+      close();
+      return false;
+    }
+    if (fmt->audio_format == 3u && fmt->bits_per_sample != 32u) {
+      close();
+      return false;
+    }
 
     const std::size_t bytes_per_sample = fmt->bits_per_sample / 8u;
     const std::size_t frame_bytes = static_cast<std::size_t>(fmt->channels) * bytes_per_sample;
-    if (frame_bytes == 0u) return false;
-    const std::size_t frames = static_cast<std::size_t>(fmt->data_bytes / frame_bytes);
-    if (frames == 0u) return false;
-
-    std::vector<std::uint8_t> raw(frames * frame_bytes);
-    in.seekg(static_cast<std::streamoff>(fmt->data_offset), std::ios::beg);
-    if (!in.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()))) {
-      const std::size_t got = static_cast<std::size_t>(in.gcount());
-      raw.resize((got / frame_bytes) * frame_bytes);
+    if (frame_bytes == 0u) {
+      close();
+      return false;
     }
-    const std::size_t loaded_frames = raw.size() / frame_bytes;
-    if (loaded_frames == 0u) return false;
-
-    stereo_pcm_.resize(loaded_frames * 2u);
-    for (std::size_t f = 0; f < loaded_frames; ++f) {
-      const std::uint8_t* ptr = raw.data() + f * frame_bytes;
-      float l = 0.0f;
-      float r = 0.0f;
-      if (fmt->audio_format == 1u) {
-        const auto s0 = static_cast<std::int16_t>(detail::read_le16(ptr));
-        l = static_cast<float>(s0) / 32768.0f;
-        if (fmt->channels >= 2u) {
-          const auto s1 = static_cast<std::int16_t>(detail::read_le16(ptr + 2u));
-          r = static_cast<float>(s1) / 32768.0f;
-        } else {
-          r = l;
-        }
-      } else {
-        std::memcpy(&l, ptr, sizeof(float));
-        if (fmt->channels >= 2u) {
-          std::memcpy(&r, ptr + sizeof(float), sizeof(float));
-        } else {
-          r = l;
-        }
-      }
-      stereo_pcm_[f * 2u] = std::isfinite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
-      stereo_pcm_[f * 2u + 1u] = std::isfinite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
+    const std::uint64_t avail_data =
+        (fmt->data_offset <= fsize)
+            ? std::min<std::uint64_t>(fmt->data_bytes, fsize - fmt->data_offset)
+            : 0u;
+    const std::size_t frames = static_cast<std::size_t>(avail_data / frame_bytes);
+    if (frames == 0u) {
+      close();
+      return false;
     }
 
+    audio_format_ = fmt->audio_format;
+    channels_ = fmt->channels;
+    frame_bytes_ = frame_bytes;
+    data_offset_ = fmt->data_offset;
     src_rate_ = static_cast<double>(fmt->sample_rate);
     target_rate_ = static_cast<double>(std::clamp<std::int32_t>(target_rate, 8000, 192000));
-    total_src_frames_ = loaded_frames;
+    total_src_frames_ = frames;
     cursor_frame_ = 0.0;
+    chunk_start_ = 0u;
+    chunk_frames_ = 0u;
     open_ = true;
     return true;
   }
 
   void close() noexcept {
-    stereo_pcm_.clear();
-    total_src_frames_ = 0;
+    if (file_.is_open()) file_.close();
+    chunk_pcm_.clear();
+    raw_buf_.clear();
+    total_src_frames_ = 0u;
+    chunk_start_ = 0u;
+    chunk_frames_ = 0u;
     cursor_frame_ = 0.0;
     open_ = false;
   }
@@ -294,11 +291,17 @@ class WavReader {
     while (produced < max_out_frames && cursor_frame_ < static_cast<double>(total_src_frames_)) {
       const std::size_t i0 = static_cast<std::size_t>(cursor_frame_);
       const std::size_t i1 = std::min(i0 + 1u, total_src_frames_ - 1u);
+      if (!ensure_window(i0, i1)) {
+        cursor_frame_ = static_cast<double>(total_src_frames_);
+        break;
+      }
+      const std::size_t o0 = (i0 - chunk_start_) * 2u;
+      const std::size_t o1 = (i1 - chunk_start_) * 2u;
       const float frac = static_cast<float>(cursor_frame_ - static_cast<double>(i0));
-      const float l0 = stereo_pcm_[i0 * 2u];
-      const float r0 = stereo_pcm_[i0 * 2u + 1u];
-      const float l1 = stereo_pcm_[i1 * 2u];
-      const float r1 = stereo_pcm_[i1 * 2u + 1u];
+      const float l0 = chunk_pcm_[o0];
+      const float r0 = chunk_pcm_[o0 + 1u];
+      const float l1 = chunk_pcm_[o1];
+      const float r1 = chunk_pcm_[o1 + 1u];
       out.push_back(l0 + (l1 - l0) * frac);
       out.push_back(r0 + (r1 - r0) * frac);
       cursor_frame_ += step;
@@ -308,8 +311,70 @@ class WavReader {
   }
 
  private:
-  std::vector<float> stereo_pcm_;
-  std::size_t total_src_frames_ = 0;
+  static constexpr std::size_t kChunkFrames = 8192u;
+
+  bool ensure_window(std::size_t i0, std::size_t i1) {
+    if (chunk_frames_ > 0u && i0 >= chunk_start_ && i1 < chunk_start_ + chunk_frames_) {
+      return true;
+    }
+    if (i0 >= total_src_frames_) return false;
+    const std::size_t want = std::min<std::size_t>(kChunkFrames, total_src_frames_ - i0);
+    if (want == 0u) return false;
+
+    const std::uint64_t byte_pos = data_offset_ + static_cast<std::uint64_t>(i0) * frame_bytes_;
+    file_.clear();
+    file_.seekg(static_cast<std::streamoff>(byte_pos), std::ios::beg);
+    raw_buf_.resize(want * frame_bytes_);
+    if (!file_.read(reinterpret_cast<char*>(raw_buf_.data()),
+                    static_cast<std::streamsize>(raw_buf_.size()))) {
+      const std::size_t got = static_cast<std::size_t>(file_.gcount());
+      const std::size_t got_frames = got / frame_bytes_;
+      if (got_frames == 0u) return false;
+      raw_buf_.resize(got_frames * frame_bytes_);
+    }
+    const std::size_t loaded = raw_buf_.size() / frame_bytes_;
+    if (loaded == 0u) return false;
+
+    chunk_pcm_.resize(loaded * 2u);
+    for (std::size_t f = 0; f < loaded; ++f) {
+      const std::uint8_t* ptr = raw_buf_.data() + f * frame_bytes_;
+      float l = 0.0f;
+      float r = 0.0f;
+      if (audio_format_ == 1u) {
+        const auto s0 = static_cast<std::int16_t>(detail::read_le16(ptr));
+        l = static_cast<float>(s0) / 32768.0f;
+        if (channels_ >= 2u) {
+          const auto s1 = static_cast<std::int16_t>(detail::read_le16(ptr + 2u));
+          r = static_cast<float>(s1) / 32768.0f;
+        } else {
+          r = l;
+        }
+      } else {
+        std::memcpy(&l, ptr, sizeof(float));
+        if (channels_ >= 2u) {
+          std::memcpy(&r, ptr + sizeof(float), sizeof(float));
+        } else {
+          r = l;
+        }
+      }
+      chunk_pcm_[f * 2u] = std::isfinite(l) ? std::clamp(l, -1.0f, 1.0f) : 0.0f;
+      chunk_pcm_[f * 2u + 1u] = std::isfinite(r) ? std::clamp(r, -1.0f, 1.0f) : 0.0f;
+    }
+    chunk_start_ = i0;
+    chunk_frames_ = loaded;
+    return i0 >= chunk_start_ && i1 < chunk_start_ + chunk_frames_;
+  }
+
+  std::ifstream file_;
+  std::vector<std::uint8_t> raw_buf_;
+  std::vector<float> chunk_pcm_;
+  std::uint64_t data_offset_ = 0u;
+  std::size_t frame_bytes_ = 0u;
+  std::size_t total_src_frames_ = 0u;
+  std::size_t chunk_start_ = 0u;
+  std::size_t chunk_frames_ = 0u;
+  std::uint16_t audio_format_ = 0u;
+  std::uint16_t channels_ = 0u;
   double src_rate_ = 48000.0;
   double target_rate_ = 48000.0;
   double cursor_frame_ = 0.0;
