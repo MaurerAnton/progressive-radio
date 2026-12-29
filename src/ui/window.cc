@@ -28,6 +28,7 @@ public:
   explicit InputBar(app::RequestQueue* queue)
       : queue_(queue),
         explore_box_("Search radio-browser.info (name, genre, city)..."),
+        favorites_filter_box_("Filter library (name, genre, country, URL)..."),
         folder_box_("New folder name..."),
         rename_folder_box_("Renamed folder name..."),
         custom_name_box_("Custom station name..."),
@@ -55,6 +56,7 @@ public:
     tts_remote_key_box_.setMasked(true);
     translation_stt_key_box_.setMasked(true);
     explore_box_.setSearchIcon(true);
+    favorites_filter_box_.setSearchIcon(true);
     this->setGap(8.0f);
     skiff::scene::Spec spec;
     spec.fillX = true;
@@ -67,6 +69,7 @@ public:
     if (!theme_applied_ || paints_ != v.paints) {
       const auto wt = make_widget_theme(v.paints);
       explore_box_.setTheme(wt);
+      favorites_filter_box_.setTheme(wt);
       folder_box_.setTheme(wt);
       rename_folder_box_.setTheme(wt);
       custom_name_box_.setTheme(wt);
@@ -176,6 +179,10 @@ public:
       explore_box_.setText(v.explore_query);
       last_explore_query_ = v.explore_query;
     }
+    if (v.favorites_query != last_favorites_query_) {
+      favorites_filter_box_.setText(v.favorites_query);
+      last_favorites_query_ = v.favorites_query;
+    }
     explore_tag_ = v.explore_tag;
     explore_country_ = v.explore_country;
     explore_country_code_ = v.explore_country_code;
@@ -192,6 +199,9 @@ public:
     const bool show_add_station = (active_tab_ == NavTab::favorites && v.show_add_station_form);
     const bool show_edit_station =
         (active_tab_ == NavTab::favorites && !v.editing_station_id.empty());
+    const bool show_favorites_filter =
+        (active_tab_ == NavTab::favorites && !show_new_folder && !show_rename_folder &&
+         !show_add_station && !show_edit_station);
     if (show_rename_folder && !was_rename_folder_) {
       for (const auto& f : v.library.folders) {
         if (f.id == v.selected_folder_id) {
@@ -221,11 +231,13 @@ public:
         show_tts && (v.settings.tts.backend == TtsBackendKind::remote_openai);
     const bool show_translation = (active_tab_ == NavTab::settings && settings_section_ == 6);
     const bool any_visible =
-        show_explore || show_new_folder || show_rename_folder || show_add_station ||
-        show_edit_station || show_llm || show_audio_id || show_tts || show_translation;
+        show_explore || show_favorites_filter || show_new_folder || show_rename_folder ||
+        show_add_station || show_edit_station || show_llm || show_audio_id || show_tts ||
+        show_translation;
     this->setVisible(any_visible);
 
     explore_box_.setVisible(show_explore);
+    favorites_filter_box_.setVisible(show_favorites_filter);
     folder_box_.setVisible(show_new_folder);
     rename_folder_box_.setVisible(show_rename_folder);
     custom_name_box_.setVisible(show_add_station);
@@ -261,6 +273,7 @@ public:
                            : show_translation ? 7
                            : show_rename_folder ? 8
                            : show_edit_station ? 9
+                           : show_favorites_filter ? 10
                            : 0;
     if (form_kind != last_form_kind_ || !action_btn_) {
       last_form_kind_ = form_kind;
@@ -430,6 +443,34 @@ public:
             icons::check(),
             38.0f,
             16.0f);
+      } else if (show_favorites_filter) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              return app::Request{app::req::SetFavoritesQuery{
+                  .query = favorites_filter_box_.text(),
+              }};
+            },
+            "Filter Library",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::explore(),
+            38.0f,
+            16.0f);
+        secondary_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              favorites_filter_box_.setText("");
+              return app::Request{app::req::SetFavoritesQuery{.query = ""}};
+            },
+            "Clear Filter",
+            paints_.button_bg,
+            paints_.button_hover,
+            paints_.text_primary,
+            std::nullopt,
+            38.0f,
+            16.0f);
       } else {
         action_btn_.reset();
       }
@@ -438,6 +479,7 @@ public:
 
   void forEachChild(auto&& f) {
     if (explore_box_.fState.fVisible) f(explore_box_);
+    if (favorites_filter_box_.fState.fVisible) f(favorites_filter_box_);
     if (folder_box_.fState.fVisible) f(folder_box_);
     if (rename_folder_box_.fState.fVisible) f(rename_folder_box_);
     if (custom_name_box_.fState.fVisible) f(custom_name_box_);
@@ -484,6 +526,7 @@ private:
   std::int32_t explore_votes_min_ = 0;
   bool explore_https_only_ = false;
   std::string last_explore_query_;
+  std::string last_favorites_query_;
   std::string explore_order_ = "votes";
   LlmConfig current_llm_;
   AudioIdConfig current_audio_id_;
@@ -492,6 +535,7 @@ private:
   theme::Paints paints_;
 
   skiff::widgets::TextBox<> explore_box_;
+  skiff::widgets::TextBox<> favorites_filter_box_;
   skiff::widgets::TextBox<> folder_box_;
   skiff::widgets::TextBox<> rename_folder_box_;
   skiff::widgets::TextBox<> custom_name_box_;
@@ -604,6 +648,8 @@ public:
         if (now_playing_ && now_playing_->is_volume_dragging()) {
           now_playing_->update_visualizer(
               v.acoustic.spectrum_bars,
+              v.audio_level_l,
+              v.audio_level_r,
               v.paints,
               v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing);
           return;
@@ -616,6 +662,8 @@ public:
         } else {
           now_playing_->update_visualizer(
               v.acoustic.spectrum_bars,
+              v.audio_level_l,
+              v.audio_level_r,
               v.paints,
               v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing);
         }
@@ -653,10 +701,12 @@ public:
   }
 
   void update_visualizer(const std::array<float, 24>& bars,
+                         float level_l,
+                         float level_r,
                          const theme::Paints& p,
                          bool active) {
     if (now_playing_) {
-      now_playing_->update_visualizer(bars, p, active);
+      now_playing_->update_visualizer(bars, level_l, level_r, p, active);
     }
   }
 
@@ -756,6 +806,8 @@ private:
   struct FavoritesSnapshot {
     std::vector<FavoriteFolder> folders;
     std::vector<Station> saved_stations;
+    std::vector<Station> recent_stations;
+    std::string favorites_query;
     std::string selected_folder_id;
     std::string active_switch_folder_id;
     bool show_new_folder_form = false;
@@ -866,6 +918,8 @@ private:
     FavoritesSnapshot s;
     s.folders = v.library.folders;
     s.saved_stations = v.library.saved_stations;
+    s.recent_stations = v.library.recent_stations;
+    s.favorites_query = v.favorites_query;
     s.selected_folder_id = v.selected_folder_id;
     s.active_switch_folder_id = v.settings.uniqueness.active_folder_id;
     s.show_new_folder_form = v.show_new_folder_form;
@@ -1280,9 +1334,11 @@ public:
   }
 
   void update_visualizer(const std::array<float, 24>& bars,
+                         float level_l,
+                         float level_r,
                          const theme::Paints& p,
                          bool active) {
-    std::get<0>(scroll_.fChildren).update_visualizer(bars, p, active);
+    std::get<0>(scroll_.fChildren).update_visualizer(bars, level_l, level_r, p, active);
   }
 
   void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
@@ -1370,9 +1426,11 @@ public:
   [[nodiscard]] WindowScene& scene() noexcept { return scene_; }
   void sync(const ViewState& state) { scene_.root().update_view(state); }
   void update_visualizer(const std::array<float, 24>& bars,
+                         float level_l,
+                         float level_r,
                          const theme::Paints& p,
                          bool active) {
-    scene_.root().update_visualizer(bars, p, active);
+    scene_.root().update_visualizer(bars, level_l, level_r, p, active);
   }
 
   void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {

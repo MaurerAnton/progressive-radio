@@ -115,9 +115,14 @@ public:
         unique_chip_(uniqueness_badge_label(v),
                      uniqueness_badge_colour(v),
                      v.paints.on_accent_soft),
+        fx_chip_(fx_badge_label(v),
+                 v.paints.card_elevated,
+                 v.paints.text_secondary),
         visualizer_(v.acoustic.spectrum_bars,
                     v.paints,
                     v.settings.appearance.show_visualizer && v.playback_state == PlaybackState::playing),
+        vu_left_bar_(v.audio_level_l, v.paints.card_elevated, v.paints.accent, 5.0f),
+        vu_right_bar_(v.audio_level_r, v.paints.card_elevated, v.paints.unique_badge, 5.0f),
         novelty_label_(std::format("Acoustic Novelty: {}% | Decision: {} ({})",
                                    static_cast<int>(std::lround(v.acoustic.novelty_score * 100.0)),
                                    v.last_decision.reason.empty() ? "Monitoring live audio" : v.last_decision.reason,
@@ -519,7 +524,7 @@ public:
     util_spec.border = skiff::scene::Border{v.paints.divider, 1.0f};
     util_card_.apply(util_spec);
 
-    chips_row_.items = {&codec_chip_, &unique_chip_};
+    chips_row_.items = {&codec_chip_, &unique_chip_, &fx_chip_};
     transport_row_.items = {&prev_btn_, &play_stop_btn_, &next_btn_, &shuffle_btn_,
                             &next_unique_btn_, &mute_btn_};
     actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_,
@@ -553,6 +558,8 @@ public:
     hero_card_.track = &track_title_;
     hero_card_.chips = &chips_row_;
     hero_card_.viz = &visualizer_;
+    hero_card_.vu_left = &vu_left_bar_;
+    hero_card_.vu_right = &vu_right_bar_;
     hero_card_.nov_label = &novelty_label_;
     hero_card_.nov_bar = &novelty_bar_;
     hero_card_.transport = &transport_row_;
@@ -570,9 +577,13 @@ public:
   }
 
   void update_visualizer(const std::array<float, 24>& bars,
+                         float level_l,
+                         float level_r,
                          const theme::Paints& p,
                          bool active) {
     visualizer_.set_bars(bars, p, active);
+    vu_left_bar_.set_fraction(active ? static_cast<double>(level_l) : 0.0);
+    vu_right_bar_.set_fraction(active ? static_cast<double>(level_r) : 0.0);
   }
 
   void update_volume(double effective_vol, const theme::Paints& p, std::string summary_text) {
@@ -705,6 +716,8 @@ private:
     TextLabel* track = nullptr;
     ChipsRow* chips = nullptr;
     SpectrumVisualizer* viz = nullptr;
+    MeterBar* vu_left = nullptr;
+    MeterBar* vu_right = nullptr;
     TextLabel* nov_label = nullptr;
     MeterBar* nov_bar = nullptr;
     ButtonsRow* transport = nullptr;
@@ -718,6 +731,8 @@ private:
       f(*track);
       f(*chips);
       f(*viz);
+      if (vu_left) f(*vu_left);
+      if (vu_right) f(*vu_right);
       f(*nov_label);
       f(*nov_bar);
       f(*transport);
@@ -762,13 +777,30 @@ private:
     }
   };
 
+  [[nodiscard]] static std::string fx_badge_label(const ViewState& v) {
+    const auto& fx = v.settings.audio.fx;
+    std::string parts;
+    auto add = [&](std::string_view part) {
+      if (!parts.empty()) parts += " | ";
+      parts += part;
+    };
+    if (fx.eq_enabled) add(std::format("EQ: {}", to_string(fx.eq_preset)));
+    if (fx.loudness_normalization) add("AGC");
+    if (fx.drc_mode != DrcMode::off) add(std::format("DRC: {}", to_string(fx.drc_mode)));
+    if (parts.empty()) return "DSP: Direct";
+    return parts;
+  }
+
   TextLabel header_title_;
   BadgeChip status_chip_;
   TextLabel station_name_;
   TextLabel track_title_;
   BadgeChip codec_chip_;
   BadgeChip unique_chip_;
+  BadgeChip fx_chip_;
   SpectrumVisualizer visualizer_;
+  MeterBar vu_left_bar_;
+  MeterBar vu_right_bar_;
   TextLabel novelty_label_;
   MeterBar novelty_bar_;
   ActionPill prev_btn_;

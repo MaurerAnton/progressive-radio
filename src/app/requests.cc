@@ -271,6 +271,13 @@ struct SelectSettingsSection {
 
 struct ImportPlaylistDialog {};
 struct ExportPlaylistDialog {};
+struct PlayRecentStation {
+  std::string station_id;
+};
+struct ClearRecentStations {};
+struct SetFavoritesQuery {
+  std::string query;
+};
 struct ResetSettings {};
 struct DismissToast {};
 
@@ -308,6 +315,9 @@ using Request = std::variant<
     req::DeleteRecording,
     req::ExportBackupDialog,
     req::ImportBackupDialog,
+    req::PlayRecentStation,
+    req::ClearRecentStations,
+    req::SetFavoritesQuery,
     req::ToggleCustomSleepForm,
     req::AdjustSleepDraft,
     req::ConfirmCustomSleepTimer,

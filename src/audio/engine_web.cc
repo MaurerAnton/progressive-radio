@@ -46,6 +46,11 @@ EM_JS(void, pradio_web_play, (const char* url, const char* name), {
   const audio = window.__pradioAudio;
   const stationName = name ? UTF8ToString(name) : "";
   audio.pause();
+  if (window.__pradioBlobUrl) {
+    try { URL.revokeObjectURL(window.__pradioBlobUrl); } catch (e) {}
+    window.__pradioBlobUrl = null;
+  }
+  audio.playbackRate = 1.0;
   audio.src = UTF8ToString(url);
   audio.volume = window.__pradioMuted ? 0 : Math.min(1, window.__pradioGain * (window.__pradioDuck ? window.__pradioDuckRatio : 1));
   if (Module.pradio_web_on_state) {
@@ -68,8 +73,73 @@ EM_JS(void, pradio_web_stop, (), {
     window.__pradioAudio.removeAttribute("src");
     window.__pradioAudio.load();
   }
+  if (window.__pradioBlobUrl) {
+    try { URL.revokeObjectURL(window.__pradioBlobUrl); } catch (e) {}
+    window.__pradioBlobUrl = null;
+  }
   if (Module.pradio_web_on_state) {
     Module.pradio_web_on_state(0, "Stopped");
+  }
+});
+
+EM_JS(int, pradio_web_play_wav_bytes, (const unsigned char* ptr, int len, const char* fname, float speed), {
+  try {
+    if (!ptr || len <= 0) return 0;
+    if (!window.__pradioAudio) {
+      const audio = new Audio();
+      audio.crossOrigin = "anonymous";
+      audio.preload = "none";
+      window.__pradioAudio = audio;
+      window.__pradioGain = 0.85;
+      window.__pradioMuted = false;
+      window.__pradioDuck = false;
+      window.__pradioDuckRatio = 0.22;
+    }
+    const audio = window.__pradioAudio;
+    audio.pause();
+    if (window.__pradioBlobUrl) {
+      try { URL.revokeObjectURL(window.__pradioBlobUrl); } catch (e) {}
+      window.__pradioBlobUrl = null;
+    }
+    const slice = HEAPU8.slice(ptr, ptr + len);
+    const blob = new Blob([slice], { type: "audio/wav" });
+    const blobUrl = URL.createObjectURL(blob);
+    window.__pradioBlobUrl = blobUrl;
+    audio.src = blobUrl;
+    audio.playbackRate = Math.max(0.5, Math.min(2.0, speed));
+    audio.volume = window.__pradioMuted ? 0 : Math.min(1, window.__pradioGain);
+    const label = fname ? UTF8ToString(fname) : "recording.wav";
+    audio.play().then(() => {
+      if (Module.pradio_web_on_state) {
+        Module.pradio_web_on_state(3, "Recording: " + label);
+      }
+    }).catch(() => {
+      if (Module.pradio_web_on_state) {
+        Module.pradio_web_on_state(4, "Cannot play recording: " + label);
+      }
+    });
+    return 1;
+  } catch (e) {
+    return 0;
+  }
+});
+
+EM_JS(float, pradio_web_audio_level, (), {
+  try {
+    const an = window.__pradioAnalyser;
+    if (!an || !window.__pradioAudio || window.__pradioAudio.paused) return 0.0;
+    if (!window.__pradioLevelBuf || window.__pradioLevelBuf.length !== an.fftSize) {
+      window.__pradioLevelBuf = new Uint8Array(an.fftSize);
+    }
+    an.getByteTimeDomainData(window.__pradioLevelBuf);
+    let pk = 0.0;
+    for (let i = 0; i < window.__pradioLevelBuf.length; i++) {
+      const v = Math.abs((window.__pradioLevelBuf[i] - 128) / 128.0);
+      if (v > pk) pk = v;
+    }
+    return Math.min(1.0, pk);
+  } catch (e) {
+    return 0.0;
   }
 });
 
@@ -149,6 +219,8 @@ EM_JS(void, pradio_web_set_audio_fx,
         return node;
       });
       const comp = ctx.createDynamicsCompressor();
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
       src.connect(gain);
       let prev = gain;
       for (const flt of filters) {
@@ -156,11 +228,13 @@ EM_JS(void, pradio_web_set_audio_fx,
         prev = flt;
       }
       prev.connect(comp);
-      comp.connect(ctx.destination);
+      comp.connect(analyser);
+      analyser.connect(ctx.destination);
       window.__pradioAudioCtx = ctx;
       window.__pradioFxGain = gain;
       window.__pradioFxFilters = filters;
       window.__pradioFxComp = comp;
+      window.__pradioAnalyser = analyser;
     }
     if (window.__pradioAudioCtx.state === "suspended") {
       window.__pradioAudioCtx.resume().catch(() => {});
@@ -365,9 +439,42 @@ class RadioEngine {
 
   [[nodiscard]] double playback_speed() const noexcept { return playback_speed_; }
 
+  [[nodiscard]] std::pair<float, float> audio_levels() const noexcept {
+    if (state_.load(std::memory_order_acquire) != PlaybackState::playing) {
+      return {0.0f, 0.0f};
+    }
+    const float lv = std::clamp(pradio_web_audio_level(), 0.0f, 1.0f);
+    return {lv, lv};
+  }
+
+  [[nodiscard]] double current_agc_gain_db() const noexcept { return 0.0; }
+
   void play_local_wav(std::string path, double speed = 1.0) {
     set_playback_speed(speed);
-    set_state(PlaybackState::error, "Local WAV replay is available on desktop/mobile: " + path);
+    const std::string fname = std::filesystem::path(path).filename().string();
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in.is_open()) {
+      set_state(PlaybackState::error, "Cannot open WAV recording: " + fname);
+      return;
+    }
+    const std::streamsize sz = in.tellg();
+    if (sz <= 44 || sz > 128 * 1024 * 1024) {
+      set_state(PlaybackState::error, "Invalid or oversized WAV recording: " + fname);
+      return;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(sz));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+      set_state(PlaybackState::error, "Failed to read WAV recording: " + fname);
+      return;
+    }
+    if (pradio_web_play_wav_bytes(bytes.data(), static_cast<int>(bytes.size()),
+                                  fname.c_str(), static_cast<float>(playback_speed_)) != 0) {
+      set_audio_fx(last_fx_cfg_, last_fx_station_gain_db_);
+      set_state(PlaybackState::playing, "Recording: " + fname);
+    } else {
+      set_state(PlaybackState::error, "Browser could not play WAV: " + fname);
+    }
   }
 
   void play_alarm_chime(std::string label) {

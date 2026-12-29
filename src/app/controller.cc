@@ -338,6 +338,11 @@ public:
       (void)config::save_settings(state_.settings);
     }
 
+    const auto [lvl_l, lvl_r] = engine_.audio_levels();
+    state_.audio_level_l = lvl_l;
+    state_.audio_level_r = lvl_r;
+    state_.agc_gain_db = engine_.current_agc_gain_db();
+
     const bool active_viz = state_.settings.appearance.show_visualizer &&
                             state_.playback_state == PlaybackState::playing &&
                             state_.active_tab == NavTab::now_playing;
@@ -347,7 +352,11 @@ public:
       last_ui_sync_ms_ = now_ms;
       dirty_ = false;
     } else if (active_viz && (now_ms - last_ui_sync_ms_) >= 90) {
-      window_.update_visualizer(state_.acoustic.spectrum_bars, state_.paints, true);
+      window_.update_visualizer(state_.acoustic.spectrum_bars,
+                                state_.audio_level_l,
+                                state_.audio_level_r,
+                                state_.paints,
+                                true);
       last_ui_sync_ms_ = now_ms;
     }
   }
@@ -536,7 +545,9 @@ private:
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
     finalize_last_history(now_ms);
     state_.playing_recording_path.clear();
+    record_recent_station(state_.library.recent_stations, st);
     remember_history_entry(st.id, st.name, st.name, state_.acoustic.novelty_score, !manual, now_ms);
+    (void)config::save_library(state_.library);
     state_.current_station = st;
     state_.current_track = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
     state_.settings.last_station_id = st.id;
@@ -917,6 +928,26 @@ private:
                     show_toast("Place progressive-radio-backup.json in app data dir to restore", 4500);
                   }
                 }
+              },
+              [&](const req::PlayRecentStation& m) {
+                for (const auto& st : state_.library.recent_stations) {
+                  if (st.id == m.station_id) {
+                    start_station(st, true, now_ms);
+                    return;
+                  }
+                }
+                if (const auto* st = find_station_by_id(m.station_id)) {
+                  start_station(*st, true, now_ms);
+                }
+              },
+              [&](const req::ClearRecentStations&) {
+                state_.library.recent_stations.clear();
+                (void)config::save_library(state_.library);
+                show_toast("Cleared recently played stations");
+              },
+              [&](const req::SetFavoritesQuery& m) {
+                state_.favorites_query = trim(m.query);
+                dirty_ = true;
               },
               [&](const req::ToggleCustomSleepForm& m) {
                 state_.show_custom_sleep_form = false;

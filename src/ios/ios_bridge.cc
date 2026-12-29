@@ -581,6 +581,21 @@ class IosBridge {
     }
     root.emplace("saved_stations", knot::value(std::move(saved_arr)));
 
+    {
+      knot::value::array recent_arr;
+      recent_arr.reserve(library_.recent_stations.size());
+      for (const Station& st : library_.recent_stations) {
+        recent_arr.push_back(station_to_knot(st));
+      }
+      root.emplace("recent_stations", knot::value(std::move(recent_arr)));
+    }
+    {
+      const auto [lvl_l, lvl_r] = engine_.audio_levels();
+      root.emplace("audio_level_l", knot::value(static_cast<double>(lvl_l)));
+      root.emplace("audio_level_r", knot::value(static_cast<double>(lvl_r)));
+      root.emplace("agc_gain_db", knot::value(engine_.current_agc_gain_db()));
+    }
+
     root.emplace("selected_folder_id", knot::value(selected_folder_id_));
     {
       knot::value::array alarms_arr;
@@ -2367,10 +2382,35 @@ class IosBridge {
     }
   }
 
+  void play_recent_station(const char* station_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_ || station_id == nullptr) return;
+    const std::string sid(station_id);
+    for (const Station& st : library_.recent_stations) {
+      if (st.id == sid) {
+        start_station(st, true, now_epoch_ms());
+        return;
+      }
+    }
+    if (const Station* st = find_station_by_id(sid)) {
+      start_station(*st, true, now_epoch_ms());
+    }
+  }
+
+  void clear_recent_stations() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_) return;
+    library_.recent_stations.clear();
+    (void)config::save_library(library_);
+    show_toast("Cleared recently played stations");
+  }
+
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
     finalize_last_history(now_ms);
     playing_recording_path_.clear();
+    record_recent_station(library_.recent_stations, st);
     remember_history_entry(st.id, st.name, st.name, acoustic_.novelty_score, !manual, now_ms);
+    (void)config::save_library(library_);
     current_station_ = st;
     current_track_ = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
     settings_.last_station_id = st.id;
@@ -3545,6 +3585,14 @@ char* pradio_ios_export_backup_json(void) {
 
 int pradio_ios_import_backup_json(const char* backup_json) {
   return bridge().import_backup_json(backup_json);
+}
+
+void pradio_ios_play_recent_station(const char* station_id) {
+  bridge().play_recent_station(station_id);
+}
+
+void pradio_ios_clear_recent_stations(void) {
+  bridge().clear_recent_stations();
 }
 
 }  // extern "C"

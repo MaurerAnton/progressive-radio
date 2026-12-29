@@ -585,6 +585,15 @@ class RadioEngine {
     return playback_speed_.load(std::memory_order_acquire);
   }
 
+  [[nodiscard]] std::pair<float, float> audio_levels() const noexcept {
+    return {level_l_.load(std::memory_order_relaxed),
+            level_r_.load(std::memory_order_relaxed)};
+  }
+
+  [[nodiscard]] double current_agc_gain_db() const noexcept {
+    return fx_processor_.current_agc_gain_db();
+  }
+
   void play_local_wav(std::string path, double speed = 1.0) {
     stop_recording();
     stop_worker();
@@ -651,6 +660,8 @@ class RadioEngine {
     generation_.fetch_add(1, std::memory_order_acq_rel);
     stop_worker();
     clear_announcer_audio();
+    level_l_.store(0.0f, std::memory_order_relaxed);
+    level_r_.store(0.0f, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> lock(audio_mu_);
 #if defined(PRADIO_HAVE_SDL_AUDIO)
@@ -989,6 +1000,7 @@ class RadioEngine {
       (void)recorder_.append(stereo);
     }
     fx_processor_.process_interleaved_stereo(stereo);
+    update_audio_levels(stereo);
     std::lock_guard<std::mutex> lock(audio_mu_);
     pump_mixed_locked(&stereo, rate, channels);
 #else
@@ -1004,6 +1016,7 @@ class RadioEngine {
       (void)recorder_.append(stereo);
     }
     fx_processor_.process_interleaved_stereo(stereo);
+    update_audio_levels(stereo);
     {
       std::lock_guard<std::mutex> lock(audio_mu_);
       pump_mixed_locked(&stereo, rate, channels);
@@ -1835,6 +1848,7 @@ class RadioEngine {
       std::vector<float> stereo =
           scheduler::synthesize_alarm_chime_chunk(1024u, phase_sec, kTargetSampleRate);
       emit_tap(stereo, kTargetSampleRate, kTargetChannels);
+      update_audio_levels(stereo);
       {
         std::lock_guard<std::mutex> lock(audio_mu_);
         pump_mixed_locked(&stereo, kTargetSampleRate, kTargetChannels);
@@ -1843,8 +1857,31 @@ class RadioEngine {
     }
   }
 
+  void update_audio_levels(std::span<const float> stereo) noexcept {
+    const std::size_t frames = stereo.size() / 2u;
+    if (frames == 0u) return;
+    float pk_l = 0.0f;
+    float pk_r = 0.0f;
+    for (std::size_t i = 0u; i < frames; ++i) {
+      const float al = std::fabs(stereo[i * 2u]);
+      const float ar = std::fabs(stereo[i * 2u + 1u]);
+      if (std::isfinite(al) && al > pk_l) pk_l = al;
+      if (std::isfinite(ar) && ar > pk_r) pk_r = ar;
+    }
+    pk_l = std::clamp(pk_l, 0.0f, 1.0f);
+    pk_r = std::clamp(pk_r, 0.0f, 1.0f);
+    const float prev_l = level_l_.load(std::memory_order_relaxed);
+    const float prev_r = level_r_.load(std::memory_order_relaxed);
+    const float next_l = (pk_l > prev_l) ? (prev_l * 0.35f + pk_l * 0.65f) : (prev_l * 0.82f + pk_l * 0.18f);
+    const float next_r = (pk_r > prev_r) ? (prev_r * 0.35f + pk_r * 0.65f) : (prev_r * 0.82f + pk_r * 0.18f);
+    level_l_.store(next_l, std::memory_order_relaxed);
+    level_r_.store(next_r, std::memory_order_relaxed);
+  }
+
   fx::AudioFxProcessor fx_processor_;
   std::atomic<double> playback_speed_{1.0};
+  std::atomic<float> level_l_{0.0f};
+  std::atomic<float> level_r_{0.0f};
   WavRecorder recorder_;
 
   std::jthread worker_;

@@ -211,7 +211,26 @@ public:
                     icons::folder(),
                     38.0f,
                     16.0f),
-        empty_note_("No stations in this folder yet. Tap + Add Stream, import an M3U playlist, or save stations from Explore.",
+        recent_title_("Recently Played", metrics::kFontLabel, v.paints.text_secondary, true, true),
+        clear_recent_btn_(queue,
+                          app::req::ClearRecentStations{},
+                          "Clear Recent",
+                          v.paints.button_bg,
+                          v.paints.button_hover,
+                          v.paints.danger,
+                          icons::trash(),
+                          30.0f,
+                          14.0f),
+        filter_note_(v.favorites_query.empty()
+                         ? std::string{}
+                         : std::format("Library filter: \"{}\"", v.favorites_query),
+                     metrics::kFontCaption,
+                     v.paints.accent,
+                     true,
+                     true),
+        empty_note_(v.favorites_query.empty()
+                        ? "No stations in this folder yet. Tap + Add Stream, import an M3U playlist, or save stations from Explore."
+                        : "No saved stations match your filter.",
                     metrics::kFontBody,
                     v.paints.text_muted,
                     false,
@@ -262,25 +281,82 @@ public:
       actions_row_.items.push_back(&delete_folder_btn_);
     }
 
-    const FavoriteFolder* selected = nullptr;
-    for (const auto& f : v.library.folders) {
-      if (f.id == v.selected_folder_id) {
-        selected = &f;
-        break;
+    recent_header_.setHorizontal();
+    recent_header_.setGap(8.0f);
+    recent_header_.fStack.crossAlign = skiff::scene::align::kMiddle;
+    skiff::scene::Spec rh_spec;
+    rh_spec.fillX = true;
+    rh_spec.autoSize = skiff::scene::axes::kY;
+    recent_header_.apply(rh_spec);
+    recent_header_.title = &recent_title_;
+    recent_header_.clear_btn = &clear_recent_btn_;
+
+    recent_row_.setHorizontal();
+    recent_row_.setGap(8.0f);
+    recent_row_.fStack.wrap = true;
+    skiff::scene::Spec rr_spec;
+    rr_spec.fillX = true;
+    rr_spec.autoSize = skiff::scene::axes::kY;
+    recent_row_.apply(rr_spec);
+    has_recent_ = !v.library.recent_stations.empty();
+    has_filter_ = !v.favorites_query.empty();
+    if (has_recent_) {
+      recent_chips_.reserve(v.library.recent_stations.size());
+      for (const auto& rs : v.library.recent_stations) {
+        const bool active_st =
+            v.current_station && v.current_station->id == rs.id &&
+            (v.playback_state == PlaybackState::playing ||
+             v.playback_state == PlaybackState::connecting ||
+             v.playback_state == PlaybackState::buffering);
+        recent_chips_.emplace_back(queue,
+                                   app::req::PlayRecentStation{.station_id = rs.id},
+                                   rs.name.empty() ? rs.stream_url : rs.name,
+                                   active_st ? v.paints.accent : v.paints.card_elevated,
+                                   active_st ? v.paints.accent_hover : v.paints.button_hover,
+                                   active_st ? v.paints.on_accent : v.paints.text_primary,
+                                   icons::play(),
+                                   34.0f,
+                                   16.0f);
       }
+      recent_row_.items = &recent_chips_;
     }
-    if (selected != nullptr) {
-      cards_.reserve(selected->station_ids.size());
-      for (const auto& sid : selected->station_ids) {
-        for (const auto& st : v.library.saved_stations) {
-          if (st.id == sid) {
-            const bool active_state =
-                (v.playback_state == PlaybackState::playing ||
-                 v.playback_state == PlaybackState::connecting ||
-                 v.playback_state == PlaybackState::buffering);
-            const bool playing = v.current_station && v.current_station->id == st.id && active_state;
-            cards_.emplace_back(queue, st, selected->id, playing, v.paints);
+
+    const bool active_state =
+        (v.playback_state == PlaybackState::playing ||
+         v.playback_state == PlaybackState::connecting ||
+         v.playback_state == PlaybackState::buffering);
+
+    if (has_filter_) {
+      // Search across the entire saved library so any station is found instantly.
+      for (const auto& st : v.library.saved_stations) {
+        if (!station_matches_query(st, v.favorites_query)) continue;
+        std::string owner_folder = v.selected_folder_id;
+        for (const auto& f : v.library.folders) {
+          if (std::ranges::find(f.station_ids, st.id) != f.station_ids.end()) {
+            owner_folder = f.id;
             break;
+          }
+        }
+        const bool playing = v.current_station && v.current_station->id == st.id && active_state;
+        cards_.emplace_back(queue, st, owner_folder, playing, v.paints);
+      }
+    } else {
+      const FavoriteFolder* selected = nullptr;
+      for (const auto& f : v.library.folders) {
+        if (f.id == v.selected_folder_id) {
+          selected = &f;
+          break;
+        }
+      }
+      if (selected != nullptr) {
+        cards_.reserve(selected->station_ids.size());
+        for (const auto& sid : selected->station_ids) {
+          for (const auto& st : v.library.saved_stations) {
+            if (st.id == sid) {
+              const bool playing = v.current_station && v.current_station->id == st.id && active_state;
+              cards_.emplace_back(queue, st, selected->id, playing, v.paints);
+              break;
+            }
           }
         }
       }
@@ -291,8 +367,15 @@ public:
   void forEachChild(auto&& f) {
     f(heading_);
     f(subtitle_);
+    if (has_recent_) {
+      f(recent_header_);
+      f(recent_row_);
+    }
     f(folders_row_);
     f(actions_row_);
+    if (has_filter_) {
+      f(filter_note_);
+    }
     if (cards_.empty()) {
       f(empty_note_);
     } else {
@@ -323,6 +406,15 @@ private:
     }
   };
 
+  struct RecentHeaderRow : public skiff::nodes::Stack {
+    TextLabel* title = nullptr;
+    ActionPill* clear_btn = nullptr;
+    void forEachChild(auto&& f) {
+      if (title) f(*title);
+      if (clear_btn) f(*clear_btn);
+    }
+  };
+
   TextLabel heading_;
   TextLabel subtitle_;
   std::vector<ActionPill> folder_chips_;
@@ -335,6 +427,14 @@ private:
   ActionPill import_btn_;
   ActionPill export_btn_;
   ActionsRow actions_row_;
+  TextLabel recent_title_;
+  ActionPill clear_recent_btn_;
+  RecentHeaderRow recent_header_;
+  std::vector<ActionPill> recent_chips_;
+  FolderRow recent_row_;
+  bool has_recent_ = false;
+  TextLabel filter_note_;
+  bool has_filter_ = false;
   TextLabel empty_note_;
   std::vector<StationCard> cards_;
 };

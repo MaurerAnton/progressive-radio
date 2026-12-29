@@ -101,6 +101,10 @@ void pradio_ios_delete_recording(const char* path);
 char* pradio_ios_export_backup_json(void);
 int pradio_ios_import_backup_json(const char* backup_json);
 
+// Recently played stations quick-access.
+void pradio_ios_play_recent_station(const char* station_id);
+void pradio_ios_clear_recent_stations(void);
+
 // Radio directory search actions.
 void pradio_ios_search_directory(const char* query, const char* tag, const char* country);
 void pradio_ios_fetch_top_directory(int by_votes);

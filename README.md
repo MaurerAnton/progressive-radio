@@ -5,6 +5,13 @@ An Android-first, cross-platform internet radio player written in pure **C++26 m
 
 Licensed strictly under **AGPL-3.0-only**. Zero ads, zero telemetry, zero tracking.
 
+## What's New in v1.0.0
+
+- **Recently Played Stations & Instant Library Search** — Tracks the 12 most recently listened stations (including stations played directly from Explore or History, deduplicated by ID/URL, persisted in `library.json` and full JSON backups) with one-tap quick-play and Clear controls across Desktop, Android, Web, and native iOS UIKit. Adds multi-token case-insensitive library search filtering across station name, genre tags, country, language, codec, and stream URL across the entire saved library.
+- **Live Stereo Peak VU Meter & DSP Status Telemetry** — Real-time lock-free L/R output peak meters (native SDL/CoreAudio post-FX and WebAudio `AnalyserNode`) plus an active DSP FX summary badge (`EQ`, `AGC`, `DRC`) on Now Playing across Skiff and native iOS UIKit.
+- **Constant-Memory Streaming WAV Replay & Full Web/WASM Parity** — Upgrades `WavReader` to constant-memory (`~96 KB`) windowed file streaming so multi-hour recordings play smoothly on low-RAM mobile devices, eliminates headless audio busy-spin, and replaces the Web local WAV stub with full browser `Blob`/`URL.createObjectURL` WAV playback with live `0.5x`–`2.0x` speed control through the WebAudio FX chain.
+- **End-to-End Integration Test Suite (21 CTest Suites)** — Adds `pradio-app_workflow-test` verifying multi-module sessions end-to-end (recent stations MRU/dedup/backup, multi-token library search, scheduled recording -> WAV capture -> streaming 1.5x replay -> EQ/AGC/DRC/limiter mastering -> deletion, and radio alarm -> fade curve -> offline fallback chime synthesis).
+
 ## What's New in v0.9.0
 
 - **Radio Alarm Clock & Scheduled Recordings (`pradio.scheduler`)** — Full alarm clock with weekday masks (`Once`, `Daily`, `Weekdays`, `Weekends`, custom day sets), smooth wake-up volume fade-in, `Snooze` / `Dismiss` banner on both Skiff and native iOS UIKit, and an offline synthesized 48 kHz harmonic fallback chime if a radio stream cannot connect within 10 seconds. Scheduled recordings automatically tune and capture WAV streams for a chosen duration and auto-disable one-shots after completion.

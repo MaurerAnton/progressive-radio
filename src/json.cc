@@ -374,6 +374,7 @@ struct library_doc {
   std::vector<history_entry_doc> history;
   std::vector<alarm_doc> alarms;
   std::vector<scheduled_recording_doc> scheduled_recordings;
+  std::vector<station_doc> recent_stations;
 };
 consteval auto json_schema(knot::type<library_doc>) { return knot::schema<library_doc>(); }
 
@@ -454,6 +455,7 @@ struct library_read_doc {
   std::optional<std::vector<history_entry_read_doc>> history;
   std::optional<std::vector<alarm_read_doc>> alarms;
   std::optional<std::vector<scheduled_recording_read_doc>> scheduled_recordings;
+  std::optional<std::vector<station_read_doc>> recent_stations;
 };
 consteval auto json_schema(knot::type<library_read_doc>) { return knot::schema<library_read_doc>(); }
 
@@ -1024,6 +1026,10 @@ std::string serialize_library(const LibraryState& library) {
         .last_fired_date = r.last_fired_date,
     });
   }
+  doc.recent_stations.reserve(library.recent_stations.size());
+  for (const auto& s : library.recent_stations) {
+    doc.recent_stations.push_back(to_station_doc(s));
+  }
   return knot::to_json_string(doc);
 }
 
@@ -1107,6 +1113,16 @@ std::expected<LibraryState, std::string> parse_library(std::string_view text) {
         r.id = make_station_id(std::format("sched:{}:{}:{}", r.hour, r.minute, r.station_id));
       }
       out.scheduled_recordings.push_back(std::move(r));
+    }
+  }
+  if (parsed->recent_stations) {
+    out.recent_stations.reserve(std::min<std::size_t>(parsed->recent_stations->size(), kMaxRecentStations));
+    for (const auto& item : *parsed->recent_stations) {
+      Station st = from_station_read_doc(item);
+      if (!st.stream_url.empty() || !st.name.empty()) {
+        out.recent_stations.push_back(std::move(st));
+        if (out.recent_stations.size() >= kMaxRecentStations) break;
+      }
     }
   }
   return out;

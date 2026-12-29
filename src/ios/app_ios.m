@@ -429,6 +429,8 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, strong) UILabel *codecPill;
 @property(nonatomic, strong) UILabel *noveltyPill;
 @property(nonatomic, strong) PRSpectrumView *spectrumView;
+@property(nonatomic, strong) UIProgressView *vuLeftBar;
+@property(nonatomic, strong) UIProgressView *vuRightBar;
 @property(nonatomic, strong) UIProgressView *noveltyBar;
 @property(nonatomic, strong) UILabel *noveltyCaption;
 @property(nonatomic, strong) UIButton *prevButton;
@@ -653,6 +655,22 @@ static UIView *PRMakeCardView(void) {
   self.spectrumView = [[PRSpectrumView alloc] initWithFrame:CGRectZero];
   [self.spectrumView.heightAnchor constraintEqualToConstant:80.0].active = YES;
 
+  self.vuLeftBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  self.vuLeftBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.vuLeftBar.progressTintColor = PRAccentColor();
+  self.vuLeftBar.trackTintColor = [UIColor tertiarySystemGroupedBackgroundColor];
+  self.vuLeftBar.layer.cornerRadius = 2.5;
+  self.vuLeftBar.clipsToBounds = YES;
+  [self.vuLeftBar.heightAnchor constraintEqualToConstant:5.0].active = YES;
+
+  self.vuRightBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+  self.vuRightBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.vuRightBar.progressTintColor = PRUniqueColor();
+  self.vuRightBar.trackTintColor = [UIColor tertiarySystemGroupedBackgroundColor];
+  self.vuRightBar.layer.cornerRadius = 2.5;
+  self.vuRightBar.clipsToBounds = YES;
+  [self.vuRightBar.heightAnchor constraintEqualToConstant:5.0].active = YES;
+
   self.noveltyBar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
   self.noveltyBar.translatesAutoresizingMaskIntoConstraints = NO;
   self.noveltyBar.progressTintColor = PRUniqueColor();
@@ -818,6 +836,8 @@ static UIView *PRMakeCardView(void) {
   [stack addArrangedSubview:self.trackLabel];
   [stack addArrangedSubview:chipsRow];
   [stack addArrangedSubview:self.spectrumView];
+  [stack addArrangedSubview:self.vuLeftBar];
+  [stack addArrangedSubview:self.vuRightBar];
   [stack addArrangedSubview:self.noveltyBar];
   [stack addArrangedSubview:self.noveltyCaption];
   [stack addArrangedSubview:transportRow];
@@ -1049,6 +1069,14 @@ static UIView *PRMakeCardView(void) {
     }
   }
   [self.spectrumView setBarsArray:bars active:(playing && showViz)];
+  float lvlL = [state[@"audio_level_l"] isKindOfClass:[NSNumber class]]
+                   ? [state[@"audio_level_l"] floatValue]
+                   : 0.0f;
+  float lvlR = [state[@"audio_level_r"] isKindOfClass:[NSNumber class]]
+                   ? [state[@"audio_level_r"] floatValue]
+                   : 0.0f;
+  self.vuLeftBar.progress = playing ? MAX(0.0f, MIN(1.0f, lvlL)) : 0.0f;
+  self.vuRightBar.progress = playing ? MAX(0.0f, MIN(1.0f, lvlR)) : 0.0f;
 
   [self.playStopButton setTitle:(active ? @"Stop" : @"Play") forState:UIControlStateNormal];
 
@@ -1407,15 +1435,18 @@ static UIView *PRMakeCardView(void) {
 
 #pragma mark - Favorites View Controller
 
-@interface PRFavoritesViewController : PRStateViewController <UITableViewDataSource, UITableViewDelegate>
+@interface PRFavoritesViewController : PRStateViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property(nonatomic, strong) UILabel *subtitleLabel;
 @property(nonatomic, strong) UIScrollView *foldersScroll;
 @property(nonatomic, strong) UIStackView *foldersStack;
 @property(nonatomic, strong) UIButton *useSwitchFolderButton;
+@property(nonatomic, strong) UISearchBar *filterSearchBar;
 @property(nonatomic, strong) UITableView *tableView;
 @property(nonatomic, strong) UILabel *emptyLabel;
 @property(nonatomic, strong) NSArray<NSDictionary *> *folders;
 @property(nonatomic, strong) NSArray<NSDictionary *> *savedStations;
+@property(nonatomic, strong) NSArray<NSDictionary *> *recentStations;
+@property(nonatomic, copy) NSString *filterQuery;
 @property(nonatomic, copy) NSString *selectedFolderId;
 @property(nonatomic, copy) NSString *activeSwitchFolderId;
 @property(nonatomic, strong) NSArray<NSDictionary *> *displayStations;
@@ -1476,6 +1507,13 @@ static UIView *PRMakeCardView(void) {
   [actionsRow addArrangedSubview:self.useSwitchFolderButton];
   [self.view addSubview:actionsRow];
 
+  self.filterSearchBar = [[UISearchBar alloc] init];
+  self.filterSearchBar.translatesAutoresizingMaskIntoConstraints = NO;
+  self.filterSearchBar.searchBarStyle = UISearchBarStyleMinimal;
+  self.filterSearchBar.placeholder = @"Filter library (name, genre, country, URL)";
+  self.filterSearchBar.delegate = self;
+  [self.view addSubview:self.filterSearchBar];
+
   self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
   self.tableView.translatesAutoresizingMaskIntoConstraints = NO;
   self.tableView.dataSource = self;
@@ -1512,7 +1550,11 @@ static UIView *PRMakeCardView(void) {
     [actionsRow.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
     [actionsRow.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
 
-    [self.tableView.topAnchor constraintEqualToAnchor:actionsRow.bottomAnchor constant:8.0],
+    [self.filterSearchBar.topAnchor constraintEqualToAnchor:actionsRow.bottomAnchor constant:4.0],
+    [self.filterSearchBar.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
+    [self.filterSearchBar.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8.0],
+
+    [self.tableView.topAnchor constraintEqualToAnchor:self.filterSearchBar.bottomAnchor constant:2.0],
     [self.tableView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
     [self.tableView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     [self.tableView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
@@ -1527,6 +1569,7 @@ static UIView *PRMakeCardView(void) {
 - (void)applyState:(NSDictionary *)state {
   NSArray *folders = [state[@"folders"] isKindOfClass:[NSArray class]] ? state[@"folders"] : @[];
   NSArray *saved = [state[@"saved_stations"] isKindOfClass:[NSArray class]] ? state[@"saved_stations"] : @[];
+  NSArray *recent = [state[@"recent_stations"] isKindOfClass:[NSArray class]] ? state[@"recent_stations"] : @[];
   NSString *selected = [state[@"selected_folder_id"] isKindOfClass:[NSString class]]
                            ? state[@"selected_folder_id"]
                            : @"default";
@@ -1546,8 +1589,18 @@ static UIView *PRMakeCardView(void) {
                         self.folders.count != folders.count ||
                         ![self lastFoldersSnapshotEqual:folders];
 
+  BOOL recentChanged = (self.recentStations.count != recent.count);
+  if (!recentChanged) {
+    for (NSUInteger i = 0; i < recent.count; i++) {
+      if (![recent[i][@"id"] isEqual:self.recentStations[i][@"id"]]) {
+        recentChanged = YES;
+        break;
+      }
+    }
+  }
   self.folders = folders;
   self.savedStations = saved;
+  self.recentStations = recent;
   self.selectedFolderId = selected;
   self.activeSwitchFolderId = activeSwitch;
 
@@ -1579,24 +1632,48 @@ static UIView *PRMakeCardView(void) {
   self.useSwitchFolderButton.backgroundColor =
       isCurrentActiveSwitch ? PRUniqueColor() : PRAccentColor();
 
-  // Filter stations for selected folder.
+  // Filter stations: when search query is non-empty, search across the entire
+  // saved library; otherwise display stations in the selected folder.
   NSMutableArray<NSDictionary *> *shown = [NSMutableArray array];
-  for (NSDictionary *f in folders) {
-    if ([f[@"id"] isEqual:selected]) {
-      NSArray *ids = [f[@"station_ids"] isKindOfClass:[NSArray class]] ? f[@"station_ids"] : @[];
-      for (NSString *sid in ids) {
-        for (NSDictionary *st in saved) {
-          if ([st[@"id"] isEqual:sid]) {
-            [shown addObject:st];
-            break;
-          }
+  NSString *q = [[self.filterQuery ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+      lowercaseString];
+  if (q.length > 0) {
+    NSArray<NSString *> *tokens =
+        [q componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (NSDictionary *st in saved) {
+      NSString *name = [st[@"name"] isKindOfClass:[NSString class]] ? st[@"name"] : @"";
+      NSString *country = [st[@"country"] isKindOfClass:[NSString class]] ? st[@"country"] : @"";
+      NSString *codec = [st[@"codec"] isKindOfClass:[NSString class]] ? st[@"codec"] : @"";
+      NSString *url = [st[@"stream_url"] isKindOfClass:[NSString class]] ? st[@"stream_url"] : @"";
+      NSString *hay = [[NSString stringWithFormat:@"%@ %@ %@ %@", name, country, codec, url] lowercaseString];
+      BOOL matched = YES;
+      for (NSString *tok in tokens) {
+        if (tok.length == 0) continue;
+        if ([hay rangeOfString:tok].location == NSNotFound) {
+          matched = NO;
+          break;
         }
       }
-      break;
+      if (matched) [shown addObject:st];
+    }
+  } else {
+    for (NSDictionary *f in folders) {
+      if ([f[@"id"] isEqual:selected]) {
+        NSArray *ids = [f[@"station_ids"] isKindOfClass:[NSArray class]] ? f[@"station_ids"] : @[];
+        for (NSString *sid in ids) {
+          for (NSDictionary *st in saved) {
+            if ([st[@"id"] isEqual:sid]) {
+              [shown addObject:st];
+              break;
+            }
+          }
+        }
+        break;
+      }
     }
   }
   BOOL stationsChanged = (self.displayStations.count != shown.count) ||
-                         self.emptyLabel.hidden != (shown.count > 0);
+                         self.emptyLabel.hidden != (shown.count > 0 || (q.length == 0 && recent.count > 0));
   if (!stationsChanged) {
     for (NSUInteger i = 0; i < shown.count; i++) {
       if (![shown[i][@"id"] isEqual:self.displayStations[i][@"id"]] ||
@@ -1609,8 +1686,10 @@ static UIView *PRMakeCardView(void) {
   BOOL highlightChanged = ![prevStationId isEqualToString:curStationId] ||
                           ![prevState isEqualToString:curState];
   self.displayStations = shown;
-  self.emptyLabel.hidden = (shown.count > 0);
-  if (stationsChanged || highlightChanged) {
+  self.emptyLabel.text = q.length > 0 ? @"No saved stations match your filter."
+                                      : @"No stations in this folder yet.";
+  self.emptyLabel.hidden = (shown.count > 0 || (q.length == 0 && recent.count > 0));
+  if (stationsChanged || recentChanged || highlightChanged) {
     [self.tableView reloadData];
   }
 
@@ -1784,15 +1863,124 @@ static UIView *PRMakeCardView(void) {
   [self presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark UISearchBarDelegate
+
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+  (void)searchBar;
+  self.filterQuery = searchText ?: @"";
+  // Rebuild filtered list immediately from cached state.
+  NSMutableArray<NSDictionary *> *shown = [NSMutableArray array];
+  NSString *q = [[self.filterQuery stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+      lowercaseString];
+  if (q.length > 0) {
+    NSArray<NSString *> *tokens =
+        [q componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    for (NSDictionary *st in self.savedStations) {
+      NSString *name = [st[@"name"] isKindOfClass:[NSString class]] ? st[@"name"] : @"";
+      NSString *country = [st[@"country"] isKindOfClass:[NSString class]] ? st[@"country"] : @"";
+      NSString *codec = [st[@"codec"] isKindOfClass:[NSString class]] ? st[@"codec"] : @"";
+      NSString *url = [st[@"stream_url"] isKindOfClass:[NSString class]] ? st[@"stream_url"] : @"";
+      NSString *hay = [[NSString stringWithFormat:@"%@ %@ %@ %@", name, country, codec, url] lowercaseString];
+      BOOL matched = YES;
+      for (NSString *tok in tokens) {
+        if (tok.length == 0) continue;
+        if ([hay rangeOfString:tok].location == NSNotFound) {
+          matched = NO;
+          break;
+        }
+      }
+      if (matched) [shown addObject:st];
+    }
+  } else {
+    for (NSDictionary *f in self.folders) {
+      if ([f[@"id"] isEqual:self.selectedFolderId]) {
+        NSArray *ids = [f[@"station_ids"] isKindOfClass:[NSArray class]] ? f[@"station_ids"] : @[];
+        for (NSString *sid in ids) {
+          for (NSDictionary *st in self.savedStations) {
+            if ([st[@"id"] isEqual:sid]) {
+              [shown addObject:st];
+              break;
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+  self.displayStations = shown;
+  self.emptyLabel.text = q.length > 0 ? @"No saved stations match your filter."
+                                      : @"No stations in this folder yet.";
+  self.emptyLabel.hidden = (shown.count > 0 || (q.length == 0 && self.recentStations.count > 0));
+  [self.tableView reloadData];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+  [searchBar resignFirstResponder];
+}
+
+- (BOOL)hasRecentSection {
+  NSString *q = [self.filterQuery ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  return q.length == 0 && self.recentStations.count > 0;
+}
+
 #pragma mark UITableViewDataSource / Delegate
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+  (void)tableView;
+  return [self hasRecentSection] ? 2 : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+  (void)tableView;
+  if ([self hasRecentSection] && section == 0) {
+    return @"Recently Played";
+  }
+  NSString *q = [self.filterQuery ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  if (q.length > 0) {
+    return [NSString stringWithFormat:@"Matching \"%@\"", q];
+  }
+  return @"Folder Stations";
+}
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
   (void)tableView;
-  (void)section;
+  if ([self hasRecentSection] && section == 0) {
+    return (NSInteger)self.recentStations.count + 1;
+  }
   return (NSInteger)self.displayStations.count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  if ([self hasRecentSection] && indexPath.section == 0) {
+    if ((NSUInteger)indexPath.row == self.recentStations.count) {
+      static NSString *clearId = @"ClearRecentCell";
+      UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:clearId];
+      if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:clearId];
+      }
+      cell.textLabel.text = @"Clear Recently Played";
+      cell.textLabel.textColor = [UIColor systemRedColor];
+      cell.accessoryType = UITableViewCellAccessoryNone;
+      return cell;
+    }
+    static NSString *recId = @"RecentStationCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:recId];
+    if (!cell) {
+      cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:recId];
+      cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    NSDictionary *st = self.recentStations[(NSUInteger)indexPath.row];
+    NSString *sid = st[@"id"] ?: @"";
+    BOOL activePlayback = [self.playbackState isEqualToString:@"playing"] ||
+                          [self.playbackState isEqualToString:@"connecting"] ||
+                          [self.playbackState isEqualToString:@"buffering"];
+    BOOL isCurrent = activePlayback && sid.length > 0 && [sid isEqualToString:self.currentStationId];
+    cell.textLabel.text = st[@"name"] ?: @"Station";
+    cell.textLabel.textColor = isCurrent ? PRAccentColor() : [UIColor labelColor];
+    cell.detailTextLabel.text = isCurrent ? @"▶ Playing now" : (st[@"country"] ?: @"Recently played");
+    cell.detailTextLabel.textColor = isCurrent ? PRAccentColor() : [UIColor secondaryLabelColor];
+    return cell;
+  }
   static NSString *cellId = @"FavStationCell";
   UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:cellId];
   if (!cell) {
@@ -1823,6 +2011,19 @@ static UIView *PRMakeCardView(void) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
   [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  if ([self hasRecentSection] && indexPath.section == 0) {
+    if ((NSUInteger)indexPath.row == self.recentStations.count) {
+      pradio_ios_clear_recent_stations();
+      return;
+    }
+    if ((NSUInteger)indexPath.row < self.recentStations.count) {
+      NSString *sid = self.recentStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
+      if (sid.length > 0) {
+        pradio_ios_play_recent_station(sid.UTF8String);
+      }
+    }
+    return;
+  }
   if ((NSUInteger)indexPath.row >= self.displayStations.count) return;
   NSString *sid = self.displayStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
   if ([sid isEqualToString:self.currentStationId] &&
@@ -1838,6 +2039,7 @@ static UIView *PRMakeCardView(void) {
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
   (void)tableView;
+  if ([self hasRecentSection] && indexPath.section == 0) return nil;
   if ((NSUInteger)indexPath.row >= self.displayStations.count) return nil;
   NSString *sid = self.displayStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
   __weak typeof(self) weakSelf = self;
@@ -1869,6 +2071,7 @@ static UIView *PRMakeCardView(void) {
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
   (void)tableView;
+  if ([self hasRecentSection] && indexPath.section == 0) return nil;
   if ((NSUInteger)indexPath.row >= self.displayStations.count) return nil;
   NSDictionary *st = self.displayStations[(NSUInteger)indexPath.row];
   NSString *sid = st[@"id"] ?: @"";
@@ -4077,7 +4280,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 8) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.9.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"1.0.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -4308,7 +4511,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 3) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.9.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"1.0.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];

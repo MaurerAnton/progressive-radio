@@ -128,7 +128,11 @@ struct ViewState {
   std::vector<RecordingInfo> recordings;
   std::string playing_recording_path;
   double recording_playback_speed = 1.0;
-  std::string app_version = "0.9.0";
+  std::string favorites_query;
+  float audio_level_l = 0.0f;
+  float audio_level_r = 0.0f;
+  double agc_gain_db = 0.0;
+  std::string app_version = "1.0.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };

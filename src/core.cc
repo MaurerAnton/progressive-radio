@@ -638,6 +638,7 @@ struct LibraryState {
   std::vector<HistoryEntry> history;
   std::vector<AlarmItem> alarms;
   std::vector<ScheduledRecordingItem> scheduled_recordings;
+  std::vector<Station> recent_stations;
 
   friend bool operator==(const LibraryState&, const LibraryState&) = default;
 };
@@ -698,6 +699,64 @@ struct FullBackup {
     hash *= 1099511628211ULL;
   }
   return std::format("st-{:016x}", hash);
+}
+
+inline constexpr std::size_t kMaxRecentStations = 12u;
+
+inline void record_recent_station(std::vector<Station>& recent, const Station& station) {
+  if (station.name.empty() && station.stream_url.empty()) return;
+  const std::string norm_url = to_lower_ascii(trim(station.stream_url));
+  std::erase_if(recent, [&](const Station& s) {
+    if (!station.id.empty() && s.id == station.id) return true;
+    if (!norm_url.empty() && to_lower_ascii(trim(s.stream_url)) == norm_url) return true;
+    return false;
+  });
+  recent.insert(recent.begin(), station);
+  if (recent.size() > kMaxRecentStations) {
+    recent.resize(kMaxRecentStations);
+  }
+}
+
+[[nodiscard]] inline bool station_matches_query(const Station& st, std::string_view query) {
+  const std::string q = to_lower_ascii(trim(query));
+  if (q.empty()) return true;
+
+  std::string hay;
+  hay.reserve(st.name.size() + st.country.size() + st.language.size() +
+              st.codec.size() + st.stream_url.size() + 64u);
+  auto append_field = [&](std::string_view field) {
+    if (!field.empty()) {
+      hay += to_lower_ascii(field);
+      hay.push_back(' ');
+    }
+  };
+  append_field(st.name);
+  append_field(st.country);
+  append_field(st.country_code);
+  append_field(st.language);
+  append_field(st.codec);
+  append_field(st.stream_url);
+  for (const auto& tag : st.tags) {
+    append_field(tag);
+  }
+
+  std::size_t pos = 0u;
+  while (pos < q.size()) {
+    while (pos < q.size() && (q[pos] == ' ' || q[pos] == '\t' || q[pos] == '\r' || q[pos] == '\n')) {
+      ++pos;
+    }
+    if (pos >= q.size()) break;
+    std::size_t end = pos;
+    while (end < q.size() && q[end] != ' ' && q[end] != '\t' && q[end] != '\r' && q[end] != '\n') {
+      ++end;
+    }
+    const std::string_view tok(q.data() + pos, end - pos);
+    if (hay.find(tok) == std::string::npos) {
+      return false;
+    }
+    pos = end;
+  }
+  return true;
 }
 
 }  // namespace pradio
