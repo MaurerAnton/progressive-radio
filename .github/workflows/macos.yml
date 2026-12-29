@@ -18,12 +18,12 @@ permissions:
 # macOS builds use Homebrew's LLVM 23 (which ships libc++ headers, static
 # libc++.a/libc++abi.a, and libc++.modules.json for arm64), CMake 4.4.4 from
 # Kitware, Ninja, and gn from Chromium's package store. Both arm64 and x86_64
-# are built sequentially on a single macos-15 runner to avoid contending for
+# are built sequentially on a single macos-26 runner to avoid contending for
 # multiple hosted macOS runner slots.
 jobs:
   macos:
     name: macos (arm64 + x86_64)
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v5
