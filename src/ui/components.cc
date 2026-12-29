@@ -114,7 +114,7 @@ struct ViewState {
   std::string stream_translation;
   std::string translation_status;
   bool translation_in_flight = false;
-  std::string app_version = "0.7.0";
+  std::string app_version = "0.8.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };

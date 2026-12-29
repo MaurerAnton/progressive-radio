@@ -30,6 +30,17 @@ std::expected<std::vector<Station>, std::string> parse_catalog(std::string_view 
 
 namespace pradio::json::detail {
 
+struct audio_fx_doc {
+  bool eq_enabled = false;
+  std::string eq_preset = "flat";
+  std::vector<double> eq_bands_db = {0.0, 0.0, 0.0, 0.0, 0.0};
+  bool loudness_normalization = false;
+  std::string drc_mode = "off";
+  bool limiter_enabled = true;
+  std::map<std::string, double> station_gain_db;
+};
+consteval auto json_schema(knot::type<audio_fx_doc>) { return knot::schema<audio_fx_doc>(); }
+
 struct audio_doc {
   double volume = 0.85;
   bool muted = false;
@@ -41,6 +52,7 @@ struct audio_doc {
   bool keep_screen_on = false;
   bool background_playback = true;
   std::int32_t record_duration_sec = 300;
+  audio_fx_doc fx;
 };
 consteval auto json_schema(knot::type<audio_doc>) { return knot::schema<audio_doc>(); }
 
@@ -154,6 +166,17 @@ struct settings_doc {
 };
 consteval auto json_schema(knot::type<settings_doc>) { return knot::schema<settings_doc>(); }
 
+struct audio_fx_read_doc {
+  std::optional<bool> eq_enabled;
+  std::optional<std::string> eq_preset;
+  std::optional<std::vector<double>> eq_bands_db;
+  std::optional<bool> loudness_normalization;
+  std::optional<std::string> drc_mode;
+  std::optional<bool> limiter_enabled;
+  std::optional<std::map<std::string, double>> station_gain_db;
+};
+consteval auto json_schema(knot::type<audio_fx_read_doc>) { return knot::schema<audio_fx_read_doc>(); }
+
 struct audio_read_doc {
   std::optional<double> volume;
   std::optional<bool> muted;
@@ -165,6 +188,7 @@ struct audio_read_doc {
   std::optional<bool> keep_screen_on;
   std::optional<bool> background_playback;
   std::optional<std::int32_t> record_duration_sec;
+  std::optional<audio_fx_read_doc> fx;
 };
 consteval auto json_schema(knot::type<audio_read_doc>) { return knot::schema<audio_read_doc>(); }
 
@@ -621,6 +645,16 @@ std::string serialize_settings(const AppSettings& settings) {
       .keep_screen_on = settings.audio.keep_screen_on,
       .background_playback = settings.audio.background_playback,
       .record_duration_sec = settings.audio.record_duration_sec,
+      .fx = audio_fx_doc{
+          .eq_enabled = settings.audio.fx.eq_enabled,
+          .eq_preset = std::string(to_string(settings.audio.fx.eq_preset)),
+          .eq_bands_db = std::vector<double>(settings.audio.fx.eq_bands_db.begin(),
+                                             settings.audio.fx.eq_bands_db.end()),
+          .loudness_normalization = settings.audio.fx.loudness_normalization,
+          .drc_mode = std::string(to_string(settings.audio.fx.drc_mode)),
+          .limiter_enabled = settings.audio.fx.limiter_enabled,
+          .station_gain_db = settings.audio.fx.station_gain_db,
+      },
   };
   doc.uniqueness = uniqueness_doc{
       .mode = std::string(to_string(settings.uniqueness.mode)),
@@ -733,6 +767,28 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text) {
     if (a.keep_screen_on) out.audio.keep_screen_on = *a.keep_screen_on;
     if (a.background_playback) out.audio.background_playback = *a.background_playback;
     if (a.record_duration_sec) out.audio.record_duration_sec = std::clamp<std::int32_t>(*a.record_duration_sec, 0, 86400);
+    if (a.fx) {
+      const auto& fx = *a.fx;
+      if (fx.eq_enabled) out.audio.fx.eq_enabled = *fx.eq_enabled;
+      if (fx.eq_preset) out.audio.fx.eq_preset = eq_preset_from_string(*fx.eq_preset);
+      if (fx.eq_bands_db) {
+        for (std::size_t i = 0; i < 5u && i < fx.eq_bands_db->size(); ++i) {
+          const double v = (*fx.eq_bands_db)[i];
+          out.audio.fx.eq_bands_db[i] = std::isfinite(v) ? std::clamp(v, -12.0, 12.0) : 0.0;
+        }
+      }
+      if (fx.loudness_normalization) out.audio.fx.loudness_normalization = *fx.loudness_normalization;
+      if (fx.drc_mode) out.audio.fx.drc_mode = drc_mode_from_string(*fx.drc_mode);
+      if (fx.limiter_enabled) out.audio.fx.limiter_enabled = *fx.limiter_enabled;
+      if (fx.station_gain_db) {
+        out.audio.fx.station_gain_db.clear();
+        for (const auto& [sid, db] : *fx.station_gain_db) {
+          if (!sid.empty() && std::isfinite(db)) {
+            out.audio.fx.station_gain_db[sid] = std::clamp(db, -12.0, 12.0);
+          }
+        }
+      }
+    }
   }
   if (doc.uniqueness) {
     const auto& u = *doc.uniqueness;

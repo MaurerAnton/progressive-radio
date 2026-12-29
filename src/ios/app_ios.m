@@ -3452,6 +3452,42 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   }
 }
 
+- (void)updateAudioFx:(void (^)(NSMutableDictionary *fx))mutator {
+  [self updateSubSection:@"audio"
+                   block:^(NSMutableDictionary *sub) {
+                     NSMutableDictionary *fx =
+                         [sub[@"fx"] isKindOfClass:[NSDictionary class]]
+                             ? [sub[@"fx"] mutableCopy]
+                             : [NSMutableDictionary dictionary];
+                     mutator(fx);
+                     sub[@"fx"] = fx;
+                   }];
+}
+
+- (NSString *)displayNameForEqPreset:(NSString *)preset {
+  if ([preset isEqualToString:@"bass_boost"]) return @"Bass Boost";
+  if ([preset isEqualToString:@"vocal_radio"]) return @"Vocal / Radio";
+  if ([preset isEqualToString:@"rock"]) return @"Rock";
+  if ([preset isEqualToString:@"jazz"]) return @"Jazz";
+  if ([preset isEqualToString:@"classical"]) return @"Classical";
+  if ([preset isEqualToString:@"electronic"]) return @"Electronic";
+  if ([preset isEqualToString:@"late_night"]) return @"Late Night";
+  if ([preset isEqualToString:@"custom"]) return @"Custom";
+  return @"Flat";
+}
+
+- (NSString *)displayNameForDrcMode:(NSString *)mode {
+  if ([mode isEqualToString:@"gentle"]) return @"Gentle";
+  if ([mode isEqualToString:@"night_strong"]) return @"Night Mode";
+  return @"Off";
+}
+
+- (NSString *)displayNameForRecDuration:(NSInteger)sec {
+  if (sec <= 0) return @"Unlimited";
+  if (sec < 60) return [NSString stringWithFormat:@"%ld sec", (long)sec];
+  return [NSString stringWithFormat:@"%ld min", (long)(sec / 60)];
+}
+
 - (void)refreshVisibleCells {
   if (!self.isViewLoaded || !self.tableView.window) return;
   for (NSIndexPath *ip in [self.tableView indexPathsForVisibleRows]) {
@@ -3461,9 +3497,9 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
     NSUInteger row = (NSUInteger)ip.row;
     // Rebuild only non-switch cells; switch cells update in place so an
     // active UISwitch toggle animation is never disturbed.
-    if (sec == 0 && row == 0) {
+    if (sec == 0 && (row == 0 || row == 4 || row == 6 || row == 8 || row == 10)) {
       [self refreshValueCell:cell atIndexPath:ip];
-    } else if ((sec == 0 && (row == 1 || row == 2 || row == 3)) ||
+    } else if ((sec == 0 && (row == 1 || row == 2 || row == 3 || row == 5 || row == 7 || row == 9)) ||
                (sec == 1 && (row == 0 || row == 1 || row == 2)) ||
                (sec == 4 && (row == 0 || row == 1 || row == 2))) {
       [self refreshSwitchCell:cell atIndexPath:ip];
@@ -3475,6 +3511,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
 - (void)refreshSwitchCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath {
   NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
   NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
   NSDictionary *tts = self.settings[@"tts"] ?: @{};
   NSUInteger sec = (NSUInteger)indexPath.section;
@@ -3492,6 +3529,18 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       BOOL on = [audio[@"keep_screen_on"] isKindOfClass:[NSNumber class]] &&
                 [audio[@"keep_screen_on"] boolValue];
       [self configureSwitchCell:cell title:@"Keep Screen On" value:on tag:102];
+    } else if (row == 5) {
+      BOOL on = [fx[@"eq_enabled"] isKindOfClass:[NSNumber class]] &&
+                [fx[@"eq_enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"5-Band Equalizer" value:on tag:103];
+    } else if (row == 7) {
+      BOOL on = [fx[@"loudness_normalization"] isKindOfClass:[NSNumber class]] &&
+                [fx[@"loudness_normalization"] boolValue];
+      [self configureSwitchCell:cell title:@"Loudness Normalization (AGC)" value:on tag:104];
+    } else if (row == 9) {
+      BOOL on = ![fx[@"limiter_enabled"] isKindOfClass:[NSNumber class]] ||
+                [fx[@"limiter_enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"Soft-Knee Peak Limiter" value:on tag:105];
     }
   } else if (sec == 1) {
     if (row == 0) {
@@ -3526,6 +3575,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 
 - (void)refreshValueCell:(UITableViewCell *)cell atIndexPath:(NSIndexPath *)indexPath {
   NSDictionary *audio = self.settings[@"audio"] ?: @{};
+  NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
   NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
   NSDictionary *llm = self.settings[@"llm"] ?: @{};
   NSDictionary *aid = self.settings[@"audio_id"] ?: @{};
@@ -3536,6 +3586,29 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                         ? [audio[@"buffer_ms"] integerValue]
                         : 600;
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld ms", (long)buf];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 0 && row == 4) {
+    NSInteger secDur = [audio[@"record_duration_sec"] isKindOfClass:[NSNumber class]]
+                           ? [audio[@"record_duration_sec"] integerValue]
+                           : 300;
+    cell.detailTextLabel.text = [self displayNameForRecDuration:secDur];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 0 && row == 6) {
+    NSString *preset = [fx[@"eq_preset"] isKindOfClass:[NSString class]] ? fx[@"eq_preset"] : @"flat";
+    cell.detailTextLabel.text = [self displayNameForEqPreset:preset];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 0 && row == 8) {
+    NSString *drc = [fx[@"drc_mode"] isKindOfClass:[NSString class]] ? fx[@"drc_mode"] : @"off";
+    cell.detailTextLabel.text = [self displayNameForDrcMode:drc];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 0 && row == 10) {
+    NSDictionary *curSt = [self.fullState[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? self.fullState[@"current_station"]
+                              : nil;
+    NSString *sid = curSt[@"id"];
+    NSDictionary *sg = [fx[@"station_gain_db"] isKindOfClass:[NSDictionary class]] ? fx[@"station_gain_db"] : @{};
+    double gdb = (sid && [sg[sid] isKindOfClass:[NSNumber class]]) ? [sg[sid] doubleValue] : 0.0;
+    cell.detailTextLabel.text = sid ? [NSString stringWithFormat:@"%+.1f dB", gdb] : @"No station";
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
   } else if (sec == 1 && row == 3) {
     double th = [uniq[@"novelty_threshold"] isKindOfClass:[NSNumber class]]
@@ -3651,7 +3724,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
   if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.7.0";
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.8.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3660,7 +3733,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
   (void)tableView;
   switch (section) {
-    case 0: return 4;   // buffer_ms, auto_reconnect, background_playback, keep_screen_on
+    case 0: return 11;  // buffer, reconnect, bg, screen, rec_dur, eq, preset, agc, drc, limiter, gain
     case 1: return 4;   // silence_skip_enabled, data_saver_mode, background_probe, novelty_threshold
     case 2: return 4;   // provider, base_url, api_key, model
     case 3: return 3;   // provider, endpoint_url, api_key
@@ -3680,6 +3753,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   NSInteger row = indexPath.row;
   switch (indexPath.section) {
     case 0: {
+      NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
       if (row == 0) {
         NSInteger buf = [audio[@"buffer_ms"] isKindOfClass:[NSNumber class]]
                             ? [audio[@"buffer_ms"] integerValue]
@@ -3691,9 +3765,47 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 2) {
         BOOL on = [audio[@"background_playback"] isKindOfClass:[NSNumber class]] && [audio[@"background_playback"] boolValue];
         return [self switchCellWithTitle:@"Background Playback" value:on tag:101];
-      } else {
+      } else if (row == 3) {
         BOOL on = [audio[@"keep_screen_on"] isKindOfClass:[NSNumber class]] && [audio[@"keep_screen_on"] boolValue];
         return [self switchCellWithTitle:@"Keep Screen On" value:on tag:102];
+      } else if (row == 4) {
+        NSInteger secDur = [audio[@"record_duration_sec"] isKindOfClass:[NSNumber class]]
+                               ? [audio[@"record_duration_sec"] integerValue]
+                               : 300;
+        return [self valueCellWithTitle:@"Recording Max Duration"
+                                  value:[self displayNameForRecDuration:secDur]
+                                isError:NO];
+      } else if (row == 5) {
+        BOOL on = [fx[@"eq_enabled"] isKindOfClass:[NSNumber class]] && [fx[@"eq_enabled"] boolValue];
+        return [self switchCellWithTitle:@"5-Band Equalizer" value:on tag:103];
+      } else if (row == 6) {
+        NSString *preset = [fx[@"eq_preset"] isKindOfClass:[NSString class]] ? fx[@"eq_preset"] : @"flat";
+        return [self valueCellWithTitle:@"EQ Preset"
+                                  value:[self displayNameForEqPreset:preset]
+                                isError:NO];
+      } else if (row == 7) {
+        BOOL on = [fx[@"loudness_normalization"] isKindOfClass:[NSNumber class]] &&
+                  [fx[@"loudness_normalization"] boolValue];
+        return [self switchCellWithTitle:@"Loudness Normalization (AGC)" value:on tag:104];
+      } else if (row == 8) {
+        NSString *drc = [fx[@"drc_mode"] isKindOfClass:[NSString class]] ? fx[@"drc_mode"] : @"off";
+        return [self valueCellWithTitle:@"Dynamic Range (DRC)"
+                                  value:[self displayNameForDrcMode:drc]
+                                isError:NO];
+      } else if (row == 9) {
+        BOOL on = ![fx[@"limiter_enabled"] isKindOfClass:[NSNumber class]] ||
+                  [fx[@"limiter_enabled"] boolValue];
+        return [self switchCellWithTitle:@"Soft-Knee Peak Limiter" value:on tag:105];
+      } else {
+        NSDictionary *curSt = [self.fullState[@"current_station"] isKindOfClass:[NSDictionary class]]
+                                  ? self.fullState[@"current_station"]
+                                  : nil;
+        NSString *sid = curSt[@"id"];
+        NSDictionary *sg = [fx[@"station_gain_db"] isKindOfClass:[NSDictionary class]] ? fx[@"station_gain_db"] : @{};
+        double gdb = (sid && [sg[sid] isKindOfClass:[NSNumber class]]) ? [sg[sid] doubleValue] : 0.0;
+        return [self valueCellWithTitle:@"Station Gain Trim"
+                                  value:sid ? [NSString stringWithFormat:@"%+.1f dB", gdb] : @"No station"
+                                isError:NO];
       }
     }
     case 1: {
@@ -3769,7 +3881,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       } else if (row == 1) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.7.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.8.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];
@@ -3799,6 +3911,21 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                        block:^(NSMutableDictionary *sub) {
                          sub[@"keep_screen_on"] = @(on);
                        }];
+      break;
+    case 103:
+      [self updateAudioFx:^(NSMutableDictionary *fx) {
+        fx[@"eq_enabled"] = @(on);
+      }];
+      break;
+    case 104:
+      [self updateAudioFx:^(NSMutableDictionary *fx) {
+        fx[@"loudness_normalization"] = @(on);
+      }];
+      break;
+    case 105:
+      [self updateAudioFx:^(NSMutableDictionary *fx) {
+        fx[@"limiter_enabled"] = @(on);
+      }];
       break;
     case 110:
       [self updateSubSection:@"uniqueness"
@@ -3867,6 +3994,118 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                                               block:^(NSMutableDictionary *sub) {
                                                 sub[@"buffer_ms"] = value;
                                               }];
+                       }];
+  } else if (sec == 0 && row == 4) {
+    NSArray<NSNumber *> *vals = @[ @0, @30, @60, @180, @300, @600, @900, @1800, @3600 ];
+    NSArray<NSString *> *labels = @[
+      @"Unlimited", @"30 sec", @"1 min", @"3 min", @"5 min (default)",
+      @"10 min", @"15 min", @"30 min", @"60 min"
+    ];
+    NSInteger cur = [audio[@"record_duration_sec"] isKindOfClass:[NSNumber class]]
+                        ? [audio[@"record_duration_sec"] integerValue]
+                        : 300;
+    NSInteger idx = (NSInteger)[vals indexOfObject:@(cur)];
+    if (idx == NSNotFound) idx = 4;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Recording Max Duration"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSNumber *value = vals[(NSUInteger)picked];
+                         [weakSelf updateSubSection:@"audio"
+                                              block:^(NSMutableDictionary *sub) {
+                                                sub[@"record_duration_sec"] = value;
+                                              }];
+                       }];
+  } else if (sec == 0 && row == 6) {
+    NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
+    NSArray<NSString *> *keys = @[
+      @"flat", @"bass_boost", @"vocal_radio", @"rock",
+      @"jazz", @"classical", @"electronic", @"late_night"
+    ];
+    NSArray<NSString *> *labels = @[
+      @"Flat", @"Bass Boost", @"Vocal / Radio", @"Rock",
+      @"Jazz", @"Classical", @"Electronic", @"Late Night"
+    ];
+    NSArray<NSArray<NSNumber *> *> *curves = @[
+      @[ @0.0, @0.0, @0.0, @0.0, @0.0 ],
+      @[ @5.5, @3.0, @0.0, @(-0.5), @1.0 ],
+      @[ @(-2.5), @1.5, @4.0, @3.0, @(-1.0) ],
+      @[ @4.0, @1.5, @(-1.0), @2.5, @3.5 ],
+      @[ @2.5, @1.0, @1.5, @2.0, @1.5 ],
+      @[ @2.0, @0.0, @0.0, @1.5, @3.0 ],
+      @[ @5.0, @2.0, @(-1.5), @2.5, @4.5 ],
+      @[ @(-3.5), @1.0, @2.5, @1.5, @(-3.0) ]
+    ];
+    NSString *cur = [fx[@"eq_preset"] isKindOfClass:[NSString class]] ? fx[@"eq_preset"] : @"flat";
+    NSInteger idx = (NSInteger)[keys indexOfObject:cur];
+    if (idx == NSNotFound) idx = 0;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"EQ Preset"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSString *key = keys[(NSUInteger)picked];
+                         NSArray<NSNumber *> *bands = curves[(NSUInteger)picked];
+                         [weakSelf updateAudioFx:^(NSMutableDictionary *mfx) {
+                           mfx[@"eq_preset"] = key;
+                           mfx[@"eq_bands_db"] = bands;
+                           mfx[@"eq_enabled"] = @(![key isEqualToString:@"flat"]);
+                         }];
+                       }];
+  } else if (sec == 0 && row == 8) {
+    NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
+    NSArray<NSString *> *keys = @[ @"off", @"gentle", @"night_strong" ];
+    NSArray<NSString *> *labels = @[ @"Off", @"Gentle", @"Night Mode" ];
+    NSString *cur = [fx[@"drc_mode"] isKindOfClass:[NSString class]] ? fx[@"drc_mode"] : @"off";
+    NSInteger idx = (NSInteger)[keys indexOfObject:cur];
+    if (idx == NSNotFound) idx = 0;
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Dynamic Range (DRC)"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         NSString *key = keys[(NSUInteger)picked];
+                         [weakSelf updateAudioFx:^(NSMutableDictionary *mfx) {
+                           mfx[@"drc_mode"] = key;
+                         }];
+                       }];
+  } else if (sec == 0 && row == 10) {
+    NSDictionary *curSt = [self.fullState[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? self.fullState[@"current_station"]
+                              : nil;
+    NSString *sid = curSt[@"id"];
+    if (sid.length == 0) return;
+    NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
+    NSDictionary *sg = [fx[@"station_gain_db"] isKindOfClass:[NSDictionary class]] ? fx[@"station_gain_db"] : @{};
+    double curGain = [sg[sid] isKindOfClass:[NSNumber class]] ? [sg[sid] doubleValue] : 0.0;
+    NSArray<NSNumber *> *vals = @[ @(-9.0), @(-6.0), @(-3.0), @(0.0), @(3.0), @(6.0), @(9.0) ];
+    NSArray<NSString *> *labels = @[ @"-9 dB", @"-6 dB", @"-3 dB", @"0 dB (default)", @"+3 dB", @"+6 dB", @"+9 dB" ];
+    NSInteger idx = 3;
+    for (NSUInteger i = 0; i < vals.count; i++) {
+      if (fabs(curGain - vals[i].doubleValue) < 1.5) {
+        idx = (NSInteger)i;
+        break;
+      }
+    }
+    __weak typeof(self) weakSelf = self;
+    [self showPickerWithTitle:@"Station Gain Trim"
+                      options:labels
+                 currentIndex:idx
+                       onPick:^(NSInteger picked) {
+                         double val = vals[(NSUInteger)picked].doubleValue;
+                         [weakSelf updateAudioFx:^(NSMutableDictionary *mfx) {
+                           NSMutableDictionary *msg =
+                               [mfx[@"station_gain_db"] isKindOfClass:[NSDictionary class]]
+                                   ? [mfx[@"station_gain_db"] mutableCopy]
+                                   : [NSMutableDictionary dictionary];
+                           if (fabs(val) < 0.05) {
+                             [msg removeObjectForKey:sid];
+                           } else {
+                             msg[sid] = @(val);
+                           }
+                           mfx[@"station_gain_db"] = msg;
+                         }];
                        }];
   } else if (sec == 1 && row == 3) {
     NSArray<NSNumber *> *vals = @[ @0.55, @0.68, @0.78, @0.85 ];

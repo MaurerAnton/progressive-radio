@@ -92,6 +92,7 @@ public:
     } else if (!state_.library.saved_stations.empty()) {
       state_.current_station = state_.library.saved_stations.front();
     }
+    apply_engine_fx();
   }
 
   ~Controller() { shutdown(); }
@@ -386,6 +387,16 @@ private:
     engine_.set_volume(static_cast<float>(compute_engine_gain()));
   }
 
+  [[nodiscard]] double current_station_gain_db() const noexcept {
+    if (!state_.current_station) return 0.0;
+    const auto it = state_.settings.audio.fx.station_gain_db.find(state_.current_station->id);
+    return it != state_.settings.audio.fx.station_gain_db.end() ? it->second : 0.0;
+  }
+
+  void apply_engine_fx() {
+    engine_.set_audio_fx(state_.settings.audio.fx, current_station_gain_db());
+  }
+
   void apply_volume_set(double vol, std::int64_t now_ms) {
     const double clamped = std::clamp(vol, 0.0, 1.0);
     state_.settings.audio.volume = clamped;
@@ -512,6 +523,7 @@ private:
     engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
     engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
     apply_engine_volume();
+    apply_engine_fx();
     engine_.play(st);
     sync_background_service(true);
     reset_translation_for_station_change(now_ms);
@@ -1073,6 +1085,7 @@ private:
                 engine_.set_buffer_ms(m.config.buffer_ms);
                 engine_.set_auto_reconnect(m.config.auto_reconnect);
                 apply_engine_volume();
+                apply_engine_fx();
                 engine_.set_muted(m.config.muted);
                 platform::set_keep_screen_on(m.config.keep_screen_on);
                 sync_background_service(
@@ -1168,6 +1181,7 @@ private:
                 engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
                 engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
                 apply_engine_volume();
+                apply_engine_fx();
                 engine_.set_muted(state_.settings.audio.muted);
                 platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
                 announcer_.configure(state_.settings.tts);
@@ -1241,6 +1255,7 @@ private:
         engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
         engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
         apply_engine_volume();
+        apply_engine_fx();
         engine_.set_muted(state_.settings.audio.muted);
         platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
         break;
@@ -1287,6 +1302,7 @@ private:
         engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
         engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
         apply_engine_volume();
+        apply_engine_fx();
         engine_.set_muted(state_.settings.audio.muted);
         platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
         announcer_.configure(state_.settings.tts);
@@ -2665,6 +2681,17 @@ private:
         switch_station_relative(-1, now_ms);
       } else if (cmd == platform::MediaCommand::stop) {
         stop_playback(now_ms);
+      } else if (cmd == platform::MediaCommand::play) {
+        const bool active = state_.playback_state == PlaybackState::playing ||
+                            state_.playback_state == PlaybackState::connecting ||
+                            state_.playback_state == PlaybackState::buffering;
+        if (!active) {
+          if (state_.current_station) {
+            start_station(*state_.current_station, true, now_ms);
+          } else if (!state_.library.saved_stations.empty()) {
+            start_station(state_.library.saved_stations.front(), true, now_ms);
+          }
+        }
       }
     }
   }

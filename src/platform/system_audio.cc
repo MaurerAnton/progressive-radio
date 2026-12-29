@@ -15,14 +15,15 @@ import std;
 
 export namespace pradio::platform {
 
-enum class MediaCommand { none, toggle_play_pause, next_station, previous_station, stop };
+enum class MediaCommand { none, toggle_play_pause, next_station, previous_station, stop, play };
 
 }  // namespace pradio::platform
 
 #if defined(__EMSCRIPTEN__)
 namespace {
 
-pradio::platform::MediaCommand g_media_cmd = pradio::platform::MediaCommand::none;
+std::mutex g_media_cmd_mu;
+std::deque<pradio::platform::MediaCommand> g_media_cmds;
 std::string g_station_name;
 std::string g_track_title;
 bool g_playing = false;
@@ -37,13 +38,13 @@ EM_JS(void, pradio_web_update_media_session, (int playing, const char* station, 
           window.__pradioAudio.play().catch(() => {});
           if (Module.pradio_web_on_state) Module.pradio_web_on_state(3, "Streaming");
         } else if (Module._pradio_web_push_media_command) {
-          Module._pradio_web_push_media_command(1);
+          Module._pradio_web_push_media_command(5);
         }
       });
     } catch (e) {}
     try {
       navigator.mediaSession.setActionHandler("pause", () => {
-        if (Module._pradio_web_push_media_command) Module._pradio_web_push_media_command(1);
+        if (Module._pradio_web_push_media_command) Module._pradio_web_push_media_command(4);
       });
     } catch (e) {}
     try {
@@ -80,11 +81,14 @@ EM_JS(void, pradio_web_update_media_session, (int playing, const char* station, 
 }  // namespace
 
 extern "C" EMSCRIPTEN_KEEPALIVE void pradio_web_push_media_command(int cmd) {
+  std::lock_guard<std::mutex> lock(g_media_cmd_mu);
+  if (g_media_cmds.size() >= 32) g_media_cmds.pop_front();
   switch (cmd) {
-    case 1: g_media_cmd = pradio::platform::MediaCommand::toggle_play_pause; break;
-    case 2: g_media_cmd = pradio::platform::MediaCommand::next_station; break;
-    case 3: g_media_cmd = pradio::platform::MediaCommand::previous_station; break;
-    case 4: g_media_cmd = pradio::platform::MediaCommand::stop; break;
+    case 1: g_media_cmds.push_back(pradio::platform::MediaCommand::toggle_play_pause); break;
+    case 2: g_media_cmds.push_back(pradio::platform::MediaCommand::next_station); break;
+    case 3: g_media_cmds.push_back(pradio::platform::MediaCommand::previous_station); break;
+    case 4: g_media_cmds.push_back(pradio::platform::MediaCommand::stop); break;
+    case 5: g_media_cmds.push_back(pradio::platform::MediaCommand::play); break;
     default: break;
   }
 }
@@ -94,8 +98,10 @@ export namespace pradio::platform {
 
 [[nodiscard]] MediaCommand take_media_command() noexcept {
 #if defined(__EMSCRIPTEN__)
-  const MediaCommand cmd = g_media_cmd;
-  g_media_cmd = MediaCommand::none;
+  std::lock_guard<std::mutex> lock(g_media_cmd_mu);
+  if (g_media_cmds.empty()) return MediaCommand::none;
+  const MediaCommand cmd = g_media_cmds.front();
+  g_media_cmds.pop_front();
   return cmd;
 #else
   return MediaCommand::none;

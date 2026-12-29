@@ -6,6 +6,7 @@ import skia;
 import skiff.scene;
 import skiff.nodes.flow;
 import pradio.core;
+import pradio.audio.fx;
 import pradio.theme;
 import pradio.theme.palette;
 import pradio.app.requests;
@@ -247,6 +248,112 @@ private:
           add_option(app::req::UpdateAudioConfig{next},
                      std::string(label),
                      a.record_duration_sec == sec);
+        }
+
+        // Pro Audio DSP: 5-band graphic EQ, AGC loudness norm, DRC, limiter, station gain.
+        {
+          AudioConfig next = a;
+          next.fx.eq_enabled = !a.fx.eq_enabled;
+          add_toggle(app::req::UpdateAudioConfig{next}, "5-Band Equalizer", a.fx.eq_enabled);
+        }
+        begin_group(std::format("EQ Preset ({})", audio::fx::preset_display_name(a.fx.eq_preset)));
+        constexpr std::array<EqPreset, 8> kEqPresets = {
+            EqPreset::flat,
+            EqPreset::bass_boost,
+            EqPreset::vocal_radio,
+            EqPreset::rock,
+            EqPreset::jazz,
+            EqPreset::classical,
+            EqPreset::electronic,
+            EqPreset::late_night,
+        };
+        for (const EqPreset preset : kEqPresets) {
+          AudioConfig next = a;
+          next.fx.eq_preset = preset;
+          next.fx.eq_bands_db = audio::fx::preset_bands_db(preset);
+          next.fx.eq_enabled = (preset != EqPreset::flat);
+          add_option(app::req::UpdateAudioConfig{next},
+                     std::string(audio::fx::preset_display_name(preset)),
+                     a.fx.eq_preset == preset);
+        }
+        const std::array<double, 5> active_bands =
+            (a.fx.eq_preset == EqPreset::custom) ? a.fx.eq_bands_db
+                                                 : audio::fx::preset_bands_db(a.fx.eq_preset);
+        for (std::size_t bi = 0; bi < 5u; ++bi) {
+          const double cur_db = active_bands[bi];
+          begin_group(std::format("EQ {} ({:+.1f} dB)", audio::fx::kEqBandLabels[bi], cur_db));
+          constexpr std::array<std::pair<double, std::string_view>, 5> kBandSteps = {{
+              {-3.0, "-3 dB"},
+              {-1.5, "-1.5 dB"},
+              {0.0, "0 dB"},
+              {1.5, "+1.5 dB"},
+              {3.0, "+3 dB"},
+          }};
+          for (const auto& [delta, label] : kBandSteps) {
+            AudioConfig next = a;
+            next.fx.eq_bands_db = active_bands;
+            next.fx.eq_bands_db[bi] =
+                (delta == 0.0) ? 0.0 : std::clamp(cur_db + delta, -12.0, 12.0);
+            next.fx.eq_preset = EqPreset::custom;
+            next.fx.eq_enabled = true;
+            add_option(app::req::UpdateAudioConfig{next},
+                       std::string(label),
+                       delta == 0.0 && std::fabs(cur_db) < 0.05);
+          }
+        }
+        {
+          AudioConfig next = a;
+          next.fx.loudness_normalization = !a.fx.loudness_normalization;
+          add_toggle(app::req::UpdateAudioConfig{next},
+                     "Loudness Normalization (AGC)",
+                     a.fx.loudness_normalization);
+        }
+        begin_group("Dynamic Range (DRC)");
+        constexpr std::array<DrcMode, 3> kDrcModes = {
+            DrcMode::off,
+            DrcMode::gentle,
+            DrcMode::night_strong,
+        };
+        for (const DrcMode mode : kDrcModes) {
+          AudioConfig next = a;
+          next.fx.drc_mode = mode;
+          add_option(app::req::UpdateAudioConfig{next},
+                     std::string(audio::fx::drc_display_name(mode)),
+                     a.fx.drc_mode == mode);
+        }
+        {
+          AudioConfig next = a;
+          next.fx.limiter_enabled = !a.fx.limiter_enabled;
+          add_toggle(app::req::UpdateAudioConfig{next},
+                     "Soft-Knee Peak Limiter",
+                     a.fx.limiter_enabled);
+        }
+        if (v.current_station) {
+          const std::string& sid = v.current_station->id;
+          const auto git = a.fx.station_gain_db.find(sid);
+          const double cur_gain = (git != a.fx.station_gain_db.end()) ? git->second : 0.0;
+          begin_group(std::format("Station Gain Trim: {} ({:+.1f} dB)",
+                                  v.current_station->name, cur_gain));
+          constexpr std::array<std::pair<double, std::string_view>, 5> kGainSteps = {{
+              {-3.0, "-3 dB"},
+              {-1.5, "-1.5 dB"},
+              {0.0, "0 dB"},
+              {1.5, "+1.5 dB"},
+              {3.0, "+3 dB"},
+          }};
+          for (const auto& [delta, label] : kGainSteps) {
+            AudioConfig next = a;
+            const double val =
+                (delta == 0.0) ? 0.0 : std::clamp(cur_gain + delta, -12.0, 12.0);
+            if (std::fabs(val) < 0.05) {
+              next.fx.station_gain_db.erase(sid);
+            } else {
+              next.fx.station_gain_db[sid] = val;
+            }
+            add_option(app::req::UpdateAudioConfig{next},
+                       std::string(label),
+                       delta == 0.0 && std::fabs(cur_gain) < 0.05);
+          }
         }
         break;
       }
@@ -640,13 +747,16 @@ private:
     switch (v.settings_section) {
       case 0:
         return std::format(
-            "Audio: Volume {}% ({}) | Buffer {} ms | Auto-reconnect: {} | Keep screen on: {} | BG audio: {}",
+            "Audio: Vol {}% ({}) | Buf {}ms | EQ: {} | AGC: {} | DRC: {} | Limiter: {}",
             static_cast<int>(std::lround(v.settings.audio.volume * 100.0)),
             to_string(v.settings.audio.volume_mode),
             v.settings.audio.buffer_ms,
-            v.settings.audio.auto_reconnect ? "On" : "Off",
-            v.settings.audio.keep_screen_on ? "On" : "Off",
-            v.settings.audio.background_playback ? "On" : "Off");
+            v.settings.audio.fx.eq_enabled
+                ? std::string(audio::fx::preset_display_name(v.settings.audio.fx.eq_preset))
+                : std::string("Off"),
+            v.settings.audio.fx.loudness_normalization ? "On" : "Off",
+            audio::fx::drc_display_name(v.settings.audio.fx.drc_mode),
+            v.settings.audio.fx.limiter_enabled ? "On" : "Off");
       case 1:
         return std::format("Uniqueness: Mode={} | Threshold={}% | Check={}s | Cooldown={}s | Probe={}s",
                            to_string(v.settings.uniqueness.mode),

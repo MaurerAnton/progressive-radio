@@ -14,6 +14,7 @@ import pradio.net;
 import pradio.playlist;
 import pradio.stream;
 import pradio.audio.decoder;
+import pradio.audio.fx;
 
 export namespace pradio::audio {
 
@@ -559,6 +560,7 @@ class RadioEngine {
       last_src_channels_ = 0;
     }
     clear_capture_pcm();
+    fx_processor_.reset();
     {
       std::lock_guard<std::mutex> lock(station_mu_);
       current_station_ = station;
@@ -617,6 +619,10 @@ class RadioEngine {
       muted_ = muted;
     }
     apply_gains_locked();
+  }
+
+  void set_audio_fx(const AudioFxConfig& cfg, double station_gain_db = 0.0) {
+    fx_processor_.configure(cfg, station_gain_db, kTargetSampleRate);
   }
 
   void set_ducking(bool active, float duck_ratio) {
@@ -906,11 +912,12 @@ class RadioEngine {
     if (stereo.empty()) {
       return;
     }
-    // Record normalized 48 kHz stereo PCM so mid-stream rate or channel
-    // transitions never interrupt or drop audio in the output WAV file.
+    // Record normalized 48 kHz stereo PCM before user EQ/DRC coloring so
+    // recordings stay clean and mid-stream rate/channel transitions never drop audio.
     if (recorder_.is_recording()) {
       (void)recorder_.append(stereo);
     }
+    fx_processor_.process_interleaved_stereo(stereo);
     std::lock_guard<std::mutex> lock(audio_mu_);
     pump_mixed_locked(&stereo, rate, channels);
 #else
@@ -918,13 +925,17 @@ class RadioEngine {
     {
       std::lock_guard<std::mutex> lock(audio_mu_);
       convert_to_target_locked(samples, rate, channels, stereo);
-      if (stereo.empty()) {
-        return;
-      }
-      pump_mixed_locked(&stereo, rate, channels);
+    }
+    if (stereo.empty()) {
+      return;
     }
     if (recorder_.is_recording()) {
       (void)recorder_.append(stereo);
+    }
+    fx_processor_.process_interleaved_stereo(stereo);
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+      pump_mixed_locked(&stereo, rate, channels);
     }
 #endif
   }
@@ -1690,6 +1701,7 @@ class RadioEngine {
   std::int32_t last_src_rate_ = 0;
   std::int32_t last_src_channels_ = 0;
 
+  fx::AudioFxProcessor fx_processor_;
   WavRecorder recorder_;
 
   std::jthread worker_;

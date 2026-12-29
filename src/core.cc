@@ -26,6 +26,18 @@ enum class TtsBackendKind { system, remote_openai, off };
 enum class ThemeMode { dark, light };
 enum class PaletteStyle { tonal_spot, vibrant, expressive, neutral };
 enum class NavTab { now_playing, favorites, explore, ai_monitor, settings };
+enum class EqPreset {
+  flat,
+  bass_boost,
+  vocal_radio,
+  rock,
+  jazz,
+  classical,
+  electronic,
+  late_night,
+  custom
+};
+enum class DrcMode { off, gentle, night_strong };
 
 [[nodiscard]] constexpr const char* to_string(PlaybackState value) noexcept {
   switch (value) {
@@ -148,6 +160,30 @@ enum class NavTab { now_playing, favorites, explore, ai_monitor, settings };
   return "now_playing";
 }
 
+[[nodiscard]] constexpr const char* to_string(EqPreset value) noexcept {
+  switch (value) {
+    case EqPreset::flat: return "flat";
+    case EqPreset::bass_boost: return "bass_boost";
+    case EqPreset::vocal_radio: return "vocal_radio";
+    case EqPreset::rock: return "rock";
+    case EqPreset::jazz: return "jazz";
+    case EqPreset::classical: return "classical";
+    case EqPreset::electronic: return "electronic";
+    case EqPreset::late_night: return "late_night";
+    case EqPreset::custom: return "custom";
+  }
+  return "flat";
+}
+
+[[nodiscard]] constexpr const char* to_string(DrcMode value) noexcept {
+  switch (value) {
+    case DrcMode::off: return "off";
+    case DrcMode::gentle: return "gentle";
+    case DrcMode::night_strong: return "night_strong";
+  }
+  return "off";
+}
+
 namespace detail {
 
 [[nodiscard]] inline std::string normalize_enum_token(std::string_view sv) {
@@ -262,6 +298,26 @@ namespace detail {
   if (v == "ai_monitor") return NavTab::ai_monitor;
   if (v == "settings") return NavTab::settings;
   return NavTab::now_playing;
+}
+
+[[nodiscard]] inline EqPreset eq_preset_from_string(std::string_view s) noexcept {
+  const std::string v = detail::normalize_enum_token(s);
+  if (v == "bass_boost" || v == "bass") return EqPreset::bass_boost;
+  if (v == "vocal_radio" || v == "vocal" || v == "voice") return EqPreset::vocal_radio;
+  if (v == "rock") return EqPreset::rock;
+  if (v == "jazz") return EqPreset::jazz;
+  if (v == "classical") return EqPreset::classical;
+  if (v == "electronic" || v == "edm") return EqPreset::electronic;
+  if (v == "late_night" || v == "night") return EqPreset::late_night;
+  if (v == "custom") return EqPreset::custom;
+  return EqPreset::flat;
+}
+
+[[nodiscard]] inline DrcMode drc_mode_from_string(std::string_view s) noexcept {
+  const std::string v = detail::normalize_enum_token(s);
+  if (v == "gentle" || v == "light" || v == "soft") return DrcMode::gentle;
+  if (v == "night_strong" || v == "night" || v == "strong") return DrcMode::night_strong;
+  return DrcMode::off;
 }
 
 struct Station {
@@ -466,6 +522,18 @@ struct TtsConfig {
   friend bool operator==(const TtsConfig&, const TtsConfig&) = default;
 };
 
+struct AudioFxConfig {
+  bool eq_enabled = false;
+  EqPreset eq_preset = EqPreset::flat;
+  std::array<double, 5> eq_bands_db = {0.0, 0.0, 0.0, 0.0, 0.0};
+  bool loudness_normalization = false;
+  DrcMode drc_mode = DrcMode::off;
+  bool limiter_enabled = true;
+  std::map<std::string, double> station_gain_db;
+
+  friend bool operator==(const AudioFxConfig&, const AudioFxConfig&) = default;
+};
+
 struct AudioConfig {
   double volume = 0.85;
   bool muted = false;
@@ -477,6 +545,7 @@ struct AudioConfig {
   bool keep_screen_on = false;
   bool background_playback = true;
   std::int32_t record_duration_sec = 300;
+  AudioFxConfig fx;
 
   friend bool operator==(const AudioConfig&, const AudioConfig&) = default;
 };

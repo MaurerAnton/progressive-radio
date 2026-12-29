@@ -1225,7 +1225,7 @@ void cancel_playback_notification(JNIEnv* env, jobject activity) {
 
 export namespace pradio::platform {
 
-enum class MediaCommand { none, toggle_play_pause, next_station, previous_station, stop };
+enum class MediaCommand { none, toggle_play_pause, next_station, previous_station, stop, play };
 
 [[nodiscard]] MediaCommand take_media_command() noexcept {
   switch (pradio_android_take_media_command()) {

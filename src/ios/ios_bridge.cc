@@ -241,6 +241,7 @@ class IosBridge {
     } else if (!library_.saved_stations.empty()) {
       current_station_ = library_.saved_stations.front();
     }
+    apply_engine_fx();
 
     if (settings_.audio.sleep_timer_minutes > 0) {
       const std::int64_t now_ms = now_epoch_ms();
@@ -1350,6 +1351,7 @@ class IosBridge {
     engine_.set_buffer_ms(settings_.audio.buffer_ms);
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
+    apply_engine_fx();
     engine_.set_muted(settings_.audio.muted);
     last_auto_id_key_.clear();
     last_auto_id_attempt_ms_ = 0;
@@ -1383,6 +1385,7 @@ class IosBridge {
     engine_.set_buffer_ms(settings_.audio.buffer_ms);
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
+    apply_engine_fx();
     engine_.set_muted(settings_.audio.muted);
     vault_.set_max_blocks(static_cast<std::size_t>(
         std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
@@ -1458,6 +1461,26 @@ class IosBridge {
       audio.emplace("keep_screen_on", knot::value(s.audio.keep_screen_on));
       audio.emplace("background_playback", knot::value(s.audio.background_playback));
       audio.emplace("record_duration_sec", knot::value(s.audio.record_duration_sec));
+      {
+        knot::value::object fx;
+        fx.emplace("eq_enabled", knot::value(s.audio.fx.eq_enabled));
+        fx.emplace("eq_preset", knot::value(std::string(to_string(s.audio.fx.eq_preset))));
+        knot::value::array bands;
+        bands.reserve(s.audio.fx.eq_bands_db.size());
+        for (double b : s.audio.fx.eq_bands_db) {
+          bands.push_back(knot::value(b));
+        }
+        fx.emplace("eq_bands_db", knot::value(std::move(bands)));
+        fx.emplace("loudness_normalization", knot::value(s.audio.fx.loudness_normalization));
+        fx.emplace("drc_mode", knot::value(std::string(to_string(s.audio.fx.drc_mode))));
+        fx.emplace("limiter_enabled", knot::value(s.audio.fx.limiter_enabled));
+        knot::value::object sg;
+        for (const auto& [sid, db] : s.audio.fx.station_gain_db) {
+          sg.emplace(sid, knot::value(db));
+        }
+        fx.emplace("station_gain_db", knot::value(std::move(sg)));
+        audio.emplace("fx", knot::value(std::move(fx)));
+      }
       root.emplace("audio", knot::value(std::move(audio)));
     }
 
@@ -1595,6 +1618,16 @@ class IosBridge {
     // On iOS hardware buttons adjust system volume directly, while the app
     // mixer applies settings_.audio.volume continuously with zero stepping.
     engine_.set_volume(static_cast<float>(settings_.audio.volume));
+  }
+
+  [[nodiscard]] double current_station_gain_db() const noexcept {
+    if (!current_station_) return 0.0;
+    const auto it = settings_.audio.fx.station_gain_db.find(current_station_->id);
+    return it != settings_.audio.fx.station_gain_db.end() ? it->second : 0.0;
+  }
+
+  void apply_engine_fx() {
+    engine_.set_audio_fx(settings_.audio.fx, current_station_gain_db());
   }
 
   void show_toast(std::string msg, std::int64_t duration_ms = 3500) {
@@ -2003,6 +2036,7 @@ class IosBridge {
     engine_.set_buffer_ms(settings_.audio.buffer_ms);
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
+    apply_engine_fx();
     engine_.play(st);
     playback_state_ = PlaybackState::connecting;
     playback_detail_ = "Connecting to " + st.name;

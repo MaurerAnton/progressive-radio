@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.7.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.8.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -301,8 +301,8 @@ endfunction()
 add_library(pradio_core STATIC)
 target_sources(pradio_core PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/core.cc src/json.cc src/config.cc src/theme_palette.cc
-        src/theme.cc src/playlist.cc src/dsp.cc src/fingerprint.cc
-        src/version.cc)
+        src/theme.cc src/playlist.cc src/dsp.cc src/audio/dsp_fx.cc
+        src/fingerprint.cc src/version.cc)
 # The version string is compiled into this one file. A definition for every
 # target would put the commit id on every compiler command line, and then
 # each commit recompiles everything, the fetched libraries included.
@@ -519,6 +519,18 @@ if(PRADIO_UI)
   else()
     target_link_libraries(pradio_ui PUBLIC pradio_audio pradio_core
       skiff::skiff skiff::widgets skiff::window SDL3::SDL3)
+  endif()
+  if(APPLE AND NOT IOS AND NOT PRADIO_BROWSER)
+    set(CMAKE_OBJC_COMPILER "${CMAKE_C_COMPILER}")
+    enable_language(OBJC)
+    target_sources(pradio_ui PRIVATE src/platform/media_macos.m)
+    set_source_files_properties(src/platform/media_macos.m PROPERTIES
+      COMPILE_OPTIONS "-fobjc-arc")
+    target_link_libraries(pradio_ui PUBLIC "-framework MediaPlayer" "-framework Foundation")
+  elseif(UNIX AND NOT APPLE AND NOT ANDROID AND NOT PRADIO_BROWSER)
+    target_link_libraries(pradio_ui PUBLIC ${CMAKE_DL_LIBS})
+  elseif(WIN32)
+    target_link_libraries(pradio_ui PUBLIC ole32 user32)
   endif()
 
   # The program's own part: what fills the screens from the model, and what

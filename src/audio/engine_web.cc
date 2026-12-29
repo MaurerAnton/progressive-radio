@@ -8,6 +8,7 @@ export module pradio.audio.engine;
 
 import std;
 import pradio.core;
+import pradio.audio.fx;
 
 export namespace pradio::audio {
 
@@ -86,6 +87,67 @@ EM_JS(void, pradio_web_set_ducking, (int active, float ratio), {
         ? 0
         : Math.min(1, window.__pradioGain * (window.__pradioDuck ? window.__pradioDuckRatio : 1));
   }
+});
+
+EM_JS(void, pradio_web_set_audio_fx,
+      (int eq_on, float b0, float b1, float b2, float b3, float b4,
+       int drc_mode, float station_gain_db), {
+  if (!window.__pradioAudio) return;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!window.__pradioAudioCtx) {
+      const ctx = new AC();
+      const src = ctx.createMediaElementSource(window.__pradioAudio);
+      const gain = ctx.createGain();
+      const freqs = [60, 230, 910, 3600, 14000];
+      const types = ["lowshelf", "peaking", "peaking", "peaking", "highshelf"];
+      const filters = freqs.map((f, idx) => {
+        const node = ctx.createBiquadFilter();
+        node.type = types[idx];
+        node.frequency.value = f;
+        node.Q.value = 1.1;
+        node.gain.value = 0;
+        return node;
+      });
+      const comp = ctx.createDynamicsCompressor();
+      src.connect(gain);
+      let prev = gain;
+      for (const flt of filters) {
+        prev.connect(flt);
+        prev = flt;
+      }
+      prev.connect(comp);
+      comp.connect(ctx.destination);
+      window.__pradioAudioCtx = ctx;
+      window.__pradioFxGain = gain;
+      window.__pradioFxFilters = filters;
+      window.__pradioFxComp = comp;
+    }
+    if (window.__pradioAudioCtx.state === "suspended") {
+      window.__pradioAudioCtx.resume().catch(() => {});
+    }
+    const g = Math.pow(10, Math.max(-12, Math.min(12, station_gain_db)) / 20);
+    window.__pradioFxGain.gain.value = g;
+    const vals = eq_on ? [b0, b1, b2, b3, b4] : [0, 0, 0, 0, 0];
+    for (let i = 0; i < 5; i++) {
+      window.__pradioFxFilters[i].gain.value = vals[i];
+    }
+    const comp = window.__pradioFxComp;
+    if (drc_mode === 2) {
+      comp.threshold.value = -26;
+      comp.ratio.value = 6;
+      comp.knee.value = 6;
+    } else if (drc_mode === 1) {
+      comp.threshold.value = -18;
+      comp.ratio.value = 2.5;
+      comp.knee.value = 6;
+    } else {
+      comp.threshold.value = -1;
+      comp.ratio.value = 1;
+      comp.knee.value = 0;
+    }
+  } catch (e) {}
 });
 
 
@@ -171,6 +233,7 @@ class RadioEngine {
     active_codec_.store(AudioCodec::unknown, std::memory_order_release);
     set_state(PlaybackState::connecting, "Connecting to " + station.name);
     pradio_web_play(station.stream_url.c_str(), station.name.c_str());
+    set_audio_fx(last_fx_cfg_, last_fx_station_gain_db_);
   }
 
   void stop() {
@@ -238,6 +301,25 @@ class RadioEngine {
     auto_reconnect_.store(enabled, std::memory_order_relaxed);
   }
 
+  void set_audio_fx(const AudioFxConfig& cfg, double station_gain_db = 0.0) {
+    last_fx_cfg_ = cfg;
+    last_fx_station_gain_db_ = station_gain_db;
+    const auto bands = (cfg.eq_preset == EqPreset::custom)
+                           ? cfg.eq_bands_db
+                           : fx::preset_bands_db(cfg.eq_preset);
+    const int drc_int = (cfg.drc_mode == DrcMode::night_strong)
+                            ? 2
+                            : (cfg.drc_mode == DrcMode::gentle ? 1 : 0);
+    pradio_web_set_audio_fx(cfg.eq_enabled ? 1 : 0,
+                            static_cast<float>(bands[0]),
+                            static_cast<float>(bands[1]),
+                            static_cast<float>(bands[2]),
+                            static_cast<float>(bands[3]),
+                            static_cast<float>(bands[4]),
+                            drc_int,
+                            static_cast<float>(station_gain_db));
+  }
+
   std::size_t pull_output_pcm(std::span<float>) { return 0; }
 
   std::vector<float> capture_recent_mono_pcm(std::int32_t,
@@ -301,6 +383,8 @@ class RadioEngine {
   bool muted_ = false;
   bool duck_active_ = false;
   float duck_ratio_ = 0.22f;
+  AudioFxConfig last_fx_cfg_{};
+  double last_fx_station_gain_db_ = 0.0;
 
   mutable std::mutex status_mu_;
   std::string status_detail_ = "Idle";
