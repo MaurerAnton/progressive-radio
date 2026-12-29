@@ -442,7 +442,12 @@ static UIView *PRMakeCardView(void) {
 @property(nonatomic, strong) UIButton *speakButton;
 @property(nonatomic, strong) UIButton *identifyButton;
 @property(nonatomic, strong) UIButton *checkButton;
+@property(nonatomic, strong) UIButton *shareButton;
+@property(nonatomic, strong) UIButton *historyButton;
 @property(nonatomic, strong) UIButton *recordButton;
+@property(nonatomic, strong) UIView *alarmBannerView;
+@property(nonatomic, strong) UILabel *alarmBannerLabel;
+@property(nonatomic, strong) NSDictionary *latestState;
 @property(nonatomic, strong) UILabel *recordingNote;
 @property(nonatomic, strong) UILabel *translationNote;
 @property(nonatomic, strong) UILabel *audioIdNote;
@@ -517,6 +522,7 @@ static UIView *PRMakeCardView(void) {
   fillWidth.active = YES;
 
   [self buildHeader];
+  [self buildAlarmBanner];
   [self buildHeroCard];
   [self buildUtilityCard];
   [self buildToastBanner];
@@ -548,6 +554,48 @@ static UIView *PRMakeCardView(void) {
   [headerRow addArrangedSubview:title];
   [headerRow addArrangedSubview:self.statusPill];
   [self.contentStack addArrangedSubview:headerRow];
+}
+
+- (void)buildAlarmBanner {
+  UIView *banner = [[UIView alloc] init];
+  banner.backgroundColor = PRAccentColor();
+  banner.layer.cornerRadius = 16.0;
+  banner.hidden = YES;
+
+  UIStackView *stack = [[UIStackView alloc] init];
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 8.0;
+  [banner addSubview:stack];
+  [NSLayoutConstraint activateConstraints:@[
+    [stack.topAnchor constraintEqualToAnchor:banner.topAnchor constant:12.0],
+    [stack.bottomAnchor constraintEqualToAnchor:banner.bottomAnchor constant:-12.0],
+    [stack.leadingAnchor constraintEqualToAnchor:banner.leadingAnchor constant:14.0],
+    [stack.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor constant:-14.0],
+  ]];
+
+  self.alarmBannerLabel = PRMakeLabel([UIFont systemFontOfSize:16.0 weight:UIFontWeightBold],
+                                      [UIColor whiteColor]);
+  self.alarmBannerLabel.text = @"Radio Alarm Ringing";
+
+  UIStackView *btnRow = [[UIStackView alloc] init];
+  btnRow.axis = UILayoutConstraintAxisHorizontal;
+  btnRow.spacing = 8.0;
+  btnRow.distribution = UIStackViewDistributionFillEqually;
+
+  UIButton *snoozeBtn = PRMakePillButton(@"Snooze (5m)", PRCardBackgroundColor(), [UIColor labelColor]);
+  [snoozeBtn addTarget:self action:@selector(onSnoozeAlarmTapped) forControlEvents:UIControlEventTouchUpInside];
+
+  UIButton *dismissBtn = PRMakePillButton(@"Dismiss", [UIColor systemRedColor], [UIColor whiteColor]);
+  [dismissBtn addTarget:self action:@selector(onDismissAlarmTapped) forControlEvents:UIControlEventTouchUpInside];
+
+  [btnRow addArrangedSubview:snoozeBtn];
+  [btnRow addArrangedSubview:dismissBtn];
+  [stack addArrangedSubview:self.alarmBannerLabel];
+  [stack addArrangedSubview:btnRow];
+
+  self.alarmBannerView = banner;
+  [self.contentStack addArrangedSubview:banner];
 }
 
 - (void)buildHeroCard {
@@ -735,8 +783,24 @@ static UIView *PRMakeCardView(void) {
                         action:@selector(onCheckTapped)
               forControlEvents:UIControlEventTouchUpInside];
 
+  self.shareButton = PRMakePillButton(@"Share",
+                                      [UIColor tertiarySystemFillColor],
+                                      [UIColor labelColor]);
+  [self.shareButton addTarget:self
+                       action:@selector(onShareTapped)
+             forControlEvents:UIControlEventTouchUpInside];
+
+  self.historyButton = PRMakePillButton(@"History",
+                                        [UIColor tertiarySystemFillColor],
+                                        [UIColor labelColor]);
+  [self.historyButton addTarget:self
+                         action:@selector(onHistoryTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
   [actionsRow2 addArrangedSubview:self.identifyButton];
   [actionsRow2 addArrangedSubview:self.checkButton];
+  [actionsRow2 addArrangedSubview:self.shareButton];
+  [actionsRow2 addArrangedSubview:self.historyButton];
 
   self.recordingNote = PRMakeLabel([UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
                                    [UIColor secondaryLabelColor]);
@@ -875,6 +939,18 @@ static UIView *PRMakeCardView(void) {
 }
 
 - (void)applyState:(NSDictionary *)state {
+  self.latestState = state;
+  BOOL alarmRinging = [state[@"alarm_ringing"] isKindOfClass:[NSNumber class]] &&
+                      [state[@"alarm_ringing"] boolValue];
+  self.alarmBannerView.hidden = !alarmRinging;
+  if (alarmRinging) {
+    NSString *lbl = [state[@"active_alarm_label"] isKindOfClass:[NSString class]]
+                        ? state[@"active_alarm_label"]
+                        : @"";
+    self.alarmBannerLabel.text = lbl.length > 0
+                                     ? [NSString stringWithFormat:@"Alarm: %@", lbl]
+                                     : @"Radio Alarm Ringing";
+  }
   NSString *playbackState = state[@"playback_state"] ?: @"stopped";
   NSString *playbackDetail = state[@"playback_detail"] ?: @"";
   NSString *codec = state[@"codec"] ?: @"unknown";
@@ -1210,6 +1286,77 @@ static UIView *PRMakeCardView(void) {
   pradio_ios_check_uniqueness_now();
 }
 
+- (void)onSnoozeAlarmTapped {
+  pradio_ios_snooze_alarm();
+}
+
+- (void)onDismissAlarmTapped {
+  pradio_ios_dismiss_alarm();
+}
+
+- (void)onShareTapped {
+  NSDictionary *station = [self.latestState[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? self.latestState[@"current_station"]
+                              : nil;
+  NSDictionary *track = [self.latestState[@"current_track"] isKindOfClass:[NSDictionary class]]
+                            ? self.latestState[@"current_track"]
+                            : nil;
+  if (!station) return;
+  NSString *sname = station[@"name"] ?: @"Progressive Radio";
+  NSString *title = [track[@"raw_title"] isKindOfClass:[NSString class]] ? track[@"raw_title"] : @"";
+  NSString *url = [station[@"stream_url"] isKindOfClass:[NSString class]] ? station[@"stream_url"] : @"";
+  NSMutableString *text = [NSMutableString stringWithString:sname];
+  if (title.length > 0) [text appendFormat:@" — %@", title];
+  if (url.length > 0) [text appendFormat:@" (%@)", url];
+  UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[ text ]
+                                                                   applicationActivities:nil];
+  if (vc.popoverPresentationController) {
+    vc.popoverPresentationController.sourceView = self.shareButton;
+    vc.popoverPresentationController.sourceRect = self.shareButton.bounds;
+  }
+  [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)onHistoryTapped {
+  NSArray *hist = [self.latestState[@"history"] isKindOfClass:[NSArray class]]
+                      ? self.latestState[@"history"]
+                      : @[];
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Track History (%lu)", (unsigned long)hist.count]
+                                          message:hist.count == 0 ? @"No tracks logged yet." : @"Tap a track to replay its station"
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  NSInteger limit = MIN((NSInteger)hist.count, 10);
+  for (NSInteger i = 0; i < limit; i++) {
+    NSDictionary *entry = hist[(NSUInteger)(hist.count - 1 - (NSUInteger)i)];
+    NSString *title = entry[@"track_title"] ?: entry[@"station_name"] ?: @"Track";
+    NSString *sname = entry[@"station_name"] ?: @"";
+    long long ts = [entry[@"played_epoch_ms"] isKindOfClass:[NSNumber class]]
+                       ? [entry[@"played_epoch_ms"] longLongValue]
+                       : 0;
+    NSString *label = sname.length > 0 ? [NSString stringWithFormat:@"%@ (%@)", title, sname] : title;
+    [sheet addAction:[UIAlertAction actionWithTitle:label
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pradio_ios_replay_history_entry(ts);
+                                            }]];
+  }
+  if (hist.count > 0) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Clear History"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              pradio_ios_clear_track_history();
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.historyButton;
+    sheet.popoverPresentationController.sourceRect = self.historyButton.bounds;
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)onVolumeTouchDown:(UISlider *)sender {
   (void)sender;
   self.sliderDragging = YES;
@@ -1306,10 +1453,10 @@ static UIView *PRMakeCardView(void) {
   actionsRow.spacing = 8.0;
   actionsRow.distribution = UIStackViewDistributionFillEqually;
 
-  UIButton *newFolderBtn = PRMakePillButton(@"+ Folder", [UIColor tertiarySystemFillColor],
+  UIButton *newFolderBtn = PRMakePillButton(@"Folder...", [UIColor tertiarySystemFillColor],
                                             [UIColor labelColor]);
   [newFolderBtn addTarget:self
-                   action:@selector(onNewFolderTapped)
+                   action:@selector(onFolderMenuTapped)
          forControlEvents:UIControlEventTouchUpInside];
 
   UIButton *addStreamBtn = PRMakePillButton(@"+ Stream", [UIColor tertiarySystemFillColor],
@@ -1521,6 +1668,74 @@ static UIView *PRMakeCardView(void) {
   }
 }
 
+- (void)onFolderMenuTapped {
+  UIAlertController *sheet =
+      [UIAlertController alertControllerWithTitle:@"Folder Actions"
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleActionSheet];
+  __weak typeof(self) weakSelf = self;
+  [sheet addAction:[UIAlertAction actionWithTitle:@"New Folder"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [weakSelf onNewFolderTapped];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Rename Current Folder"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            [weakSelf onRenameFolderTapped];
+                                          }]];
+  if (self.folders.count > 1) {
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Delete Current Folder"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+                                              (void)action;
+                                              if (weakSelf.selectedFolderId.length > 0) {
+                                                pradio_ios_delete_folder(weakSelf.selectedFolderId.UTF8String);
+                                              }
+                                            }]];
+  }
+  [sheet addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  if (sheet.popoverPresentationController) {
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), 140.0, 1.0, 1.0);
+  }
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)onRenameFolderTapped {
+  NSString *curName = @"";
+  for (NSDictionary *f in self.folders) {
+    if ([f[@"id"] isEqualToString:self.selectedFolderId]) {
+      curName = f[@"name"] ?: @"";
+      break;
+    }
+  }
+  UIAlertController *alert =
+      [UIAlertController alertControllerWithTitle:@"Rename Folder"
+                                          message:nil
+                                   preferredStyle:UIAlertControllerStyleAlert];
+  [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+    tf.text = curName;
+    tf.placeholder = @"Folder name";
+  }];
+  [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+  __weak typeof(self) weakSelf = self;
+  [alert addAction:[UIAlertAction actionWithTitle:@"Save"
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+                                            (void)action;
+                                            NSString *name = alert.textFields.firstObject.text;
+                                            if (name.length > 0 && weakSelf.selectedFolderId.length > 0) {
+                                              pradio_ios_rename_folder(weakSelf.selectedFolderId.UTF8String,
+                                                                       name.UTF8String);
+                                            }
+                                          }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)onNewFolderTapped {
   UIAlertController *alert =
       [UIAlertController alertControllerWithTitle:@"New Folder"
@@ -1621,10 +1836,44 @@ static UIView *PRMakeCardView(void) {
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
-    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
   (void)tableView;
   if ((NSUInteger)indexPath.row >= self.displayStations.count) return nil;
   NSString *sid = self.displayStations[(NSUInteger)indexPath.row][@"id"] ?: @"";
+  __weak typeof(self) weakSelf = self;
+  UIContextualAction *up = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Up"
+                        handler:^(UIContextualAction *action, UIView *sourceView, void (^completion)(BOOL)) {
+                          (void)action;
+                          (void)sourceView;
+                          pradio_ios_move_station_in_folder(weakSelf.selectedFolderId.UTF8String,
+                                                            sid.UTF8String, -1);
+                          completion(YES);
+                        }];
+  up.backgroundColor = PRAccentColor();
+  UIContextualAction *down = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Down"
+                        handler:^(UIContextualAction *action, UIView *sourceView, void (^completion)(BOOL)) {
+                          (void)action;
+                          (void)sourceView;
+                          pradio_ios_move_station_in_folder(weakSelf.selectedFolderId.UTF8String,
+                                                            sid.UTF8String, 1);
+                          completion(YES);
+                        }];
+  down.backgroundColor = [UIColor systemIndigoColor];
+  return [UISwipeActionsConfiguration configurationWithActions:@[ up, down ]];
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+  (void)tableView;
+  if ((NSUInteger)indexPath.row >= self.displayStations.count) return nil;
+  NSDictionary *st = self.displayStations[(NSUInteger)indexPath.row];
+  NSString *sid = st[@"id"] ?: @"";
+  NSString *curName = st[@"name"] ?: @"";
+  NSString *curUrl = st[@"stream_url"] ?: @"";
   __weak typeof(self) weakSelf = self;
   UIContextualAction *remove = [UIContextualAction
       contextualActionWithStyle:UIContextualActionStyleDestructive
@@ -1636,7 +1885,47 @@ static UIView *PRMakeCardView(void) {
                                                                 weakSelf.selectedFolderId.UTF8String);
                           completion(YES);
                         }];
-  return [UISwipeActionsConfiguration configurationWithActions:@[ remove ]];
+  UIContextualAction *edit = [UIContextualAction
+      contextualActionWithStyle:UIContextualActionStyleNormal
+                          title:@"Edit"
+                        handler:^(UIContextualAction *action, UIView *sourceView, void (^completion)(BOOL)) {
+                          (void)action;
+                          (void)sourceView;
+                          UIAlertController *alert =
+                              [UIAlertController alertControllerWithTitle:@"Edit Station"
+                                                                  message:nil
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+                          [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                            tf.text = curName;
+                            tf.placeholder = @"Station name";
+                          }];
+                          [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+                            tf.text = curUrl;
+                            tf.placeholder = @"Stream URL";
+                            tf.keyboardType = UIKeyboardTypeURL;
+                            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+                          }];
+                          [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                                    style:UIAlertActionStyleCancel
+                                                                  handler:nil]];
+                          [alert addAction:[UIAlertAction actionWithTitle:@"Save"
+                                                                    style:UIAlertActionStyleDefault
+                                                                  handler:^(UIAlertAction *a) {
+                                                                    (void)a;
+                                                                    NSString *n = alert.textFields[0].text ?: @"";
+                                                                    NSString *u = alert.textFields[1].text ?: @"";
+                                                                    if (u.length > 0) {
+                                                                      pradio_ios_edit_station(sid.UTF8String,
+                                                                                              n.UTF8String,
+                                                                                              u.UTF8String);
+                                                                    }
+                                                                  }]];
+                          [weakSelf presentViewController:alert animated:YES completion:nil];
+                          completion(YES);
+                        }];
+  edit.backgroundColor = [UIColor systemBlueColor];
+  return [UISwipeActionsConfiguration configurationWithActions:@[ remove, edit ]];
 }
 
 @end
@@ -3501,9 +3790,11 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       [self refreshValueCell:cell atIndexPath:ip];
     } else if ((sec == 0 && (row == 1 || row == 2 || row == 3 || row == 5 || row == 7 || row == 9)) ||
                (sec == 1 && (row == 0 || row == 1 || row == 2)) ||
-               (sec == 4 && (row == 0 || row == 1 || row == 2))) {
+               (sec == 4 && (row == 0 || row == 1 || row == 2)) ||
+               (sec == 5 && (row == 0 || row == 1 || row == 2 || row == 3))) {
       [self refreshSwitchCell:cell atIndexPath:ip];
-    } else if ((sec == 1 && row == 3) || sec == 2 || sec == 3) {
+    } else if ((sec == 1 && row == 3) || sec == 2 || sec == 3 ||
+               (sec == 5 && row >= 4) || sec == 6 || sec == 7) {
       [self refreshValueCell:cell atIndexPath:ip];
     }
   }
@@ -3514,6 +3805,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   NSDictionary *fx = [audio[@"fx"] isKindOfClass:[NSDictionary class]] ? audio[@"fx"] : @{};
   NSDictionary *uniq = self.settings[@"uniqueness"] ?: @{};
   NSDictionary *tts = self.settings[@"tts"] ?: @{};
+  NSDictionary *tr = self.settings[@"translation"] ?: @{};
   NSUInteger sec = (NSUInteger)indexPath.section;
   NSUInteger row = (NSUInteger)indexPath.row;
   if (sec == 0) {
@@ -3569,6 +3861,23 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       BOOL on = [tts[@"announce_track"] isKindOfClass:[NSNumber class]] &&
                 [tts[@"announce_track"] boolValue];
       [self configureSwitchCell:cell title:@"Speak Track" value:on tag:142];
+    }
+  } else if (sec == 5) {
+    if (row == 0) {
+      BOOL on = [tr[@"enabled"] isKindOfClass:[NSNumber class]] && [tr[@"enabled"] boolValue];
+      [self configureSwitchCell:cell title:@"Neural Translation" value:on tag:150];
+    } else if (row == 1) {
+      BOOL on = ![tr[@"translate_metadata"] isKindOfClass:[NSNumber class]] ||
+                [tr[@"translate_metadata"] boolValue];
+      [self configureSwitchCell:cell title:@"Translate Metadata" value:on tag:151];
+    } else if (row == 2) {
+      BOOL on = [tr[@"translate_stream"] isKindOfClass:[NSNumber class]] &&
+                [tr[@"translate_stream"] boolValue];
+      [self configureSwitchCell:cell title:@"Translate Stream Speech" value:on tag:152];
+    } else if (row == 3) {
+      BOOL on = ![tr[@"show_original"] isKindOfClass:[NSNumber class]] ||
+                [tr[@"show_original"] boolValue];
+      [self configureSwitchCell:cell title:@"Show Original Text" value:on tag:153];
     }
   }
 }
@@ -3649,6 +3958,47 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                          : @"Not set";
     }
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 5) {
+    NSDictionary *tr = self.settings[@"translation"] ?: @{};
+    if (row == 4) {
+      cell.detailTextLabel.text = [tr[@"target_language"] isKindOfClass:[NSString class]]
+                                      ? tr[@"target_language"]
+                                      : @"en";
+    } else if (row == 5) {
+      NSInteger ch = [tr[@"chunk_seconds"] isKindOfClass:[NSNumber class]]
+                         ? [tr[@"chunk_seconds"] integerValue]
+                         : 8;
+      cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld sec", (long)ch];
+    } else if (row == 6) {
+      NSString *u = tr[@"stt_base_url"] ?: @"";
+      cell.detailTextLabel.text = u.length > 0 ? u : @"(uses LLM URL)";
+    } else if (row == 7) {
+      NSString *k = tr[@"stt_api_key"] ?: @"";
+      cell.detailTextLabel.text = k.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)k.length] : @"(uses LLM Key)";
+    } else {
+      cell.detailTextLabel.text = tr[@"stt_model"] ?: @"whisper-1";
+    }
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 6) {
+    NSArray *alarms = [self.fullState[@"alarms"] isKindOfClass:[NSArray class]] ? self.fullState[@"alarms"] : @[];
+    NSArray *scheds = [self.fullState[@"scheduled_recordings"] isKindOfClass:[NSArray class]] ? self.fullState[@"scheduled_recordings"] : @[];
+    if (row == 1) {
+      cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu configured", (unsigned long)alarms.count];
+    } else if (row == 3) {
+      cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu configured", (unsigned long)scheds.count];
+    }
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+  } else if (sec == 7) {
+    NSArray *recs = [self.fullState[@"recordings"] isKindOfClass:[NSArray class]] ? self.fullState[@"recordings"] : @[];
+    double spd = [self.fullState[@"recording_playback_speed"] isKindOfClass:[NSNumber class]]
+                     ? [self.fullState[@"recording_playback_speed"] doubleValue]
+                     : 1.0;
+    if (row == 0) {
+      cell.detailTextLabel.text = [NSString stringWithFormat:@"%.2gx", spd];
+    } else {
+      cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu saved", (unsigned long)recs.count];
+    }
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
   }
 }
 
@@ -3702,29 +4052,32 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
   return cell;
 }
 
-#pragma mark Section Indices (0..5)
+#pragma mark Section Indices (0..8)
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
   (void)tableView;
-  return 6;
+  return 9;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
   (void)tableView;
   switch (section) {
-    case 0: return @"Audio";
+    case 0: return @"Audio & Pro DSP";
     case 1: return @"Uniqueness";
     case 2: return @"LLM API";
     case 3: return @"Audio ID";
     case 4: return @"Announcer (TTS)";
+    case 5: return @"Neural Translation";
+    case 6: return @"Alarms & Schedules";
+    case 7: return @"Recordings";
     default: return @"Data & About";
   }
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
   (void)tableView;
-  if (section == 5) {
-    NSString *ver = self.fullState[@"app_version"] ?: @"0.8.0";
+  if (section == 8) {
+    NSString *ver = self.fullState[@"app_version"] ?: @"0.9.0";
     return [NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver];
   }
   return nil;
@@ -3738,7 +4091,10 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
     case 2: return 4;   // provider, base_url, api_key, model
     case 3: return 3;   // provider, endpoint_url, api_key
     case 4: return 4;   // enabled, announce_station, announce_track, test_speak
-    default: return 3;  // clear_vault, reset_settings, about
+    case 5: return 9;   // enabled, meta, stream, orig, lang, chunk, stt_url, stt_key, stt_model
+    case 6: return 4;   // add_alarm, manage_alarms, add_sched_rec, manage_sched_recs
+    case 7: return 2;   // replay_speed, saved_recordings
+    default: return 5;  // export_backup, import_backup, clear_vault, reset_settings, about
   }
 }
 
@@ -3875,13 +4231,84 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
         return [self actionCellWithTitle:@"Test Speak" color:PRAccentColor() center:NO];
       }
     }
+    case 5: {
+      NSDictionary *tr = self.settings[@"translation"] ?: @{};
+      if (row == 0) {
+        BOOL on = [tr[@"enabled"] isKindOfClass:[NSNumber class]] && [tr[@"enabled"] boolValue];
+        return [self switchCellWithTitle:@"Neural Translation" value:on tag:150];
+      } else if (row == 1) {
+        BOOL on = ![tr[@"translate_metadata"] isKindOfClass:[NSNumber class]] ||
+                  [tr[@"translate_metadata"] boolValue];
+        return [self switchCellWithTitle:@"Translate Metadata" value:on tag:151];
+      } else if (row == 2) {
+        BOOL on = [tr[@"translate_stream"] isKindOfClass:[NSNumber class]] &&
+                  [tr[@"translate_stream"] boolValue];
+        return [self switchCellWithTitle:@"Translate Stream Speech" value:on tag:152];
+      } else if (row == 3) {
+        BOOL on = ![tr[@"show_original"] isKindOfClass:[NSNumber class]] ||
+                  [tr[@"show_original"] boolValue];
+        return [self switchCellWithTitle:@"Show Original Text" value:on tag:153];
+      } else if (row == 4) {
+        NSString *lang = [tr[@"target_language"] isKindOfClass:[NSString class]] ? tr[@"target_language"] : @"en";
+        return [self valueCellWithTitle:@"Target Language" value:lang isError:NO];
+      } else if (row == 5) {
+        NSInteger ch = [tr[@"chunk_seconds"] isKindOfClass:[NSNumber class]] ? [tr[@"chunk_seconds"] integerValue] : 8;
+        return [self valueCellWithTitle:@"Stream Audio Chunk" value:[NSString stringWithFormat:@"%ld sec", (long)ch] isError:NO];
+      } else if (row == 6) {
+        NSString *u = tr[@"stt_base_url"] ?: @"";
+        return [self valueCellWithTitle:@"STT Base URL" value:u.length > 0 ? u : @"(uses LLM URL)" isError:NO];
+      } else if (row == 7) {
+        NSString *k = tr[@"stt_api_key"] ?: @"";
+        return [self valueCellWithTitle:@"STT API Key"
+                                  value:k.length > 0 ? [NSString stringWithFormat:@"•••••• (%lu)", (unsigned long)k.length] : @"(uses LLM Key)"
+                                isError:NO];
+      } else {
+        return [self valueCellWithTitle:@"STT Model" value:tr[@"stt_model"] ?: @"whisper-1" isError:NO];
+      }
+    }
+    case 6: {
+      NSArray *alarms = [self.fullState[@"alarms"] isKindOfClass:[NSArray class]] ? self.fullState[@"alarms"] : @[];
+      NSArray *scheds = [self.fullState[@"scheduled_recordings"] isKindOfClass:[NSArray class]] ? self.fullState[@"scheduled_recordings"] : @[];
+      if (row == 0) {
+        return [self actionCellWithTitle:@"+ Add Radio Alarm" color:PRAccentColor() center:NO];
+      } else if (row == 1) {
+        return [self valueCellWithTitle:@"Manage Alarms"
+                                  value:[NSString stringWithFormat:@"%lu configured", (unsigned long)alarms.count]
+                                isError:NO];
+      } else if (row == 2) {
+        return [self actionCellWithTitle:@"+ Schedule Recording" color:PRAccentColor() center:NO];
+      } else {
+        return [self valueCellWithTitle:@"Manage Scheduled Recordings"
+                                  value:[NSString stringWithFormat:@"%lu configured", (unsigned long)scheds.count]
+                                isError:NO];
+      }
+    }
+    case 7: {
+      NSArray *recs = [self.fullState[@"recordings"] isKindOfClass:[NSArray class]] ? self.fullState[@"recordings"] : @[];
+      double spd = [self.fullState[@"recording_playback_speed"] isKindOfClass:[NSNumber class]]
+                       ? [self.fullState[@"recording_playback_speed"] doubleValue]
+                       : 1.0;
+      if (row == 0) {
+        return [self valueCellWithTitle:@"Replay Speed"
+                                  value:[NSString stringWithFormat:@"%.2gx", spd]
+                                isError:NO];
+      } else {
+        return [self valueCellWithTitle:@"Saved Recordings"
+                                  value:[NSString stringWithFormat:@"%lu saved", (unsigned long)recs.count]
+                                isError:NO];
+      }
+    }
     default: {
       if (row == 0) {
-        return [self actionCellWithTitle:@"Clear Fingerprint Vault" color:[UIColor systemRedColor] center:NO];
+        return [self actionCellWithTitle:@"Export Full Backup (.json)" color:PRAccentColor() center:NO];
       } else if (row == 1) {
+        return [self actionCellWithTitle:@"Import Full Backup (Clipboard JSON)" color:PRAccentColor() center:NO];
+      } else if (row == 2) {
+        return [self actionCellWithTitle:@"Clear Fingerprint Vault" color:[UIColor systemRedColor] center:NO];
+      } else if (row == 3) {
         return [self actionCellWithTitle:@"Reset All Settings" color:[UIColor systemRedColor] center:NO];
       } else {
-        NSString *ver = self.fullState[@"app_version"] ?: @"0.8.0";
+        NSString *ver = self.fullState[@"app_version"] ?: @"0.9.0";
         return [self actionCellWithTitle:[NSString stringWithFormat:@"Progressive Radio v%@ — AGPL-3.0-only", ver]
                                    color:[UIColor secondaryLabelColor]
                                   center:YES];
@@ -3961,6 +4388,30 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
       [self updateSubSection:@"tts"
                        block:^(NSMutableDictionary *sub) {
                          sub[@"announce_track"] = @(on);
+                       }];
+      break;
+    case 150:
+      [self updateSubSection:@"translation"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"enabled"] = @(on);
+                       }];
+      break;
+    case 151:
+      [self updateSubSection:@"translation"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"translate_metadata"] = @(on);
+                       }];
+      break;
+    case 152:
+      [self updateSubSection:@"translation"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"translate_stream"] = @(on);
+                       }];
+      break;
+    case 153:
+      [self updateSubSection:@"translation"
+                       block:^(NSMutableDictionary *sub) {
+                         sub[@"show_original"] = @(on);
                        }];
       break;
     default:
@@ -4224,7 +4675,389 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                           }];
   } else if (sec == 4 && row == 3) {
     pradio_ios_announce_now();
-  } else if (sec == 5 && row == 0) {
+  } else if (sec == 5) {
+    NSDictionary *tr = self.settings[@"translation"] ?: @{};
+    __weak typeof(self) weakSelf = self;
+    if (row == 4) {
+      NSArray<NSString *> *codes = @[ @"en", @"ru", @"uk", @"de", @"fr", @"es", @"it", @"pt", @"pl", @"tr", @"zh", @"ja" ];
+      NSArray<NSString *> *labels = @[ @"English", @"Russian", @"Ukrainian", @"German", @"French", @"Spanish",
+                                       @"Italian", @"Portuguese", @"Polish", @"Turkish", @"Chinese", @"Japanese" ];
+      NSString *cur = tr[@"target_language"] ?: @"en";
+      NSInteger idx = (NSInteger)[codes indexOfObject:cur];
+      if (idx == NSNotFound) idx = 0;
+      [self showPickerWithTitle:@"Target Language"
+                        options:labels
+                   currentIndex:idx
+                         onPick:^(NSInteger picked) {
+                           NSString *code = codes[(NSUInteger)picked];
+                           [weakSelf updateSubSection:@"translation"
+                                                block:^(NSMutableDictionary *sub) {
+                                                  sub[@"target_language"] = code;
+                                                }];
+                         }];
+    } else if (row == 5) {
+      NSArray<NSNumber *> *vals = @[ @4, @6, @8, @10 ];
+      NSArray<NSString *> *labels = @[ @"4 sec", @"6 sec", @"8 sec (default)", @"10 sec" ];
+      NSInteger cur = [tr[@"chunk_seconds"] isKindOfClass:[NSNumber class]] ? [tr[@"chunk_seconds"] integerValue] : 8;
+      NSInteger idx = (NSInteger)[vals indexOfObject:@(cur)];
+      if (idx == NSNotFound) idx = 2;
+      [self showPickerWithTitle:@"Stream Audio Chunk"
+                        options:labels
+                   currentIndex:idx
+                         onPick:^(NSInteger picked) {
+                           NSNumber *v = vals[(NSUInteger)picked];
+                           [weakSelf updateSubSection:@"translation"
+                                                block:^(NSMutableDictionary *sub) {
+                                                  sub[@"chunk_seconds"] = v;
+                                                }];
+                         }];
+    } else if (row == 6) {
+      [self showTextEditAlertTitle:@"STT Base URL"
+                           current:tr[@"stt_base_url"] ?: @""
+                            secure:NO
+                            onSave:^(NSString *val) {
+                              [weakSelf updateSubSection:@"translation"
+                                                   block:^(NSMutableDictionary *sub) {
+                                                     sub[@"stt_base_url"] = val;
+                                                   }];
+                            }];
+    } else if (row == 7) {
+      [self showTextEditAlertTitle:@"STT API Key"
+                           current:tr[@"stt_api_key"] ?: @""
+                            secure:YES
+                            onSave:^(NSString *val) {
+                              [weakSelf updateSubSection:@"translation"
+                                                   block:^(NSMutableDictionary *sub) {
+                                                     sub[@"stt_api_key"] = val;
+                                                   }];
+                            }];
+    } else if (row == 8) {
+      [self showTextEditAlertTitle:@"STT Model"
+                           current:tr[@"stt_model"] ?: @"whisper-1"
+                            secure:NO
+                            onSave:^(NSString *val) {
+                              [weakSelf updateSubSection:@"translation"
+                                                   block:^(NSMutableDictionary *sub) {
+                                                     sub[@"stt_model"] = val;
+                                                   }];
+                            }];
+    }
+  } else if (sec == 6) {
+    NSDictionary *curSt = [self.fullState[@"current_station"] isKindOfClass:[NSDictionary class]]
+                              ? self.fullState[@"current_station"]
+                              : nil;
+    NSString *curSid = curSt[@"id"] ?: @"";
+    NSString *curName = curSt[@"name"] ?: @"Radio Alarm";
+    if (row == 0) {
+      UIAlertController *alert =
+          [UIAlertController alertControllerWithTitle:@"Add Radio Alarm"
+                                              message:@"Enter time in 24h HH:MM format (daily)"
+                                       preferredStyle:UIAlertControllerStyleAlert];
+      [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"07:30";
+        tf.placeholder = @"HH:MM";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+      }];
+      [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = curName;
+        tf.placeholder = @"Alarm label";
+      }];
+      [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+      [alert addAction:[UIAlertAction actionWithTitle:@"Add Daily"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                NSArray<NSString *> *parts =
+                                                    [(alert.textFields[0].text ?: @"07:30") componentsSeparatedByString:@":"];
+                                                int h = parts.count > 0 ? [parts[0] intValue] : 7;
+                                                int m = parts.count > 1 ? [parts[1] intValue] : 30;
+                                                NSString *lbl = alert.textFields[1].text ?: curName;
+                                                pradio_ios_add_alarm(lbl.UTF8String, curSid.UTF8String,
+                                                                     h, m, 0x7Fu, 20, 5);
+                                              }]];
+      [alert addAction:[UIAlertAction actionWithTitle:@"Add Once"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                NSArray<NSString *> *parts =
+                                                    [(alert.textFields[0].text ?: @"07:30") componentsSeparatedByString:@":"];
+                                                int h = parts.count > 0 ? [parts[0] intValue] : 7;
+                                                int m = parts.count > 1 ? [parts[1] intValue] : 30;
+                                                NSString *lbl = alert.textFields[1].text ?: curName;
+                                                pradio_ios_add_alarm(lbl.UTF8String, curSid.UTF8String,
+                                                                     h, m, 0u, 20, 5);
+                                              }]];
+      [self presentViewController:alert animated:YES completion:nil];
+    } else if (row == 1) {
+      NSArray *alarms = [self.fullState[@"alarms"] isKindOfClass:[NSArray class]] ? self.fullState[@"alarms"] : @[];
+      UIAlertController *sheet =
+          [UIAlertController alertControllerWithTitle:@"Configured Alarms"
+                                              message:alarms.count == 0 ? @"No alarms yet." : @"Select an alarm to toggle or delete"
+                                       preferredStyle:UIAlertControllerStyleActionSheet];
+      __weak typeof(self) weakSelf = self;
+      for (NSDictionary *al in alarms) {
+        NSString *alarmId = al[@"id"] ?: @"";
+        NSString *lbl = al[@"label"] ?: @"Alarm";
+        int h = [al[@"hour"] intValue];
+        int m = [al[@"minute"] intValue];
+        BOOL on = [al[@"enabled"] boolValue];
+        NSString *title = [NSString stringWithFormat:@"%02d:%02d — %@ (%@)", h, m, lbl, on ? @"On" : @"Off"];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+                                                  (void)a;
+                                                  UIAlertController *act =
+                                                      [UIAlertController alertControllerWithTitle:title
+                                                                                          message:nil
+                                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
+                                                  [act addAction:[UIAlertAction actionWithTitle:(on ? @"Disable" : @"Enable")
+                                                                                          style:UIAlertActionStyleDefault
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_toggle_alarm(alarmId.UTF8String, on ? 0 : 1);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Delete Alarm"
+                                                                                          style:UIAlertActionStyleDestructive
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_delete_alarm(alarmId.UTF8String);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                                                          style:UIAlertActionStyleCancel
+                                                                                        handler:nil]];
+                                                  if (act.popoverPresentationController) {
+                                                    act.popoverPresentationController.sourceView = weakSelf.view;
+                                                    act.popoverPresentationController.sourceRect =
+                                                        CGRectMake(CGRectGetMidX(weakSelf.view.bounds), CGRectGetMidY(weakSelf.view.bounds), 1, 1);
+                                                  }
+                                                  [weakSelf presentViewController:act animated:YES completion:nil];
+                                                }]];
+      }
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
+      if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+      }
+      [self presentViewController:sheet animated:YES completion:nil];
+    } else if (row == 2) {
+      UIAlertController *alert =
+          [UIAlertController alertControllerWithTitle:@"Schedule Recording"
+                                              message:@"Enter start time HH:MM and duration in minutes"
+                                       preferredStyle:UIAlertControllerStyleAlert];
+      [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"20:00";
+        tf.placeholder = @"HH:MM";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+      }];
+      [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = @"30";
+        tf.placeholder = @"Duration (minutes)";
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+      }];
+      [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+      [alert addAction:[UIAlertAction actionWithTitle:@"Schedule"
+                                                style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *a) {
+                                                (void)a;
+                                                NSArray<NSString *> *parts =
+                                                    [(alert.textFields[0].text ?: @"20:00") componentsSeparatedByString:@":"];
+                                                int h = parts.count > 0 ? [parts[0] intValue] : 20;
+                                                int m = parts.count > 1 ? [parts[1] intValue] : 0;
+                                                int mins = MAX(1, [alert.textFields[1].text intValue]);
+                                                pradio_ios_add_scheduled_recording(
+                                                    curName.UTF8String, curSid.UTF8String, h, m, mins * 60, 0u);
+                                              }]];
+      [self presentViewController:alert animated:YES completion:nil];
+    } else if (row == 3) {
+      NSArray *scheds = [self.fullState[@"scheduled_recordings"] isKindOfClass:[NSArray class]]
+                            ? self.fullState[@"scheduled_recordings"]
+                            : @[];
+      UIAlertController *sheet =
+          [UIAlertController alertControllerWithTitle:@"Scheduled Recordings"
+                                              message:scheds.count == 0 ? @"No schedules yet." : @"Tap to toggle or delete"
+                                       preferredStyle:UIAlertControllerStyleActionSheet];
+      __weak typeof(self) weakSelf = self;
+      for (NSDictionary *sr in scheds) {
+        NSString *rid = sr[@"id"] ?: @"";
+        NSString *lbl = sr[@"label"] ?: @"Scheduled Rec";
+        int h = [sr[@"hour"] intValue];
+        int m = [sr[@"minute"] intValue];
+        int dur = [sr[@"duration_sec"] intValue];
+        BOOL on = [sr[@"enabled"] boolValue];
+        NSString *title = [NSString stringWithFormat:@"%02d:%02d (%dm) — %@ [%@]",
+                                                     h, m, MAX(1, dur / 60), lbl, on ? @"On" : @"Off"];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+                                                  (void)a;
+                                                  UIAlertController *act =
+                                                      [UIAlertController alertControllerWithTitle:title
+                                                                                          message:nil
+                                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
+                                                  [act addAction:[UIAlertAction actionWithTitle:(on ? @"Disable" : @"Enable")
+                                                                                          style:UIAlertActionStyleDefault
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_toggle_scheduled_recording(rid.UTF8String, on ? 0 : 1);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Delete Schedule"
+                                                                                          style:UIAlertActionStyleDestructive
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_delete_scheduled_recording(rid.UTF8String);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                                                          style:UIAlertActionStyleCancel
+                                                                                        handler:nil]];
+                                                  if (act.popoverPresentationController) {
+                                                    act.popoverPresentationController.sourceView = weakSelf.view;
+                                                    act.popoverPresentationController.sourceRect =
+                                                        CGRectMake(CGRectGetMidX(weakSelf.view.bounds), CGRectGetMidY(weakSelf.view.bounds), 1, 1);
+                                                  }
+                                                  [weakSelf presentViewController:act animated:YES completion:nil];
+                                                }]];
+      }
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
+      if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+      }
+      [self presentViewController:sheet animated:YES completion:nil];
+    }
+  } else if (sec == 7) {
+    if (row == 0) {
+      NSArray<NSNumber *> *vals = @[ @0.5, @0.75, @1.0, @1.25, @1.5, @2.0 ];
+      NSArray<NSString *> *labels = @[ @"0.5x", @"0.75x", @"1.0x (normal)", @"1.25x", @"1.5x", @"2.0x" ];
+      double cur = [self.fullState[@"recording_playback_speed"] isKindOfClass:[NSNumber class]]
+                       ? [self.fullState[@"recording_playback_speed"] doubleValue]
+                       : 1.0;
+      NSInteger idx = 2;
+      for (NSUInteger i = 0; i < vals.count; i++) {
+        if (fabs(cur - vals[i].doubleValue) < 0.05) {
+          idx = (NSInteger)i;
+          break;
+        }
+      }
+      [self showPickerWithTitle:@"Recording Replay Speed"
+                        options:labels
+                   currentIndex:idx
+                         onPick:^(NSInteger picked) {
+                           pradio_ios_set_playback_speed(vals[(NSUInteger)picked].doubleValue);
+                         }];
+    } else if (row == 1) {
+      pradio_ios_refresh_recordings();
+      NSArray *recs = [self.fullState[@"recordings"] isKindOfClass:[NSArray class]] ? self.fullState[@"recordings"] : @[];
+      double spd = [self.fullState[@"recording_playback_speed"] isKindOfClass:[NSNumber class]]
+                       ? [self.fullState[@"recording_playback_speed"] doubleValue]
+                       : 1.0;
+      UIAlertController *sheet =
+          [UIAlertController alertControllerWithTitle:@"Saved Recordings"
+                                              message:recs.count == 0 ? @"No WAV recordings saved yet." : @"Select a recording to play, share, or delete"
+                                       preferredStyle:UIAlertControllerStyleActionSheet];
+      __weak typeof(self) weakSelf = self;
+      for (NSDictionary *rec in recs) {
+        NSString *fname = rec[@"filename"] ?: @"recording.wav";
+        NSString *path = rec[@"path"] ?: @"";
+        NSInteger dur = [rec[@"duration_sec"] integerValue];
+        NSString *title = [NSString stringWithFormat:@"%@ (%02ld:%02ld)",
+                                                     fname, (long)(dur / 60), (long)(dur % 60)];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+                                                  (void)a;
+                                                  UIAlertController *act =
+                                                      [UIAlertController alertControllerWithTitle:title
+                                                                                          message:nil
+                                                                                   preferredStyle:UIAlertControllerStyleActionSheet];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Play Recording"
+                                                                                          style:UIAlertActionStyleDefault
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_play_recording(path.UTF8String, spd);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Share WAV File"
+                                                                                          style:UIAlertActionStyleDefault
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          NSURL *url = [NSURL fileURLWithPath:path];
+                                                                                          UIActivityViewController *sv =
+                                                                                              [[UIActivityViewController alloc] initWithActivityItems:@[ url ]
+                                                                                                                                applicationActivities:nil];
+                                                                                          if (sv.popoverPresentationController) {
+                                                                                            sv.popoverPresentationController.sourceView = weakSelf.view;
+                                                                                            sv.popoverPresentationController.sourceRect =
+                                                                                                CGRectMake(CGRectGetMidX(weakSelf.view.bounds), CGRectGetMidY(weakSelf.view.bounds), 1, 1);
+                                                                                          }
+                                                                                          [weakSelf presentViewController:sv animated:YES completion:nil];
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Delete Recording"
+                                                                                          style:UIAlertActionStyleDestructive
+                                                                                        handler:^(UIAlertAction *x) {
+                                                                                          (void)x;
+                                                                                          pradio_ios_delete_recording(path.UTF8String);
+                                                                                        }]];
+                                                  [act addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                                                          style:UIAlertActionStyleCancel
+                                                                                        handler:nil]];
+                                                  if (act.popoverPresentationController) {
+                                                    act.popoverPresentationController.sourceView = weakSelf.view;
+                                                    act.popoverPresentationController.sourceRect =
+                                                        CGRectMake(CGRectGetMidX(weakSelf.view.bounds), CGRectGetMidY(weakSelf.view.bounds), 1, 1);
+                                                  }
+                                                  [weakSelf presentViewController:act animated:YES completion:nil];
+                                                }]];
+      }
+      [sheet addAction:[UIAlertAction actionWithTitle:@"Close" style:UIAlertActionStyleCancel handler:nil]];
+      if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+      }
+      [self presentViewController:sheet animated:YES completion:nil];
+    }
+  } else if (sec == 8 && row == 0) {
+    char *raw = pradio_ios_export_backup_json();
+    if (raw != NULL) {
+      NSString *jsonStr = [NSString stringWithUTF8String:raw] ?: @"";
+      pradio_ios_free_string(raw);
+      NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"progressive-radio-backup.json"];
+      [jsonStr writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+      NSURL *fileUrl = [NSURL fileURLWithPath:tmpPath];
+      UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[ fileUrl ]
+                                                                       applicationActivities:nil];
+      if (vc.popoverPresentationController) {
+        vc.popoverPresentationController.sourceView = self.view;
+        vc.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+      }
+      [self presentViewController:vc animated:YES completion:nil];
+    }
+  } else if (sec == 8 && row == 1) {
+    NSString *clip = [UIPasteboard generalPasteboard].string ?: @"";
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"Import Full Backup"
+                                            message:clip.length > 0
+                                                        ? @"Restore settings, folders, EQ, alarms & schedules from clipboard JSON?"
+                                                        : @"Copy a progressive-radio-backup.json archive to the clipboard first, or paste it below."
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+      tf.text = clip;
+      tf.placeholder = @"Paste backup JSON...";
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Restore"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+                                              (void)a;
+                                              NSString *jsonText = alert.textFields.firstObject.text ?: @"";
+                                              if (jsonText.length > 0) {
+                                                pradio_ios_import_backup_json(jsonText.UTF8String);
+                                              }
+                                            }]];
+    [self presentViewController:alert animated:YES completion:nil];
+  } else if (sec == 8 && row == 2) {
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"Clear Fingerprint Vault"
                                             message:@"Remove all stored acoustic fingerprints?"
@@ -4237,7 +5070,7 @@ static UIButton *PRMakeExploreChip(NSString *title, BOOL selected) {
                                               pradio_ios_clear_vault();
                                             }]];
     [self presentViewController:alert animated:YES completion:nil];
-  } else if (sec == 5 && row == 1) {
+  } else if (sec == 8 && row == 3) {
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"Reset All Settings"
                                             message:@"Restore all Progressive Radio settings to defaults?"

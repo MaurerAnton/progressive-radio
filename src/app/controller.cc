@@ -4,7 +4,10 @@ export module pradio.app.controller;
 import std;
 import skiff.platform.dialogs;
 import pradio.core;
+import pradio.json;
 import pradio.config;
+import pradio.scheduler;
+import pradio.recordings;
 import pradio.theme;
 import pradio.theme.palette;
 import pradio.playlist;
@@ -93,6 +96,7 @@ public:
       state_.current_station = state_.library.saved_stations.front();
     }
     apply_engine_fx();
+    refresh_recordings_list();
   }
 
   ~Controller() { shutdown(); }
@@ -119,6 +123,8 @@ public:
         state_.playback_state == PlaybackState::buffering ||
         state_.tts_speaking ||
         state_.recording_active ||
+        state_.alarm_ringing ||
+        alarm_snooze_until_ms_ > 0 ||
         state_.translation_in_flight ||
         state_.settings.translation.enabled ||
         metadata_worker_running_.load(std::memory_order_relaxed) ||
@@ -134,6 +140,9 @@ public:
     }
     if (sleep_deadline_ms_ > 0 || playing) {
       return 1000.0;
+    }
+    if (has_enabled_schedules()) {
+      return 5000.0;
     }
     return std::numeric_limits<double>::infinity();
   }
@@ -162,6 +171,21 @@ public:
     const FileDialogPurpose purpose =
         std::exchange(file_dialog_purpose_, FileDialogPurpose::playlist);
     if (paths.empty()) return;
+
+    if (purpose == FileDialogPurpose::backup_import) {
+      const auto raw = config::read_file_text(std::filesystem::path(paths.front()));
+      if (!raw) {
+        show_toast("Backup import failed: could not read file", 4500);
+        return;
+      }
+      auto parsed = json::parse_backup(*raw);
+      if (!parsed) {
+        show_toast("Backup import failed: " + parsed.error(), 5000);
+        return;
+      }
+      apply_restored_backup(*parsed);
+      return;
+    }
 
     if (purpose == FileDialogPurpose::gguf_model) {
       state_.settings.llm.local_model_path = paths.front();
@@ -203,6 +227,18 @@ public:
   }
 
   void export_to_path(std::string path) {
+    const SaveDialogPurpose purpose =
+        std::exchange(save_dialog_purpose_, SaveDialogPurpose::playlist_m3u);
+    if (purpose == SaveDialogPurpose::backup_json) {
+      const std::string payload = json::serialize_backup(state_.settings, state_.library);
+      if (const auto res = config::write_file_atomic(std::filesystem::path(path), payload); res) {
+        show_toast("Exported full backup to " +
+                   std::filesystem::path(path).filename().string(), 4500);
+      } else {
+        show_toast("Backup export failed: " + res.error(), 4500);
+      }
+      return;
+    }
     std::vector<Station> list = stations_in_folder(state_.selected_folder_id);
     const std::string m3u = playlist::export_m3u(list, folder_name(state_.selected_folder_id));
     if (const auto res = config::write_file_atomic(std::filesystem::path(path), m3u); res) {
@@ -292,6 +328,7 @@ public:
       }
     }
     tick_sleep_timer(now_ms);
+    tick_alarms_and_schedules(now_ms);
     tick_tts_ducking(now_ms);
     tick_uniqueness_scheduler(now_ms);
     tick_toast_and_system_volume(now_ms);
@@ -316,7 +353,8 @@ public:
   }
 
 private:
-  enum class FileDialogPurpose { playlist, gguf_model };
+  enum class FileDialogPurpose { playlist, gguf_model, backup_import };
+  enum class SaveDialogPurpose { playlist_m3u, backup_json };
 
   struct PcmTapChunk {
     std::vector<float> samples;
@@ -497,6 +535,7 @@ private:
 
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
     finalize_last_history(now_ms);
+    state_.playing_recording_path.clear();
     remember_history_entry(st.id, st.name, st.name, state_.acoustic.novelty_score, !manual, now_ms);
     state_.current_station = st;
     state_.current_track = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
@@ -627,10 +666,257 @@ private:
               [&](const req::ToggleFolderForm& m) {
                 state_.show_new_folder_form = m.show_new_folder;
                 state_.show_add_station_form = m.show_add_station;
-                if (!m.show_new_folder && !m.show_add_station) {
+                state_.show_rename_folder_form = m.show_rename_folder;
+                state_.editing_station_id = m.edit_station_id;
+                if (!m.show_new_folder && !m.show_add_station &&
+                    !m.show_rename_folder && m.edit_station_id.empty()) {
                   clear_focus_requested_ = true;
                 }
                 dirty_ = true;
+              },
+              [&](const req::RenameFolder& m) {
+                const std::string clean = trim(m.new_name);
+                if (clean.empty()) {
+                  show_toast("Enter a folder name first");
+                  return;
+                }
+                for (auto& f : state_.library.folders) {
+                  if (f.id == m.folder_id) {
+                    f.name = clean;
+                    break;
+                  }
+                }
+                state_.show_rename_folder_form = false;
+                clear_focus_requested_ = true;
+                (void)config::save_library(state_.library);
+                show_toast("Renamed folder to " + clean);
+              },
+              [&](const req::EditStation& m) {
+                const std::string clean_name = trim(m.name);
+                const std::string clean_url = trim(m.stream_url);
+                if (clean_url.empty()) {
+                  show_toast("Stream URL cannot be empty");
+                  return;
+                }
+                for (auto& st : state_.library.saved_stations) {
+                  if (st.id == m.station_id) {
+                    st.name = clean_name.empty() ? clean_url : clean_name;
+                    st.stream_url = clean_url;
+                    if (state_.current_station && state_.current_station->id == st.id) {
+                      state_.current_station = st;
+                    }
+                    break;
+                  }
+                }
+                state_.editing_station_id.clear();
+                clear_focus_requested_ = true;
+                (void)config::save_library(state_.library);
+                show_toast("Updated station");
+              },
+              [&](const req::MoveStationInFolder& m) {
+                if (m.delta == 0) return;
+                for (auto& f : state_.library.folders) {
+                  if (f.id != m.folder_id) continue;
+                  auto it = std::ranges::find(f.station_ids, m.station_id);
+                  if (it == f.station_ids.end()) break;
+                  const std::ptrdiff_t idx = std::distance(f.station_ids.begin(), it);
+                  const std::ptrdiff_t next = idx + m.delta;
+                  if (next >= 0 && next < static_cast<std::ptrdiff_t>(f.station_ids.size())) {
+                    std::swap(f.station_ids[static_cast<std::size_t>(idx)],
+                              f.station_ids[static_cast<std::size_t>(next)]);
+                    (void)config::save_library(state_.library);
+                    dirty_ = true;
+                  }
+                  break;
+                }
+              },
+              [&](const req::CopyCurrentTrackInfo&) {
+                if (!state_.current_station) {
+                  show_toast("No active station to copy");
+                  return;
+                }
+                std::string info = state_.current_station->name;
+                if (!state_.current_track.raw_title.empty()) {
+                  info += " — " + state_.current_track.raw_title;
+                }
+                if (!state_.current_station->stream_url.empty()) {
+                  info += " (" + state_.current_station->stream_url + ")";
+                }
+                if (platform::set_clipboard_text(info)) {
+                  show_toast("Copied: " + info, 3500);
+                } else {
+                  show_toast("Clipboard unavailable on this target");
+                }
+              },
+              [&](const req::AdjustAlarmDraft& m) {
+                state_.alarm_draft_hour = (state_.alarm_draft_hour + m.delta_hour + 24) % 24;
+                state_.alarm_draft_minute = (state_.alarm_draft_minute + m.delta_minute + 60) % 60;
+                if (m.weekdays_mask != 0xFFFFFFFFu) {
+                  state_.alarm_draft_weekdays = m.weekdays_mask & 0x7Fu;
+                }
+                dirty_ = true;
+              },
+              [&](const req::AddAlarm& m) {
+                AlarmItem item = m.alarm;
+                if (item.station_id.empty()) {
+                  if (state_.current_station) item.station_id = state_.current_station->id;
+                  else if (!state_.library.saved_stations.empty()) {
+                    item.station_id = state_.library.saved_stations.front().id;
+                  }
+                }
+                item.hour = std::clamp<std::int32_t>(item.hour, 0, 23);
+                item.minute = std::clamp<std::int32_t>(item.minute, 0, 59);
+                item.weekdays_mask &= 0x7Fu;
+                if (item.id.empty()) {
+                  item.id = make_station_id(std::format("alarm:{}:{}:{}:{}",
+                                                        now_ms, item.hour, item.minute,
+                                                        state_.library.alarms.size()));
+                }
+                state_.library.alarms.push_back(item);
+                (void)config::save_library(state_.library);
+                show_toast(std::format("Alarm set for {} ({})",
+                                       scheduler::format_time_hm(item.hour, item.minute),
+                                       scheduler::format_weekdays(item.weekdays_mask)));
+              },
+              [&](const req::ToggleAlarm& m) {
+                for (auto& a : state_.library.alarms) {
+                  if (a.id == m.alarm_id) {
+                    a.enabled = m.enabled;
+                    if (m.enabled) a.last_fired_date.clear();
+                    break;
+                  }
+                }
+                (void)config::save_library(state_.library);
+                dirty_ = true;
+              },
+              [&](const req::DeleteAlarm& m) {
+                std::erase_if(state_.library.alarms,
+                              [&](const AlarmItem& a) { return a.id == m.alarm_id; });
+                (void)config::save_library(state_.library);
+                show_toast("Deleted alarm");
+              },
+              [&](const req::SnoozeAlarm&) {
+                if (!state_.alarm_ringing) return;
+                const std::int32_t mins = std::clamp<std::int32_t>(active_alarm_snooze_min_, 1, 30);
+                alarm_snooze_until_ms_ = now_ms + static_cast<std::int64_t>(mins) * 60000LL;
+                state_.alarm_ringing = false;
+                active_alarm_chime_started_ = false;
+                engine_.stop();
+                state_.playback_state = PlaybackState::stopped;
+                state_.playback_detail = std::format("Alarm snoozed ({}m)", mins);
+                apply_engine_volume();
+                sync_background_service(false);
+                show_toast(std::format("Alarm snoozed for {} min", mins));
+              },
+              [&](const req::DismissAlarm&) {
+                dismiss_active_alarm(true);
+                show_toast("Alarm dismissed");
+              },
+              [&](const req::AdjustSchedRecDraft& m) {
+                state_.sched_draft_hour = (state_.sched_draft_hour + m.delta_hour + 24) % 24;
+                state_.sched_draft_minute = (state_.sched_draft_minute + m.delta_minute + 60) % 60;
+                if (m.duration_sec > 0) {
+                  state_.sched_draft_duration_sec = std::clamp<std::int32_t>(m.duration_sec, 60, 86400);
+                }
+                if (m.weekdays_mask != 0xFFFFFFFFu) {
+                  state_.sched_draft_weekdays = m.weekdays_mask & 0x7Fu;
+                }
+                dirty_ = true;
+              },
+              [&](const req::AddScheduledRecording& m) {
+                ScheduledRecordingItem item = m.item;
+                if (item.station_id.empty()) {
+                  if (state_.current_station) item.station_id = state_.current_station->id;
+                  else if (!state_.library.saved_stations.empty()) {
+                    item.station_id = state_.library.saved_stations.front().id;
+                  }
+                }
+                item.hour = std::clamp<std::int32_t>(item.hour, 0, 23);
+                item.minute = std::clamp<std::int32_t>(item.minute, 0, 59);
+                item.duration_sec = std::clamp<std::int32_t>(item.duration_sec, 60, 86400);
+                item.weekdays_mask &= 0x7Fu;
+                if (item.id.empty()) {
+                  item.id = make_station_id(std::format("schedrec:{}:{}:{}:{}",
+                                                        now_ms, item.hour, item.minute,
+                                                        state_.library.scheduled_recordings.size()));
+                }
+                state_.library.scheduled_recordings.push_back(item);
+                (void)config::save_library(state_.library);
+                show_toast(std::format("Scheduled recording at {} ({})",
+                                       scheduler::format_time_hm(item.hour, item.minute),
+                                       recordings::format_duration(item.duration_sec)));
+              },
+              [&](const req::ToggleScheduledRecording& m) {
+                for (auto& r : state_.library.scheduled_recordings) {
+                  if (r.id == m.id) {
+                    r.enabled = m.enabled;
+                    if (m.enabled) r.last_fired_date.clear();
+                    break;
+                  }
+                }
+                (void)config::save_library(state_.library);
+                dirty_ = true;
+              },
+              [&](const req::DeleteScheduledRecording& m) {
+                std::erase_if(state_.library.scheduled_recordings,
+                              [&](const ScheduledRecordingItem& r) { return r.id == m.id; });
+                (void)config::save_library(state_.library);
+                show_toast("Deleted scheduled recording");
+              },
+              [&](const req::RefreshRecordings&) {
+                refresh_recordings_list();
+                show_toast(std::format("Found {} recording(s)", state_.recordings.size()));
+              },
+              [&](const req::PlayRecording& m) {
+                if (m.path.empty()) return;
+                state_.recording_playback_speed = std::clamp(m.speed, 0.5, 2.0);
+                state_.playing_recording_path = m.path;
+                apply_engine_volume();
+                apply_engine_fx();
+                engine_.play_local_wav(m.path, state_.recording_playback_speed);
+                show_toast("Playing " + std::filesystem::path(m.path).filename().string());
+              },
+              [&](const req::SetPlaybackSpeed& m) {
+                state_.recording_playback_speed = std::clamp(m.speed, 0.5, 2.0);
+                engine_.set_playback_speed(state_.recording_playback_speed);
+                show_toast(std::format("Playback speed: {:.2g}x", state_.recording_playback_speed));
+              },
+              [&](const req::DeleteRecording& m) {
+                if (state_.playing_recording_path == m.path) {
+                  stop_playback(now_ms);
+                }
+                if (const auto res = recordings::delete_recording(std::filesystem::path(m.path)); res) {
+                  refresh_recordings_list();
+                  show_toast("Deleted recording");
+                } else {
+                  show_toast("Delete failed: " + res.error());
+                }
+              },
+              [&](const req::ExportBackupDialog&) {
+                if (dialogs_ != nullptr) {
+                  save_dialog_purpose_ = SaveDialogPurpose::backup_json;
+                  dialogs_->choose_save_path("progressive-radio-backup.json");
+                } else {
+                  save_dialog_purpose_ = SaveDialogPurpose::backup_json;
+                  export_to_path((config::app_data_dir() / "progressive-radio-backup.json").string());
+                }
+              },
+              [&](const req::ImportBackupDialog&) {
+                if (dialogs_ != nullptr) {
+                  file_dialog_purpose_ = FileDialogPurpose::backup_import;
+                  dialogs_->choose_files();
+                } else {
+                  const auto def_path = config::app_data_dir() / "progressive-radio-backup.json";
+                  if (const auto raw = config::read_file_text(def_path)) {
+                    if (auto parsed = json::parse_backup(*raw)) {
+                      apply_restored_backup(*parsed);
+                    } else {
+                      show_toast("Backup import failed: " + parsed.error(), 4500);
+                    }
+                  } else {
+                    show_toast("Place progressive-radio-backup.json in app data dir to restore", 4500);
+                  }
+                }
               },
               [&](const req::ToggleCustomSleepForm& m) {
                 state_.show_custom_sleep_form = false;
@@ -758,10 +1044,15 @@ private:
                   clear_focus_requested_ = true;
                   state_.show_new_folder_form = false;
                   state_.show_add_station_form = false;
+                  state_.show_rename_folder_form = false;
+                  state_.editing_station_id.clear();
                   state_.show_custom_sleep_form = false;
                   state_.show_custom_sleep_dialog = false;
                 }
                 state_.active_tab = m.tab;
+                if (m.tab == NavTab::settings && state_.settings_section == 8) {
+                  refresh_recordings_list();
+                }
                 if (m.tab == NavTab::explore) {
                   start_catalog_boot();
                   launch_directory_facets();
@@ -1146,6 +1437,9 @@ private:
                   clear_focus_requested_ = true;
                 }
                 state_.settings_section = m.section;
+                if (m.section == 8) {
+                  refresh_recordings_list();
+                }
                 dirty_ = true;
               },
               [&](const req::ImportPlaylistDialog&) {
@@ -1157,6 +1451,7 @@ private:
                 }
               },
               [&](const req::ExportPlaylistDialog&) {
+                save_dialog_purpose_ = SaveDialogPurpose::playlist_m3u;
                 if (dialogs_ != nullptr) {
                   dialogs_->choose_save_path("progressive-radio.m3u8");
                 } else {
@@ -2565,13 +2860,15 @@ private:
         });
   }
 
-  void begin_recording(std::int64_t now_ms) {
-    const auto dir = config::app_data_dir() / "recordings";
+  void begin_recording(std::int64_t now_ms, std::int32_t override_duration_sec = -1) {
+    const auto dir = recordings::recordings_dir();
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const std::string filename = std::format("radio-{}.wav", now_ms);
     const std::string path = (dir / filename).string();
-    const std::int32_t raw_dur = state_.settings.audio.record_duration_sec;
+    const std::int32_t raw_dur =
+        (override_duration_sec >= 0) ? override_duration_sec
+                                     : state_.settings.audio.record_duration_sec;
     const std::int32_t duration = (raw_dur <= 0) ? 0 : std::clamp<std::int32_t>(raw_dur, 1, 86400);
     if (!engine_.start_recording(path, duration)) {
       state_.recording_active = false;
@@ -2609,6 +2906,7 @@ private:
       const std::string name = std::filesystem::path(final_path).filename().string();
       state_.recording_path = final_path;
       state_.recording_status = "Saved recording: " + name;
+      refresh_recordings_list();
       if (notify) {
         show_toast("Recording saved: " + name, 4500);
       }
@@ -2642,6 +2940,8 @@ private:
 
   void stop_playback(std::int64_t now_ms) {
     finish_recording(now_ms, true);
+    state_.playing_recording_path.clear();
+    dismiss_active_alarm(false);
     engine_.stop();
     prober_.stop();
     state_.playback_state = PlaybackState::stopped;
@@ -2755,6 +3055,169 @@ private:
     show_toast("Switched to " + target.name);
   }
 
+  void refresh_recordings_list() {
+    state_.recordings = recordings::list_recordings(recordings::recordings_dir());
+    dirty_ = true;
+  }
+
+  void apply_restored_backup(const FullBackup& backup) {
+    state_.settings = backup.settings;
+    state_.library = backup.library;
+    if (state_.library.folders.empty()) {
+      state_.library.folders.push_back(FavoriteFolder{.id = "default", .name = "Favorites"});
+    }
+    state_.selected_folder_id = state_.library.folders.front().id;
+    state_.history = state_.library.history;
+    if (!state_.settings.last_station_id.empty()) {
+      if (const auto* st = find_station(state_.settings.last_station_id)) {
+        state_.current_station = *st;
+      }
+    } else if (!state_.library.saved_stations.empty()) {
+      state_.current_station = state_.library.saved_stations.front();
+    }
+    ++state_.settings_reset_epoch;
+    refresh_theme();
+    engine_.set_buffer_ms(state_.settings.audio.buffer_ms);
+    engine_.set_auto_reconnect(state_.settings.audio.auto_reconnect);
+    apply_engine_volume();
+    apply_engine_fx();
+    engine_.set_muted(state_.settings.audio.muted);
+    platform::set_keep_screen_on(state_.settings.audio.keep_screen_on);
+    announcer_.configure(state_.settings.tts);
+    vault_.set_max_blocks(static_cast<std::size_t>(
+        std::max<std::int32_t>(100, state_.settings.uniqueness.max_fingerprint_blocks)));
+    restart_prober();
+    (void)config::save_settings(state_.settings);
+    (void)config::save_library(state_.library);
+    show_toast(std::format("Restored backup ({} stations, {} folders, {} alarms)",
+                           state_.library.saved_stations.size(),
+                           state_.library.folders.size(),
+                           state_.library.alarms.size()),
+               4500);
+  }
+
+  [[nodiscard]] bool has_enabled_schedules() const noexcept {
+    for (const auto& a : state_.library.alarms) {
+      if (a.enabled) return true;
+    }
+    for (const auto& r : state_.library.scheduled_recordings) {
+      if (r.enabled) return true;
+    }
+    return false;
+  }
+
+  void trigger_alarm_now(const AlarmItem& alarm, std::int64_t now_ms) {
+    alarm_snooze_until_ms_ = 0;
+    state_.alarm_ringing = true;
+    state_.active_alarm_label =
+        alarm.label.empty() ? std::string("Radio Alarm") : alarm.label;
+    active_alarm_station_id_ = alarm.station_id;
+    active_alarm_triggered_ms_ = now_ms;
+    active_alarm_fade_sec_ = std::clamp<std::int32_t>(alarm.fade_in_sec, 0, 300);
+    active_alarm_snooze_min_ = std::clamp<std::int32_t>(alarm.snooze_minutes, 1, 60);
+    active_alarm_chime_started_ = false;
+
+    state_.settings.audio.muted = false;
+    engine_.set_muted(false);
+    const Station* st = find_station(alarm.station_id);
+    if (st == nullptr && state_.current_station) st = &(*state_.current_station);
+    if (st == nullptr && !state_.library.saved_stations.empty()) {
+      st = &state_.library.saved_stations.front();
+    }
+    if (st != nullptr) {
+      const Station copy = *st;
+      start_station(copy, true, now_ms);
+    } else {
+      active_alarm_chime_started_ = true;
+      engine_.play_alarm_chime(state_.active_alarm_label);
+    }
+    if (active_alarm_fade_sec_ > 0) {
+      engine_.set_volume(static_cast<float>(compute_engine_gain() * 0.05));
+    }
+    show_toast("Alarm ringing: " + state_.active_alarm_label, 5000);
+    dirty_ = true;
+  }
+
+  void dismiss_active_alarm(bool stop_audio) {
+    const bool was_ringing = state_.alarm_ringing || alarm_snooze_until_ms_ > 0;
+    state_.alarm_ringing = false;
+    state_.active_alarm_label.clear();
+    alarm_snooze_until_ms_ = 0;
+    active_alarm_chime_started_ = false;
+    if (was_ringing) {
+      apply_engine_volume();
+      if (stop_audio) {
+        engine_.stop();
+        state_.playback_state = PlaybackState::stopped;
+        state_.playback_detail = "Stopped";
+        sync_background_service(false);
+      }
+      dirty_ = true;
+    }
+  }
+
+  void tick_alarms_and_schedules(std::int64_t now_ms) {
+    if (alarm_snooze_until_ms_ > 0 && now_ms >= alarm_snooze_until_ms_) {
+      AlarmItem snoozed;
+      snoozed.label = state_.active_alarm_label.empty() ? "Snoozed Alarm" : state_.active_alarm_label;
+      snoozed.station_id = active_alarm_station_id_;
+      snoozed.fade_in_sec = active_alarm_fade_sec_;
+      snoozed.snooze_minutes = active_alarm_snooze_min_;
+      trigger_alarm_now(snoozed, now_ms);
+    }
+
+    if (state_.alarm_ringing) {
+      const std::int64_t elapsed = std::max<std::int64_t>(0, now_ms - active_alarm_triggered_ms_);
+      if (active_alarm_fade_sec_ > 0) {
+        const double factor = scheduler::alarm_fade_factor(elapsed, active_alarm_fade_sec_);
+        engine_.set_volume(static_cast<float>(compute_engine_gain() * factor));
+      }
+      // If the online radio stream failed to reach playing state within 10s,
+      // seamlessly fall back to the built-in synthesized alarm chime so the
+      // user never misses an alarm due to an offline network.
+      if (!active_alarm_chime_started_ && elapsed >= 10000 &&
+          state_.playback_state != PlaybackState::playing) {
+        active_alarm_chime_started_ = true;
+        engine_.play_alarm_chime(state_.active_alarm_label);
+        show_toast("Stream offline — playing fallback alarm chime", 5000);
+      }
+    }
+
+    if (now_ms - last_schedule_poll_ms_ < 2000) return;
+    last_schedule_poll_ms_ = now_ms;
+    if (!has_enabled_schedules()) return;
+
+    const auto clock = scheduler::current_local_clock();
+    const auto ev = scheduler::evaluate_schedules(
+        state_.library.alarms, state_.library.scheduled_recordings, clock);
+    if (ev.state_modified) {
+      (void)config::save_library(state_.library);
+      dirty_ = true;
+    }
+    if (!ev.fired_alarms.empty()) {
+      trigger_alarm_now(ev.fired_alarms.front(), now_ms);
+    }
+    if (!ev.fired_recordings.empty()) {
+      const auto& rec = ev.fired_recordings.front();
+      const Station* st = find_station(rec.station_id);
+      if (st == nullptr && state_.current_station) st = &(*state_.current_station);
+      if (st == nullptr && !state_.library.saved_stations.empty()) {
+        st = &state_.library.saved_stations.front();
+      }
+      if (st != nullptr) {
+        const Station copy = *st;
+        if (!state_.current_station || state_.current_station->id != copy.id ||
+            state_.playback_state != PlaybackState::playing) {
+          start_station(copy, true, now_ms);
+        }
+        begin_recording(now_ms, rec.duration_sec);
+        show_toast(std::format("Scheduled recording started: {} ({})",
+                               copy.name, recordings::format_duration(rec.duration_sec)),
+                   5000);
+      }
+    }
+  }
+
   void tick_sleep_timer(std::int64_t now_ms) {
     if (sleep_deadline_ms_ <= 0) return;
     const std::int64_t rem_ms = sleep_deadline_ms_ - now_ms;
@@ -2851,6 +3314,14 @@ private:
   ui::AppWindow window_;
   skiff::platform::dialogs::dialogs* dialogs_ = nullptr;
   FileDialogPurpose file_dialog_purpose_ = FileDialogPurpose::playlist;
+  SaveDialogPurpose save_dialog_purpose_ = SaveDialogPurpose::playlist_m3u;
+  std::int64_t last_schedule_poll_ms_ = 0;
+  std::string active_alarm_station_id_;
+  std::int64_t active_alarm_triggered_ms_ = 0;
+  std::int32_t active_alarm_fade_sec_ = 20;
+  std::int32_t active_alarm_snooze_min_ = 5;
+  std::int64_t alarm_snooze_until_ms_ = 0;
+  bool active_alarm_chime_started_ = false;
 
   audio::RadioEngine engine_;
   std::mutex dsp_mu_;

@@ -35,7 +35,70 @@ struct SetVolumeMode {
 struct ToggleFolderForm {
   bool show_new_folder = false;
   bool show_add_station = false;
+  bool show_rename_folder = false;
+  std::string edit_station_id;
 };
+struct RenameFolder {
+  std::string folder_id;
+  std::string new_name;
+};
+struct EditStation {
+  std::string station_id;
+  std::string name;
+  std::string stream_url;
+};
+struct MoveStationInFolder {
+  std::string folder_id;
+  std::string station_id;
+  std::int32_t delta = 0;  // -1 up, +1 down
+};
+struct CopyCurrentTrackInfo {};
+struct AdjustAlarmDraft {
+  std::int32_t delta_hour = 0;
+  std::int32_t delta_minute = 0;
+  std::uint32_t weekdays_mask = 0xFFFFFFFFu;  // 0xFFFFFFFF = keep unchanged
+};
+struct AddAlarm {
+  AlarmItem alarm;
+};
+struct ToggleAlarm {
+  std::string alarm_id;
+  bool enabled = true;
+};
+struct DeleteAlarm {
+  std::string alarm_id;
+};
+struct SnoozeAlarm {};
+struct DismissAlarm {};
+struct AdjustSchedRecDraft {
+  std::int32_t delta_hour = 0;
+  std::int32_t delta_minute = 0;
+  std::int32_t duration_sec = -1;  // -1 = keep unchanged
+  std::uint32_t weekdays_mask = 0xFFFFFFFFu;
+};
+struct AddScheduledRecording {
+  ScheduledRecordingItem item;
+};
+struct ToggleScheduledRecording {
+  std::string id;
+  bool enabled = true;
+};
+struct DeleteScheduledRecording {
+  std::string id;
+};
+struct RefreshRecordings {};
+struct PlayRecording {
+  std::string path;
+  double speed = 1.0;
+};
+struct SetPlaybackSpeed {
+  double speed = 1.0;
+};
+struct DeleteRecording {
+  std::string path;
+};
+struct ExportBackupDialog {};
+struct ImportBackupDialog {};
 struct ToggleCustomSleepForm {
   bool show = false;
 };
@@ -225,6 +288,26 @@ using Request = std::variant<
     req::AdjustVolume,
     req::SetVolumeMode,
     req::ToggleFolderForm,
+    req::RenameFolder,
+    req::EditStation,
+    req::MoveStationInFolder,
+    req::CopyCurrentTrackInfo,
+    req::AdjustAlarmDraft,
+    req::AddAlarm,
+    req::ToggleAlarm,
+    req::DeleteAlarm,
+    req::SnoozeAlarm,
+    req::DismissAlarm,
+    req::AdjustSchedRecDraft,
+    req::AddScheduledRecording,
+    req::ToggleScheduledRecording,
+    req::DeleteScheduledRecording,
+    req::RefreshRecordings,
+    req::PlayRecording,
+    req::SetPlaybackSpeed,
+    req::DeleteRecording,
+    req::ExportBackupDialog,
+    req::ImportBackupDialog,
     req::ToggleCustomSleepForm,
     req::AdjustSleepDraft,
     req::ConfirmCustomSleepTimer,

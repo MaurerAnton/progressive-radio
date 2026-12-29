@@ -17,6 +17,9 @@ std::expected<AppSettings, std::string> parse_settings(std::string_view text);
 std::string serialize_library(const LibraryState& library);
 std::expected<LibraryState, std::string> parse_library(std::string_view text);
 
+std::string serialize_backup(const AppSettings& settings, const LibraryState& library);
+std::expected<FullBackup, std::string> parse_backup(std::string_view text);
+
 std::expected<std::vector<Station>, std::string> parse_radio_browser_stations(
     std::string_view text, std::size_t* raw_count_out = nullptr);
 std::expected<std::vector<std::string>, std::string> parse_radio_browser_servers(std::string_view text);
@@ -338,12 +341,49 @@ struct history_entry_doc {
 };
 consteval auto json_schema(knot::type<history_entry_doc>) { return knot::schema<history_entry_doc>(); }
 
+struct alarm_doc {
+  std::string id;
+  bool enabled = true;
+  std::string label;
+  std::string station_id;
+  std::int32_t hour = 7;
+  std::int32_t minute = 0;
+  std::uint32_t weekdays_mask = 0;
+  std::int32_t fade_in_sec = 20;
+  std::int32_t snooze_minutes = 5;
+  std::string last_fired_date;
+};
+consteval auto json_schema(knot::type<alarm_doc>) { return knot::schema<alarm_doc>(); }
+
+struct scheduled_recording_doc {
+  std::string id;
+  bool enabled = true;
+  std::string label;
+  std::string station_id;
+  std::int32_t hour = 20;
+  std::int32_t minute = 0;
+  std::int32_t duration_sec = 1800;
+  std::uint32_t weekdays_mask = 0;
+  std::string last_fired_date;
+};
+consteval auto json_schema(knot::type<scheduled_recording_doc>) { return knot::schema<scheduled_recording_doc>(); }
+
 struct library_doc {
   std::vector<station_doc> saved_stations;
   std::vector<folder_doc> folders;
   std::vector<history_entry_doc> history;
+  std::vector<alarm_doc> alarms;
+  std::vector<scheduled_recording_doc> scheduled_recordings;
 };
 consteval auto json_schema(knot::type<library_doc>) { return knot::schema<library_doc>(); }
+
+struct backup_doc {
+  std::string app = "progressive-radio";
+  std::int32_t schema_version = 1;
+  settings_doc settings;
+  library_doc library;
+};
+consteval auto json_schema(knot::type<backup_doc>) { return knot::schema<backup_doc>(); }
 
 struct station_read_doc {
   std::optional<std::string> id;
@@ -381,12 +421,49 @@ struct history_entry_read_doc {
 };
 consteval auto json_schema(knot::type<history_entry_read_doc>) { return knot::schema<history_entry_read_doc>(); }
 
+struct alarm_read_doc {
+  std::optional<std::string> id;
+  std::optional<bool> enabled;
+  std::optional<std::string> label;
+  std::optional<std::string> station_id;
+  std::optional<std::int32_t> hour;
+  std::optional<std::int32_t> minute;
+  std::optional<std::uint32_t> weekdays_mask;
+  std::optional<std::int32_t> fade_in_sec;
+  std::optional<std::int32_t> snooze_minutes;
+  std::optional<std::string> last_fired_date;
+};
+consteval auto json_schema(knot::type<alarm_read_doc>) { return knot::schema<alarm_read_doc>(); }
+
+struct scheduled_recording_read_doc {
+  std::optional<std::string> id;
+  std::optional<bool> enabled;
+  std::optional<std::string> label;
+  std::optional<std::string> station_id;
+  std::optional<std::int32_t> hour;
+  std::optional<std::int32_t> minute;
+  std::optional<std::int32_t> duration_sec;
+  std::optional<std::uint32_t> weekdays_mask;
+  std::optional<std::string> last_fired_date;
+};
+consteval auto json_schema(knot::type<scheduled_recording_read_doc>) { return knot::schema<scheduled_recording_read_doc>(); }
+
 struct library_read_doc {
   std::optional<std::vector<station_read_doc>> saved_stations;
   std::optional<std::vector<folder_read_doc>> folders;
   std::optional<std::vector<history_entry_read_doc>> history;
+  std::optional<std::vector<alarm_read_doc>> alarms;
+  std::optional<std::vector<scheduled_recording_read_doc>> scheduled_recordings;
 };
 consteval auto json_schema(knot::type<library_read_doc>) { return knot::schema<library_read_doc>(); }
+
+struct backup_read_doc {
+  std::optional<std::string> app;
+  std::optional<std::int32_t> schema_version;
+  std::optional<settings_read_doc> settings;
+  std::optional<library_read_doc> library;
+};
+consteval auto json_schema(knot::type<backup_read_doc>) { return knot::schema<backup_read_doc>(); }
 
 struct rb_station_dto {
   std::optional<std::string> stationuuid;
@@ -918,6 +995,35 @@ std::string serialize_library(const LibraryState& library) {
         .was_auto_switched = h.was_auto_switched,
     });
   }
+  doc.alarms.reserve(library.alarms.size());
+  for (const auto& a : library.alarms) {
+    doc.alarms.push_back(alarm_doc{
+        .id = a.id,
+        .enabled = a.enabled,
+        .label = a.label,
+        .station_id = a.station_id,
+        .hour = std::clamp<std::int32_t>(a.hour, 0, 23),
+        .minute = std::clamp<std::int32_t>(a.minute, 0, 59),
+        .weekdays_mask = a.weekdays_mask & 0x7Fu,
+        .fade_in_sec = std::clamp<std::int32_t>(a.fade_in_sec, 0, 300),
+        .snooze_minutes = std::clamp<std::int32_t>(a.snooze_minutes, 1, 60),
+        .last_fired_date = a.last_fired_date,
+    });
+  }
+  doc.scheduled_recordings.reserve(library.scheduled_recordings.size());
+  for (const auto& r : library.scheduled_recordings) {
+    doc.scheduled_recordings.push_back(scheduled_recording_doc{
+        .id = r.id,
+        .enabled = r.enabled,
+        .label = r.label,
+        .station_id = r.station_id,
+        .hour = std::clamp<std::int32_t>(r.hour, 0, 23),
+        .minute = std::clamp<std::int32_t>(r.minute, 0, 59),
+        .duration_sec = std::clamp<std::int32_t>(r.duration_sec, 60, 86400),
+        .weekdays_mask = r.weekdays_mask & 0x7Fu,
+        .last_fired_date = r.last_fired_date,
+    });
+  }
   return knot::to_json_string(doc);
 }
 
@@ -964,6 +1070,96 @@ std::expected<LibraryState, std::string> parse_library(std::string_view text) {
       out.history.push_back(std::move(h));
     }
   }
+  if (parsed->alarms) {
+    out.alarms.reserve(parsed->alarms->size());
+    for (const auto& item : *parsed->alarms) {
+      AlarmItem a;
+      a.id = trim(item.id.value_or(""));
+      a.enabled = item.enabled.value_or(true);
+      a.label = trim(item.label.value_or(""));
+      a.station_id = trim(item.station_id.value_or(""));
+      a.hour = std::clamp<std::int32_t>(item.hour.value_or(7), 0, 23);
+      a.minute = std::clamp<std::int32_t>(item.minute.value_or(0), 0, 59);
+      a.weekdays_mask = item.weekdays_mask.value_or(0u) & 0x7Fu;
+      a.fade_in_sec = std::clamp<std::int32_t>(item.fade_in_sec.value_or(20), 0, 300);
+      a.snooze_minutes = std::clamp<std::int32_t>(item.snooze_minutes.value_or(5), 1, 60);
+      a.last_fired_date = trim(item.last_fired_date.value_or(""));
+      if (a.id.empty()) {
+        a.id = make_station_id(std::format("alarm:{}:{}:{}", a.hour, a.minute, a.station_id));
+      }
+      out.alarms.push_back(std::move(a));
+    }
+  }
+  if (parsed->scheduled_recordings) {
+    out.scheduled_recordings.reserve(parsed->scheduled_recordings->size());
+    for (const auto& item : *parsed->scheduled_recordings) {
+      ScheduledRecordingItem r;
+      r.id = trim(item.id.value_or(""));
+      r.enabled = item.enabled.value_or(true);
+      r.label = trim(item.label.value_or(""));
+      r.station_id = trim(item.station_id.value_or(""));
+      r.hour = std::clamp<std::int32_t>(item.hour.value_or(20), 0, 23);
+      r.minute = std::clamp<std::int32_t>(item.minute.value_or(0), 0, 59);
+      r.duration_sec = std::clamp<std::int32_t>(item.duration_sec.value_or(1800), 60, 86400);
+      r.weekdays_mask = item.weekdays_mask.value_or(0u) & 0x7Fu;
+      r.last_fired_date = trim(item.last_fired_date.value_or(""));
+      if (r.id.empty()) {
+        r.id = make_station_id(std::format("sched:{}:{}:{}", r.hour, r.minute, r.station_id));
+      }
+      out.scheduled_recordings.push_back(std::move(r));
+    }
+  }
+  return out;
+}
+
+std::string serialize_backup(const AppSettings& settings, const LibraryState& library) {
+  const std::string settings_json = serialize_settings(settings);
+  const std::string library_json = serialize_library(library);
+  return std::format(
+      "{{\"app\":\"progressive-radio\",\"schema_version\":1,\"settings\":{},\"library\":{}}}",
+      settings_json,
+      library_json);
+}
+
+std::expected<FullBackup, std::string> parse_backup(std::string_view text) {
+  using namespace detail;
+  const auto root = knot::try_read<knot::value>(text);
+  if (!root) {
+    return std::unexpected(format_knot_error(root.error()));
+  }
+  if (!root->is<knot::value::object>()) {
+    return std::unexpected(std::string("Backup JSON must be an object"));
+  }
+  const auto& app_v = (*root)["app"];
+  if (!app_v.is<std::string>() || app_v.as<std::string>() != "progressive-radio") {
+    return std::unexpected(std::string("Invalid backup archive: unrecognized app header"));
+  }
+  const auto& ver_v = (*root)["schema_version"];
+  if (!ver_v.is<std::int64_t>() && !ver_v.is<double>()) {
+    return std::unexpected(std::string("Invalid backup archive: missing schema_version"));
+  }
+  const std::int64_t ver =
+      ver_v.is<std::int64_t>() ? ver_v.as<std::int64_t>() : static_cast<std::int64_t>(ver_v.as<double>());
+  if (ver < 1 || ver > 1) {
+    return std::unexpected(std::format("Unsupported backup schema_version: {}", ver));
+  }
+  const auto& settings_v = (*root)["settings"];
+  const auto& library_v = (*root)["library"];
+  if (!settings_v.is<knot::value::object>() || !library_v.is<knot::value::object>()) {
+    return std::unexpected(std::string("Invalid backup archive: missing settings or library section"));
+  }
+  auto s_res = parse_settings(knot::to_json_string(settings_v));
+  if (!s_res) {
+    return std::unexpected("Backup settings error: " + s_res.error());
+  }
+  auto l_res = parse_library(knot::to_json_string(library_v));
+  if (!l_res) {
+    return std::unexpected("Backup library error: " + l_res.error());
+  }
+  FullBackup out;
+  out.schema_version = static_cast<std::int32_t>(ver);
+  out.settings = std::move(*s_res);
+  out.library = std::move(*l_res);
   return out;
 }
 

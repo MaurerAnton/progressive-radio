@@ -590,12 +590,64 @@ struct AppSettings {
   friend bool operator==(const AppSettings&, const AppSettings&) = default;
 };
 
+struct AlarmItem {
+  std::string id;
+  bool enabled = true;
+  std::string label;
+  std::string station_id;
+  std::int32_t hour = 7;
+  std::int32_t minute = 0;
+  std::uint32_t weekdays_mask = 0;  // bit 0 = Sun .. bit 6 = Sat; 0 = one-shot
+  std::int32_t fade_in_sec = 20;
+  std::int32_t snooze_minutes = 5;
+  std::string last_fired_date;      // YYYY-MM-DD
+
+  friend bool operator==(const AlarmItem&, const AlarmItem&) = default;
+};
+
+struct ScheduledRecordingItem {
+  std::string id;
+  bool enabled = true;
+  std::string label;
+  std::string station_id;
+  std::int32_t hour = 20;
+  std::int32_t minute = 0;
+  std::int32_t duration_sec = 1800;
+  std::uint32_t weekdays_mask = 0;  // bit 0 = Sun .. bit 6 = Sat; 0 = one-shot
+  std::string last_fired_date;      // YYYY-MM-DD
+
+  friend bool operator==(const ScheduledRecordingItem&, const ScheduledRecordingItem&) = default;
+};
+
+struct RecordingInfo {
+  std::string id;
+  std::string filename;
+  std::string path;
+  std::int64_t size_bytes = 0;
+  std::int32_t duration_sec = 0;
+  std::int32_t sample_rate = 48000;
+  std::int32_t channels = 2;
+  std::int64_t modified_epoch_ms = 0;
+
+  friend bool operator==(const RecordingInfo&, const RecordingInfo&) = default;
+};
+
 struct LibraryState {
   std::vector<Station> saved_stations;
   std::vector<FavoriteFolder> folders;
   std::vector<HistoryEntry> history;
+  std::vector<AlarmItem> alarms;
+  std::vector<ScheduledRecordingItem> scheduled_recordings;
 
   friend bool operator==(const LibraryState&, const LibraryState&) = default;
+};
+
+struct FullBackup {
+  std::int32_t schema_version = 1;
+  AppSettings settings;
+  LibraryState library;
+
+  friend bool operator==(const FullBackup&, const FullBackup&) = default;
 };
 
 [[nodiscard]] inline std::string trim(std::string_view sv) {

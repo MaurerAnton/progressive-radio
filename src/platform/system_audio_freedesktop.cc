@@ -671,4 +671,9 @@ void set_background_playback_active(bool playing, std::string_view station_name,
   mpris().update_state(playing, station_name, track_title);
 }
 
+[[nodiscard]] bool set_clipboard_text(std::string_view text) noexcept {
+  const std::string copy(text);
+  return SDL_SetClipboardText(copy.c_str());
+}
+
 }  // namespace pradio::platform

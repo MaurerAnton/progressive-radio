@@ -5,6 +5,24 @@ An Android-first, cross-platform internet radio player written in pure **C++26 m
 
 Licensed strictly under **AGPL-3.0-only**. Zero ads, zero telemetry, zero tracking.
 
+## What's New in v0.9.0
+
+- **Radio Alarm Clock & Scheduled Recordings (`pradio.scheduler`)** — Full alarm clock with weekday masks (`Once`, `Daily`, `Weekdays`, `Weekends`, custom day sets), smooth wake-up volume fade-in, `Snooze` / `Dismiss` banner on both Skiff and native iOS UIKit, and an offline synthesized 48 kHz harmonic fallback chime if a radio stream cannot connect within 10 seconds. Scheduled recordings automatically tune and capture WAV streams for a chosen duration and auto-disable one-shots after completion.
+- **Recordings Manager with 0.5x–2.0x Replay (`pradio.recordings`)** — Scans saved WAV recordings with exact RIFF header duration/size inspection, supports in-app local playback through the full EQ/AGC/DRC DSP chain with live `0.5x`–`2.0x` speed resampling, deletion, and native iOS `UIActivityViewController` file sharing.
+- **Full JSON Backup & Restore + Library Power Tools** — Versioned single-file JSON backup/restore preserving all settings, EQ curves, per-station gains, folders, saved stations, track history, alarms, and scheduled recordings; folder rename & delete, station name/URL editing, station reordering (Up/Down and iOS leading/trailing swipe actions), and one-tap Copy/Share of active station & track info.
+- **Complete Native iOS/iPadOS UIKit Parity** — Adds Neural Translation settings, Alarms & Schedules management, Recordings Manager with speed control and WAV sharing, Track History replay sheet, Share sheet, Folder Rename/Delete, Station Edit/Reorder, and Full Backup Export/Import to the native UIKit app.
+- **Expanded Verification Suite** — 20 offline C++26 CTest suites covering scheduler, recordings/speed-resampler, backup/restore, 5-band biquad DSP/AGC/DRC/limiter, recorder, translation, HLS MPEG-TS, ID3v2/AAC, multithreaded fingerprint vault, and more.
+
+## What's New in v0.8.0
+
+- **Pro Audio DSP Pipeline (`pradio.audio.fx`)** — Real-time double-precision DF2T RBJ biquad 5-band graphic equalizer (`60 Hz`, `230 Hz`, `910 Hz`, `3.6 kHz`, `14 kHz`) with 8 named presets (`Flat`, `Bass Boost`, `Vocal / Radio`, `Rock`, `Jazz`, `Classical`, `Electronic`, `Late Night`) plus custom per-band tuning, per-station gain trim (`-12..+12 dB`), AGC loudness normalization (`-16 dBFS` target with fast 15 ms noise gate), DRC / Night Mode compressor (`Off`, `Gentle`, `Night Mode`), and soft-knee peak limiter (`< 0.99`) with `NaN`/`Inf` sanitization across desktop, Android, iOS, and WebAudio.
+- **Native Desktop Media Controls** — Full Linux **MPRIS2** over session D-Bus (dynamic `dlopen("libdbus-1.so.3")`, zero build-time `libdbus-dev` dependency), macOS Control Center `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` (`media_macos.m`), and Windows Core Audio (`IAudioEndpointVolume`) + global hardware media-key hotkeys.
+
+## What's New in v0.7.0 & v0.6.0
+
+- **Core Reliability & Hardening (v0.7.0)** — Fixed unit test harness macro double-evaluation and verified all 16 suites end-to-end; fixed HLS MPEG-TS PAT/PMT section offset and unbounded PES emission plus quoted M3U attribute parsing; hardened thread safety across `FingerprintVault`, audio decoding, translation workers, Android JNI/DEX, and iOS bridge.
+- **Stream Recording, Lock-Screen Controls & Neural Translation (v0.6.0)** — Added configurable-duration 48 kHz PCM16 WAV stream recording (`Unlimited` to `60 min`), Android/iOS/Web lock-screen & notification media transport controls, and LLM-powered station/track metadata translation + STT-backed live stream speech translation.
+
 ## What's New in v0.5.0
 
 - **Issue #5 Fixes & UX Overhaul** — Hardened silence-skipping with near-zero dead-air thresholds and confidence gating; fixed repeated Audio ID runs with deduplicated auto-identify, persistent track log with replay/clear, and clearer recognition status; fixed Settings toggle labels and live TextBox Apply buttons for LLM API, Audio ID, and Announcer; bundled Noto Sans Arabic and Tifinagh fallbacks so Egyptian/Algerian station text renders properly across desktop, Android, iOS, and web; fixed Folders/Explore top alignment; redesigned Explore with collapsed country/language/tag pickers plus min-votes filter and expanded sorting (`Most Clicked`, `Country A-Z`, `Language A-Z`, `Codec A-Z`, `Surprise`); made `Check AI` work in every mode with visible progress/verdict feedback; added Android portrait lock and full-redraw handling on resume/expose to prevent duplicated screen chunks after Smart Lock unlock; moved audio DSP off the stream worker and avoided tearing down inactive pages to reduce AI-tab lag and audio stutter.
@@ -57,7 +75,7 @@ All heavy cross-compilation and packaging is offloaded to GitHub Actions workflo
 | **Windows** | `x86_64`, `arm64` | SDL3 + Skia / WASAPI / Media Foundation / SAPI5 (`llvm-mingw` clang 23) | `.github/workflows/windows.yml` |
 | **macOS** | `arm64`, `x86_64` | SDL3 + Skia / CoreAudio / `AudioToolbox` / `say` (Homebrew LLVM 23) | `.github/workflows/macos.yml` |
 | **Web** | `wasm32` | `skiff::browser` DOM mirror / HTML5 Audio + WebAudio / `speechSynthesis` (Emscripten 6.0.13 + GitHub Pages) | `.github/workflows/web.yml` |
-| **Checks & Tests** | Linux `x86_64` | SPDX + English-only tidy checks, 14 offline C++26 CTest suites, APK packager unit tests | `.github/workflows/check.yml` |
+| **Checks & Tests** | Linux `x86_64` | SPDX + English-only tidy checks, 20 offline C++26 CTest suites, APK packager unit tests | `.github/workflows/check.yml` |
 
 ## Building Locally
 

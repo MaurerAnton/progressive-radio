@@ -39,6 +39,36 @@ public:
                   36.0f,
                   16.0f,
                   86.0f),
+        up_btn_(queue,
+                app::req::MoveStationInFolder{.folder_id = folder_id, .station_id = st.id, .delta = -1},
+                "Up",
+                p.button_bg,
+                p.button_hover,
+                p.text_primary,
+                std::nullopt,
+                36.0f,
+                14.0f),
+        down_btn_(queue,
+                  app::req::MoveStationInFolder{.folder_id = folder_id, .station_id = st.id, .delta = 1},
+                  "Down",
+                  p.button_bg,
+                  p.button_hover,
+                  p.text_primary,
+                  std::nullopt,
+                  36.0f,
+                  14.0f),
+        edit_btn_(queue,
+                  app::req::ToggleFolderForm{.show_new_folder = false,
+                                             .show_add_station = false,
+                                             .show_rename_folder = false,
+                                             .edit_station_id = st.id},
+                  "Edit",
+                  p.button_bg,
+                  p.button_hover,
+                  p.text_primary,
+                  std::nullopt,
+                  36.0f,
+                  14.0f),
         remove_btn_(queue,
                     app::req::RemoveStationFromFolder{.station_id = st.id, .folder_id = folder_id},
                     "Remove",
@@ -49,7 +79,8 @@ public:
                     36.0f,
                     16.0f) {
     this->setHorizontal();
-    this->setGap(10.0f);
+    this->setGap(8.0f);
+    this->fStack.wrap = true;
     fStack.crossAlign = skiff::scene::align::kMiddle;
     skiff::scene::Spec spec;
     spec.fillX = true;
@@ -64,6 +95,9 @@ public:
   void forEachChild(auto&& f) {
     f(info_);
     f(play_btn_);
+    f(up_btn_);
+    f(down_btn_);
+    f(edit_btn_);
     f(remove_btn_);
   }
 
@@ -87,6 +121,9 @@ private:
   };
   InfoCol info_;
   ActionPill play_btn_;
+  ActionPill up_btn_;
+  ActionPill down_btn_;
+  ActionPill edit_btn_;
   ActionPill remove_btn_;
 };
 
@@ -136,6 +173,26 @@ public:
                         icons::plus(),
                         38.0f,
                         16.0f),
+        rename_folder_btn_(queue,
+                           app::req::ToggleFolderForm{.show_new_folder = false,
+                                                      .show_add_station = false,
+                                                      .show_rename_folder = !v.show_rename_folder_form},
+                           v.show_rename_folder_form ? "Rename..." : "Rename Folder",
+                           v.show_rename_folder_form ? v.paints.accent_soft : v.paints.button_bg,
+                           v.show_rename_folder_form ? v.paints.accent_soft : v.paints.button_hover,
+                           v.show_rename_folder_form ? v.paints.on_accent_soft : v.paints.text_primary,
+                           icons::folder(),
+                           38.0f,
+                           16.0f),
+        delete_folder_btn_(queue,
+                           app::req::DeleteFolder{.folder_id = v.selected_folder_id},
+                           "Delete Folder",
+                           v.paints.button_bg,
+                           v.paints.button_hover,
+                           v.paints.danger,
+                           icons::trash(),
+                           38.0f,
+                           16.0f),
         import_btn_(queue,
                     app::req::ImportPlaylistDialog{},
                     "Import M3U/PLS",
@@ -199,8 +256,11 @@ public:
     actions_spec.fillX = true;
     actions_spec.autoSize = skiff::scene::axes::kY;
     actions_row_.apply(actions_spec);
-    actions_row_.items = {&set_switch_btn_, &new_folder_btn_, &add_stream_btn_,
-                          &import_btn_, &export_btn_};
+    actions_row_.items = {&set_switch_btn_, &new_folder_btn_, &rename_folder_btn_,
+                          &add_stream_btn_, &import_btn_, &export_btn_};
+    if (v.library.folders.size() > 1u) {
+      actions_row_.items.push_back(&delete_folder_btn_);
+    }
 
     const FavoriteFolder* selected = nullptr;
     for (const auto& f : v.library.folders) {
@@ -270,6 +330,8 @@ private:
   ActionPill set_switch_btn_;
   ActionPill new_folder_btn_;
   ActionPill add_stream_btn_;
+  ActionPill rename_folder_btn_;
+  ActionPill delete_folder_btn_;
   ActionPill import_btn_;
   ActionPill export_btn_;
   ActionsRow actions_row_;

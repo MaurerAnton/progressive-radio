@@ -25,11 +25,12 @@ jobs:
   windows:
     uses: ./.github/workflows/windows.yml
 
-  macos:
-    uses: ./.github/workflows/macos.yml
-
   ios:
     uses: ./.github/workflows/ios.yml
+
+  macos:
+    needs: [ios]
+    uses: ./.github/workflows/macos.yml
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')

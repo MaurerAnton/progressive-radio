@@ -1385,4 +1385,9 @@ void set_background_playback_active(bool playing,
   }
 }
 
+[[nodiscard]] bool set_clipboard_text(std::string_view text) noexcept {
+  const std::string copy(text);
+  return SDL_SetClipboardText(copy.c_str());
+}
+
 }  // namespace pradio::platform

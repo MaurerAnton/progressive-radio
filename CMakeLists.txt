@@ -21,7 +21,7 @@ if(NOT COMMAND cme_declare_port AND NOT CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
   set(CMAKE_PROJECT_TOP_LEVEL_INCLUDES ${CMAKE_CURRENT_LIST_DIR}/cmake/get_cme.cmake)
 endif()
 
-project(progressive-radio VERSION 0.8.0 LANGUAGES C CXX)
+project(progressive-radio VERSION 0.9.0 LANGUAGES C CXX)
 
 # What version this is, said as its number and the commit it was made of:
 # one number alone says nothing about which build a tester has, and every
@@ -302,7 +302,8 @@ add_library(pradio_core STATIC)
 target_sources(pradio_core PUBLIC FILE_SET CXX_MODULES BASE_DIRS src
   FILES src/core.cc src/json.cc src/config.cc src/theme_palette.cc
         src/theme.cc src/playlist.cc src/dsp.cc src/audio/dsp_fx.cc
-        src/fingerprint.cc src/version.cc)
+        src/scheduler.cc src/recordings.cc src/fingerprint.cc
+        src/version.cc)
 # The version string is compiled into this one file. A definition for every
 # target would put the commit id on every compiler command line, and then
 # each commit recompiles everything, the fetched libraries included.

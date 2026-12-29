@@ -59,6 +59,10 @@ EM_JS(void, pradio_web_play, (const char* url, const char* name), {
 });
 
 EM_JS(void, pradio_web_stop, (), {
+  if (window.__pradioChimeTimer) {
+    clearInterval(window.__pradioChimeTimer);
+    window.__pradioChimeTimer = null;
+  }
   if (window.__pradioAudio) {
     window.__pradioAudio.pause();
     window.__pradioAudio.removeAttribute("src");
@@ -67,6 +71,40 @@ EM_JS(void, pradio_web_stop, (), {
   if (Module.pradio_web_on_state) {
     Module.pradio_web_on_state(0, "Stopped");
   }
+});
+
+EM_JS(void, pradio_web_set_speed, (float speed), {
+  if (window.__pradioAudio) {
+    try { window.__pradioAudio.playbackRate = Math.max(0.5, Math.min(2.0, speed)); } catch (e) {}
+  }
+});
+
+EM_JS(void, pradio_web_play_alarm_chime, (), {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    if (!window.__pradioChimeCtx) window.__pradioChimeCtx = new AC();
+    const ctx = window.__pradioChimeCtx;
+    if (ctx.state === "suspended") ctx.resume().catch(() => {});
+    if (window.__pradioChimeTimer) clearInterval(window.__pradioChimeTimer);
+    const pulse = () => {
+      const now = ctx.currentTime;
+      for (const freq of [523.25, 659.25]) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.18, now + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now);
+        osc.stop(now + 0.5);
+      }
+    };
+    pulse();
+    window.__pradioChimeTimer = setInterval(pulse, 1500);
+  } catch (e) {}
 });
 
 EM_JS(void, pradio_web_set_volume, (float vol, int muted), {
@@ -320,6 +358,24 @@ class RadioEngine {
                             static_cast<float>(station_gain_db));
   }
 
+  void set_playback_speed(double speed) {
+    playback_speed_ = std::clamp(speed, 0.5, 2.0);
+    pradio_web_set_speed(static_cast<float>(playback_speed_));
+  }
+
+  [[nodiscard]] double playback_speed() const noexcept { return playback_speed_; }
+
+  void play_local_wav(std::string path, double speed = 1.0) {
+    set_playback_speed(speed);
+    set_state(PlaybackState::error, "Local WAV replay is available on desktop/mobile: " + path);
+  }
+
+  void play_alarm_chime(std::string label) {
+    pradio_web_play_alarm_chime();
+    set_state(PlaybackState::playing,
+              label.empty() ? "Alarm chime" : ("Alarm: " + label));
+  }
+
   std::size_t pull_output_pcm(std::span<float>) { return 0; }
 
   std::vector<float> capture_recent_mono_pcm(std::int32_t,
@@ -385,6 +441,7 @@ class RadioEngine {
   float duck_ratio_ = 0.22f;
   AudioFxConfig last_fx_cfg_{};
   double last_fx_station_gain_db_ = 0.0;
+  double playback_speed_ = 1.0;
 
   mutable std::mutex status_mu_;
   std::string status_detail_ = "Idle";

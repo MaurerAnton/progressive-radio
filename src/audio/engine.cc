@@ -15,6 +15,8 @@ import pradio.playlist;
 import pradio.stream;
 import pradio.audio.decoder;
 import pradio.audio.fx;
+import pradio.recordings;
+import pradio.scheduler;
 
 export namespace pradio::audio {
 
@@ -572,6 +574,75 @@ class RadioEngine {
     set_state(PlaybackState::connecting, "Connecting to " + station.name);
     worker_ = std::jthread([this, gen, station](std::stop_token stop) {
       worker_main(stop, gen, station);
+    });
+  }
+
+  void set_playback_speed(double speed) {
+    playback_speed_.store(std::clamp(speed, 0.5, 2.0), std::memory_order_release);
+  }
+
+  [[nodiscard]] double playback_speed() const noexcept {
+    return playback_speed_.load(std::memory_order_acquire);
+  }
+
+  void play_local_wav(std::string path, double speed = 1.0) {
+    stop_recording();
+    stop_worker();
+    set_playback_speed(speed);
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+      if (radio_stream_) {
+        SDL_ClearAudioStream(radio_stream_);
+      }
+#else
+      clear_output_ring_locked();
+      reset_converter_locked();
+#endif
+      fade_in_frames_remaining_ = kFadeInFrames;
+      last_src_rate_ = 0;
+      last_src_channels_ = 0;
+    }
+    clear_capture_pcm();
+    fx_processor_.reset();
+    if (!output_initialized_) {
+      init_output();
+    }
+    const std::uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const std::string fname = std::filesystem::path(path).filename().string();
+    active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
+    set_state(PlaybackState::buffering, "Opening recording " + fname);
+    worker_ = std::jthread([this, gen, p = std::move(path), fname](std::stop_token stop) {
+      local_wav_worker(stop, gen, p, fname);
+    });
+  }
+
+  void play_alarm_chime(std::string label) {
+    stop_recording();
+    stop_worker();
+    {
+      std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+      if (radio_stream_) {
+        SDL_ClearAudioStream(radio_stream_);
+      }
+#else
+      clear_output_ring_locked();
+      reset_converter_locked();
+#endif
+      fade_in_frames_remaining_ = kFadeInFrames;
+      last_src_rate_ = 0;
+      last_src_channels_ = 0;
+    }
+    if (!output_initialized_) {
+      init_output();
+    }
+    const std::uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    active_codec_.store(AudioCodec::unknown, std::memory_order_relaxed);
+    set_state(PlaybackState::playing,
+              label.empty() ? "Alarm chime (offline fallback)" : ("Alarm: " + label));
+    worker_ = std::jthread([this, gen](std::stop_token stop) {
+      alarm_chime_worker(stop, gen);
     });
   }
 
@@ -1701,7 +1772,72 @@ class RadioEngine {
   std::int32_t last_src_rate_ = 0;
   std::int32_t last_src_channels_ = 0;
 
+  void throttle_output_queue(std::stop_token stop, std::uint64_t gen) {
+    while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+      bool busy = false;
+      {
+        std::lock_guard<std::mutex> lock(audio_mu_);
+#if defined(PRADIO_HAVE_SDL_AUDIO)
+        if (radio_stream_) {
+          const int queued = SDL_GetAudioStreamQueued(radio_stream_);
+          busy = queued > static_cast<int>(kTargetSampleRate * kTargetChannels * sizeof(float) / 2);
+        }
+#else
+        busy = output_ring_count_ > static_cast<std::size_t>(kTargetSampleRate);
+#endif
+      }
+      if (!busy) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(12));
+    }
+  }
+
+  void local_wav_worker(std::stop_token stop, std::uint64_t gen,
+                        const std::string& path, const std::string& fname) {
+    recordings::WavReader reader;
+    if (!reader.open(std::filesystem::path(path), kTargetSampleRate)) {
+      if (generation_.load(std::memory_order_acquire) == gen) {
+        set_state(PlaybackState::error, "Cannot open WAV recording: " + fname);
+      }
+      return;
+    }
+    set_state(PlaybackState::playing, "Recording: " + fname);
+    std::vector<float> chunk;
+    while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen &&
+           !reader.eof()) {
+      const double spd = playback_speed_.load(std::memory_order_acquire);
+      const std::size_t frames = reader.read_resampled_stereo(chunk, 1024u, spd);
+      if (frames == 0u || chunk.empty()) break;
+      push_radio_pcm(chunk, kTargetSampleRate, kTargetChannels);
+      throttle_output_queue(stop, gen);
+    }
+    if (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+      // Allow remaining buffered audio to drain cleanly before reporting finished.
+      for (int i = 0; i < 40 && !stop.stop_requested() &&
+                      generation_.load(std::memory_order_acquire) == gen; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      if (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+        set_state(PlaybackState::stopped, "Finished recording: " + fname);
+      }
+    }
+  }
+
+  void alarm_chime_worker(std::stop_token stop, std::uint64_t gen) {
+    double phase_sec = 0.0;
+    while (!stop.stop_requested() && generation_.load(std::memory_order_acquire) == gen) {
+      std::vector<float> stereo =
+          scheduler::synthesize_alarm_chime_chunk(1024u, phase_sec, kTargetSampleRate);
+      emit_tap(stereo, kTargetSampleRate, kTargetChannels);
+      {
+        std::lock_guard<std::mutex> lock(audio_mu_);
+        pump_mixed_locked(&stereo, kTargetSampleRate, kTargetChannels);
+      }
+      throttle_output_queue(stop, gen);
+    }
+  }
+
   fx::AudioFxProcessor fx_processor_;
+  std::atomic<double> playback_speed_{1.0};
   WavRecorder recorder_;
 
   std::jthread worker_;

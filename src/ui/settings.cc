@@ -7,6 +7,8 @@ import skiff.scene;
 import skiff.nodes.flow;
 import pradio.core;
 import pradio.audio.fx;
+import pradio.scheduler;
+import pradio.recordings;
 import pradio.theme;
 import pradio.theme.palette;
 import pradio.app.requests;
@@ -45,7 +47,7 @@ public:
     row_spec.autoSize = skiff::scene::axes::kY;
     section_row_.apply(row_spec);
 
-    constexpr std::array<std::string_view, 8> kSections = {
+    constexpr std::array<std::string_view, 10> kSections = {
         "Audio",
         "Uniqueness",
         "LLM & Local AI",
@@ -53,6 +55,8 @@ public:
         "Announcer",
         "Appearance",
         "Translation",
+        "Alarms & Schedules",
+        "Recordings",
         "Data & About",
     };
     for (std::int32_t i = 0; i < static_cast<std::int32_t>(kSections.size()); ++i) {
@@ -732,7 +736,132 @@ private:
                     v.translation_in_flight);
         break;
       }
+      case 7: {  // Alarms & Schedules
+        const std::string cur_sid =
+            v.current_station
+                ? v.current_station->id
+                : (!v.library.saved_stations.empty() ? v.library.saved_stations.front().id
+                                                     : std::string{});
+        const std::string cur_sname =
+            v.current_station
+                ? v.current_station->name
+                : (!v.library.saved_stations.empty() ? v.library.saved_stations.front().name
+                                                     : std::string("Default Station"));
+        begin_group(std::format("New Alarm: {} ({}) -> {}",
+                                scheduler::format_time_hm(v.alarm_draft_hour, v.alarm_draft_minute),
+                                scheduler::format_weekdays(v.alarm_draft_weekdays),
+                                cur_sname));
+        add_option(app::req::AdjustAlarmDraft{.delta_hour = -1}, "-1h", false);
+        add_option(app::req::AdjustAlarmDraft{.delta_hour = 1}, "+1h", false);
+        add_option(app::req::AdjustAlarmDraft{.delta_minute = -5}, "-5m", false);
+        add_option(app::req::AdjustAlarmDraft{.delta_minute = 5}, "+5m", false);
+        add_option(app::req::AdjustAlarmDraft{.weekdays_mask = 0u}, "Once",
+                   v.alarm_draft_weekdays == 0u);
+        add_option(app::req::AdjustAlarmDraft{.weekdays_mask = scheduler::kWeekdaysWork}, "Weekdays",
+                   v.alarm_draft_weekdays == scheduler::kWeekdaysWork);
+        add_option(app::req::AdjustAlarmDraft{.weekdays_mask = scheduler::kWeekdaysWeekend}, "Weekends",
+                   v.alarm_draft_weekdays == scheduler::kWeekdaysWeekend);
+        add_option(app::req::AdjustAlarmDraft{.weekdays_mask = scheduler::kWeekdaysDaily}, "Daily",
+                   v.alarm_draft_weekdays == scheduler::kWeekdaysDaily);
+        {
+          AlarmItem item;
+          item.enabled = true;
+          item.label = cur_sname;
+          item.station_id = cur_sid;
+          item.hour = v.alarm_draft_hour;
+          item.minute = v.alarm_draft_minute;
+          item.weekdays_mask = v.alarm_draft_weekdays;
+          item.fade_in_sec = 20;
+          item.snooze_minutes = 5;
+          add_primary(app::req::AddAlarm{std::move(item)}, "+ Add Alarm", true);
+        }
+        for (const AlarmItem& a : v.library.alarms) {
+          begin_group(std::format("Alarm {} ({}) — {} [{}]",
+                                  scheduler::format_time_hm(a.hour, a.minute),
+                                  scheduler::format_weekdays(a.weekdays_mask),
+                                  a.label.empty() ? std::string("Radio Alarm") : a.label,
+                                  a.enabled ? "On" : "Off"));
+          add_option(app::req::ToggleAlarm{.alarm_id = a.id, .enabled = !a.enabled},
+                     a.enabled ? "Disable" : "Enable",
+                     a.enabled);
+          add_option(app::req::DeleteAlarm{.alarm_id = a.id}, "Delete", false);
+        }
+
+        begin_group(std::format("Schedule Recording: {} ({}, {}) -> {}",
+                                scheduler::format_time_hm(v.sched_draft_hour, v.sched_draft_minute),
+                                recordings::format_duration(v.sched_draft_duration_sec),
+                                scheduler::format_weekdays(v.sched_draft_weekdays),
+                                cur_sname));
+        add_option(app::req::AdjustSchedRecDraft{.delta_hour = -1}, "-1h", false);
+        add_option(app::req::AdjustSchedRecDraft{.delta_hour = 1}, "+1h", false);
+        add_option(app::req::AdjustSchedRecDraft{.delta_minute = -5}, "-5m", false);
+        add_option(app::req::AdjustSchedRecDraft{.delta_minute = 5}, "+5m", false);
+        add_option(app::req::AdjustSchedRecDraft{.duration_sec = 300}, "5m",
+                   v.sched_draft_duration_sec == 300);
+        add_option(app::req::AdjustSchedRecDraft{.duration_sec = 900}, "15m",
+                   v.sched_draft_duration_sec == 900);
+        add_option(app::req::AdjustSchedRecDraft{.duration_sec = 1800}, "30m",
+                   v.sched_draft_duration_sec == 1800);
+        add_option(app::req::AdjustSchedRecDraft{.duration_sec = 3600}, "60m",
+                   v.sched_draft_duration_sec == 3600);
+        add_option(app::req::AdjustSchedRecDraft{.weekdays_mask = 0u}, "Once",
+                   v.sched_draft_weekdays == 0u);
+        add_option(app::req::AdjustSchedRecDraft{.weekdays_mask = scheduler::kWeekdaysDaily}, "Daily",
+                   v.sched_draft_weekdays == scheduler::kWeekdaysDaily);
+        {
+          ScheduledRecordingItem rec;
+          rec.enabled = true;
+          rec.label = cur_sname;
+          rec.station_id = cur_sid;
+          rec.hour = v.sched_draft_hour;
+          rec.minute = v.sched_draft_minute;
+          rec.duration_sec = v.sched_draft_duration_sec;
+          rec.weekdays_mask = v.sched_draft_weekdays;
+          add_primary(app::req::AddScheduledRecording{std::move(rec)}, "+ Schedule Recording", false);
+        }
+        for (const ScheduledRecordingItem& r : v.library.scheduled_recordings) {
+          begin_group(std::format("Rec {} ({}, {}) — {} [{}]",
+                                  scheduler::format_time_hm(r.hour, r.minute),
+                                  recordings::format_duration(r.duration_sec),
+                                  scheduler::format_weekdays(r.weekdays_mask),
+                                  r.label.empty() ? std::string("Scheduled Rec") : r.label,
+                                  r.enabled ? "On" : "Off"));
+          add_option(app::req::ToggleScheduledRecording{.id = r.id, .enabled = !r.enabled},
+                     r.enabled ? "Disable" : "Enable",
+                     r.enabled);
+          add_option(app::req::DeleteScheduledRecording{.id = r.id}, "Delete", false);
+        }
+        break;
+      }
+      case 8: {  // Recordings Manager
+        begin_group(std::format("Playback Speed ({:.2g}x)", v.recording_playback_speed));
+        constexpr std::array<double, 6> kSpeeds = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
+        for (const double sp : kSpeeds) {
+          add_option(app::req::SetPlaybackSpeed{.speed = sp},
+                     std::format("{:.2g}x", sp),
+                     std::fabs(v.recording_playback_speed - sp) < 0.05);
+        }
+        add_primary(app::req::RefreshRecordings{}, "Refresh Recordings List", false);
+        for (const RecordingInfo& rec : v.recordings) {
+          const bool playing_this = (v.playing_recording_path == rec.path &&
+                                     v.playback_state == PlaybackState::playing);
+          begin_group(std::format("{}  |  {}  |  {}",
+                                  rec.filename,
+                                  recordings::format_duration(rec.duration_sec),
+                                  recordings::format_file_size(rec.size_bytes)));
+          add_option(playing_this
+                         ? app::Request{app::req::StopPlayback{}}
+                         : app::Request{app::req::PlayRecording{
+                               .path = rec.path, .speed = v.recording_playback_speed}},
+                     playing_this ? "Stop" : "Play",
+                     playing_this);
+          add_option(app::req::DeleteRecording{.path = rec.path}, "Delete", false);
+        }
+        break;
+      }
       default: {  // Data & About
+        add_primary(app::req::ExportBackupDialog{}, "Export Full Backup (.json)", true);
+        add_primary(app::req::ImportBackupDialog{}, "Import Full Backup (.json)", false);
         add_primary(app::req::ImportPlaylistDialog{}, "Import M3U / PLS", false);
         add_primary(app::req::ExportPlaylistDialog{}, "Export Active Folder M3U", false);
         add_primary(app::req::SaveFingerprintVault{}, "Save Fingerprint Vault", false);
@@ -808,8 +937,16 @@ private:
                            v.settings.translation.stt_base_url.empty()
                                ? std::string("(uses LLM URL)")
                                : v.settings.translation.stt_base_url);
+      case 7:
+        return std::format("Alarms: {} configured | Scheduled Recordings: {} configured",
+                           v.library.alarms.size(),
+                           v.library.scheduled_recordings.size());
+      case 8:
+        return std::format("Recordings: {} saved WAV file(s) | Replay speed: {:.2g}x",
+                           v.recordings.size(),
+                           v.recording_playback_speed);
       default:
-        return "Playlists (M3U/M3U8/PLS), persistent fingerprint vault, and application license details.";
+        return "Full JSON backup/restore, playlists (M3U/PLS), fingerprint vault, and license details.";
     }
   }
 

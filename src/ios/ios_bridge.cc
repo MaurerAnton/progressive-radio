@@ -17,6 +17,8 @@ import knot;
 import pradio.core;
 import pradio.config;
 import pradio.json;
+import pradio.scheduler;
+import pradio.recordings;
 import pradio.directory;
 import pradio.dsp;
 import pradio.fingerprint;
@@ -242,6 +244,7 @@ class IosBridge {
       current_station_ = library_.saved_stations.front();
     }
     apply_engine_fx();
+    recordings_ = recordings::list_recordings(recordings::recordings_dir());
 
     if (settings_.audio.sleep_timer_minutes > 0) {
       const std::int64_t now_ms = now_epoch_ms();
@@ -322,6 +325,7 @@ class IosBridge {
     poll_ios_translation_results();
     poll_async_workers(now_ms);
     tick_sleep_timer(now_ms);
+    tick_alarms_and_schedules(now_ms);
     tick_uniqueness_scheduler(now_ms);
     tick_toast(now_ms);
     if (settings_save_due_ms_ > 0 && now_ms >= settings_save_due_ms_) {
@@ -379,6 +383,10 @@ class IosBridge {
     root.emplace("recording_elapsed_sec", knot::value(engine_.recording_elapsed_sec()));
     root.emplace("recording_status", knot::value(recording_status_));
     root.emplace("recording_path", knot::value(recording_path_));
+    root.emplace("playing_recording_path", knot::value(playing_recording_path_));
+    root.emplace("recording_playback_speed", knot::value(recording_playback_speed_));
+    root.emplace("alarm_ringing", knot::value(alarm_ringing_));
+    root.emplace("active_alarm_label", knot::value(active_alarm_label_));
     root.emplace("translated_station_name", knot::value(translated_station_name_));
     root.emplace("translated_track_title", knot::value(translated_track_title_));
     root.emplace("metadata_translation_status", knot::value(metadata_translation_status_));
@@ -574,6 +582,58 @@ class IosBridge {
     root.emplace("saved_stations", knot::value(std::move(saved_arr)));
 
     root.emplace("selected_folder_id", knot::value(selected_folder_id_));
+    {
+      knot::value::array alarms_arr;
+      alarms_arr.reserve(library_.alarms.size());
+      for (const AlarmItem& a : library_.alarms) {
+        knot::value::object obj;
+        obj.emplace("id", knot::value(a.id));
+        obj.emplace("enabled", knot::value(a.enabled));
+        obj.emplace("label", knot::value(a.label));
+        obj.emplace("station_id", knot::value(a.station_id));
+        obj.emplace("hour", knot::value(a.hour));
+        obj.emplace("minute", knot::value(a.minute));
+        obj.emplace("weekdays_mask", knot::value(static_cast<std::int64_t>(a.weekdays_mask)));
+        obj.emplace("fade_in_sec", knot::value(a.fade_in_sec));
+        obj.emplace("snooze_minutes", knot::value(a.snooze_minutes));
+        alarms_arr.push_back(knot::value(std::move(obj)));
+      }
+      root.emplace("alarms", knot::value(std::move(alarms_arr)));
+    }
+    {
+      knot::value::array sched_arr;
+      sched_arr.reserve(library_.scheduled_recordings.size());
+      for (const ScheduledRecordingItem& r : library_.scheduled_recordings) {
+        knot::value::object obj;
+        obj.emplace("id", knot::value(r.id));
+        obj.emplace("enabled", knot::value(r.enabled));
+        obj.emplace("label", knot::value(r.label));
+        obj.emplace("station_id", knot::value(r.station_id));
+        obj.emplace("hour", knot::value(r.hour));
+        obj.emplace("minute", knot::value(r.minute));
+        obj.emplace("duration_sec", knot::value(r.duration_sec));
+        obj.emplace("weekdays_mask", knot::value(static_cast<std::int64_t>(r.weekdays_mask)));
+        sched_arr.push_back(knot::value(std::move(obj)));
+      }
+      root.emplace("scheduled_recordings", knot::value(std::move(sched_arr)));
+    }
+    {
+      knot::value::array recs_arr;
+      recs_arr.reserve(recordings_.size());
+      for (const RecordingInfo& rec : recordings_) {
+        knot::value::object obj;
+        obj.emplace("id", knot::value(rec.id));
+        obj.emplace("filename", knot::value(rec.filename));
+        obj.emplace("path", knot::value(rec.path));
+        obj.emplace("size_bytes", knot::value(rec.size_bytes));
+        obj.emplace("duration_sec", knot::value(rec.duration_sec));
+        obj.emplace("sample_rate", knot::value(rec.sample_rate));
+        obj.emplace("channels", knot::value(rec.channels));
+        obj.emplace("modified_epoch_ms", knot::value(rec.modified_epoch_ms));
+        recs_arr.push_back(knot::value(std::move(obj)));
+      }
+      root.emplace("recordings", knot::value(std::move(recs_arr)));
+    }
     root.emplace("toast_message", knot::value(toast_message_));
     root.emplace("settings", settings_to_knot(settings_));
 
@@ -783,6 +843,7 @@ class IosBridge {
     if (was_active && !final_path.empty()) {
       recording_path_ = final_path;
       recording_status_ = "Saved recording: " + std::filesystem::path(final_path).filename().string();
+      recordings_ = recordings::list_recordings(recordings::recordings_dir());
       if (notify) {
         show_toast(recording_status_, 4500);
       }
@@ -1352,6 +1413,7 @@ class IosBridge {
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
     apply_engine_fx();
+    recordings_ = recordings::list_recordings(recordings::recordings_dir());
     engine_.set_muted(settings_.audio.muted);
     last_auto_id_key_.clear();
     last_auto_id_attempt_ms_ = 0;
@@ -1386,6 +1448,7 @@ class IosBridge {
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
     apply_engine_fx();
+    recordings_ = recordings::list_recordings(recordings::recordings_dir());
     engine_.set_muted(settings_.audio.muted);
     vault_.set_max_blocks(static_cast<std::size_t>(
         std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
@@ -1403,6 +1466,302 @@ class IosBridge {
       (void)vault_.save_binary(vault_path());
     }
     show_toast("Cleared fingerprint vault");
+  }
+
+  void rename_folder(const char* folder_id, const char* new_name) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string fid = safe_cstr(folder_id);
+    const std::string clean = trim(safe_cstr(new_name));
+    if (clean.empty()) {
+      show_toast("Enter a folder name first");
+      return;
+    }
+    for (auto& f : library_.folders) {
+      if (f.id == fid) {
+        f.name = clean;
+        break;
+      }
+    }
+    (void)config::save_library(library_);
+    show_toast("Renamed folder to " + clean);
+  }
+
+  void delete_folder(const char* folder_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    if (library_.folders.size() <= 1u) {
+      show_toast("Keep at least one folder");
+      return;
+    }
+    const std::string fid = safe_cstr(folder_id);
+    std::erase_if(library_.folders, [&](const FavoriteFolder& f) { return f.id == fid; });
+    selected_folder_id_ = library_.folders.front().id;
+    if (settings_.uniqueness.active_folder_id == fid) {
+      settings_.uniqueness.active_folder_id = selected_folder_id_;
+      (void)config::save_settings(settings_);
+    }
+    (void)config::save_library(library_);
+    show_toast("Deleted folder");
+  }
+
+  void edit_station(const char* station_id, const char* name, const char* stream_url) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string sid = safe_cstr(station_id);
+    const std::string clean_name = trim(safe_cstr(name));
+    const std::string clean_url = trim(safe_cstr(stream_url));
+    if (clean_url.empty()) {
+      show_toast("Stream URL cannot be empty");
+      return;
+    }
+    for (auto& st : library_.saved_stations) {
+      if (st.id == sid) {
+        st.name = clean_name.empty() ? clean_url : clean_name;
+        st.stream_url = clean_url;
+        if (current_station_ && current_station_->id == st.id) {
+          current_station_ = st;
+        }
+        break;
+      }
+    }
+    (void)config::save_library(library_);
+    show_toast("Updated station");
+  }
+
+  void move_station_in_folder(const char* folder_id, const char* station_id, int delta) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_ || delta == 0) return;
+    const std::string fid = safe_cstr(folder_id);
+    const std::string sid = safe_cstr(station_id);
+    for (auto& f : library_.folders) {
+      if (f.id != fid) continue;
+      auto it = std::ranges::find(f.station_ids, sid);
+      if (it == f.station_ids.end()) break;
+      const std::ptrdiff_t idx = std::distance(f.station_ids.begin(), it);
+      const std::ptrdiff_t next = idx + delta;
+      if (next >= 0 && next < static_cast<std::ptrdiff_t>(f.station_ids.size())) {
+        std::swap(f.station_ids[static_cast<std::size_t>(idx)],
+                  f.station_ids[static_cast<std::size_t>(next)]);
+        (void)config::save_library(library_);
+      }
+      break;
+    }
+  }
+
+  void add_alarm(const char* label, const char* station_id, int hour, int minute,
+                 unsigned int weekdays_mask, int fade_in_sec, int snooze_minutes) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    AlarmItem a;
+    a.enabled = true;
+    a.label = trim(safe_cstr(label));
+    a.station_id = trim(safe_cstr(station_id));
+    if (a.station_id.empty()) {
+      if (current_station_) a.station_id = current_station_->id;
+      else if (!library_.saved_stations.empty()) a.station_id = library_.saved_stations.front().id;
+    }
+    if (a.label.empty()) {
+      if (const auto* st = find_station(a.station_id)) a.label = st->name;
+      else a.label = "Radio Alarm";
+    }
+    a.hour = std::clamp(hour, 0, 23);
+    a.minute = std::clamp(minute, 0, 59);
+    a.weekdays_mask = static_cast<std::uint32_t>(weekdays_mask) & 0x7Fu;
+    a.fade_in_sec = std::clamp(fade_in_sec, 0, 300);
+    a.snooze_minutes = std::clamp(snooze_minutes, 1, 60);
+    a.id = make_station_id(std::format("alarm:{}:{}:{}:{}",
+                                       now_epoch_ms(), a.hour, a.minute, library_.alarms.size()));
+    library_.alarms.push_back(a);
+    (void)config::save_library(library_);
+    show_toast(std::format("Alarm set for {} ({})",
+                           scheduler::format_time_hm(a.hour, a.minute),
+                           scheduler::format_weekdays(a.weekdays_mask)));
+  }
+
+  void toggle_alarm(const char* alarm_id, bool enabled) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string aid = safe_cstr(alarm_id);
+    for (auto& a : library_.alarms) {
+      if (a.id == aid) {
+        a.enabled = enabled;
+        if (enabled) a.last_fired_date.clear();
+        break;
+      }
+    }
+    (void)config::save_library(library_);
+  }
+
+  void delete_alarm(const char* alarm_id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string aid = safe_cstr(alarm_id);
+    std::erase_if(library_.alarms, [&](const AlarmItem& a) { return a.id == aid; });
+    (void)config::save_library(library_);
+    show_toast("Deleted alarm");
+  }
+
+  void snooze_alarm() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_ || !alarm_ringing_) return;
+    const std::int32_t mins = std::clamp<std::int32_t>(active_alarm_snooze_min_, 1, 30);
+    alarm_snooze_until_ms_ = now_epoch_ms() + static_cast<std::int64_t>(mins) * 60000LL;
+    alarm_ringing_ = false;
+    active_alarm_chime_started_ = false;
+    engine_.stop();
+    playback_state_ = PlaybackState::stopped;
+    playback_detail_ = std::format("Alarm snoozed ({}m)", mins);
+    apply_engine_volume();
+    show_toast(std::format("Alarm snoozed for {} min", mins));
+  }
+
+  void dismiss_alarm() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    dismiss_active_alarm_locked(true);
+    show_toast("Alarm dismissed");
+  }
+
+  void add_scheduled_recording(const char* label, const char* station_id, int hour, int minute,
+                               int duration_sec, unsigned int weekdays_mask) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    ScheduledRecordingItem r;
+    r.enabled = true;
+    r.label = trim(safe_cstr(label));
+    r.station_id = trim(safe_cstr(station_id));
+    if (r.station_id.empty()) {
+      if (current_station_) r.station_id = current_station_->id;
+      else if (!library_.saved_stations.empty()) r.station_id = library_.saved_stations.front().id;
+    }
+    if (r.label.empty()) {
+      if (const auto* st = find_station(r.station_id)) r.label = st->name;
+      else r.label = "Scheduled Recording";
+    }
+    r.hour = std::clamp(hour, 0, 23);
+    r.minute = std::clamp(minute, 0, 59);
+    r.duration_sec = std::clamp(duration_sec, 60, 86400);
+    r.weekdays_mask = static_cast<std::uint32_t>(weekdays_mask) & 0x7Fu;
+    r.id = make_station_id(std::format("schedrec:{}:{}:{}:{}",
+                                       now_epoch_ms(), r.hour, r.minute,
+                                       library_.scheduled_recordings.size()));
+    library_.scheduled_recordings.push_back(r);
+    (void)config::save_library(library_);
+    show_toast(std::format("Scheduled recording at {} ({})",
+                           scheduler::format_time_hm(r.hour, r.minute),
+                           recordings::format_duration(r.duration_sec)));
+  }
+
+  void toggle_scheduled_recording(const char* id, bool enabled) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string rid = safe_cstr(id);
+    for (auto& r : library_.scheduled_recordings) {
+      if (r.id == rid) {
+        r.enabled = enabled;
+        if (enabled) r.last_fired_date.clear();
+        break;
+      }
+    }
+    (void)config::save_library(library_);
+  }
+
+  void delete_scheduled_recording(const char* id) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string rid = safe_cstr(id);
+    std::erase_if(library_.scheduled_recordings,
+                  [&](const ScheduledRecordingItem& r) { return r.id == rid; });
+    (void)config::save_library(library_);
+    show_toast("Deleted scheduled recording");
+  }
+
+  void refresh_recordings() {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    recordings_ = recordings::list_recordings(recordings::recordings_dir());
+  }
+
+  void play_recording(const char* path, double speed) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string p = safe_cstr(path);
+    if (p.empty()) return;
+    recording_playback_speed_ = std::clamp(speed, 0.5, 2.0);
+    playing_recording_path_ = p;
+    apply_engine_volume();
+    apply_engine_fx();
+    engine_.play_local_wav(p, recording_playback_speed_);
+    playback_state_ = PlaybackState::playing;
+    playback_detail_ = "Recording: " + std::filesystem::path(p).filename().string();
+    show_toast("Playing " + std::filesystem::path(p).filename().string());
+  }
+
+  void set_playback_speed(double speed) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    recording_playback_speed_ = std::clamp(speed, 0.5, 2.0);
+    engine_.set_playback_speed(recording_playback_speed_);
+  }
+
+  void delete_recording(const char* path) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_) return;
+    const std::string p = safe_cstr(path);
+    if (playing_recording_path_ == p) {
+      stop_locked();
+    }
+    if (const auto res = recordings::delete_recording(std::filesystem::path(p)); res) {
+      recordings_ = recordings::list_recordings(recordings::recordings_dir());
+      show_toast("Deleted recording");
+    } else {
+      show_toast("Delete failed: " + res.error());
+    }
+  }
+
+  std::string export_backup_json() {
+    std::scoped_lock lock(mu_);
+    return json::serialize_backup(settings_, library_);
+  }
+
+  int import_backup_json(const char* backup_json) {
+    std::scoped_lock lock(mu_);
+    if (!initialized_ || backup_json == nullptr) return 0;
+    auto parsed = json::parse_backup(backup_json);
+    if (!parsed) {
+      show_toast("Backup import failed: " + parsed.error(), 5000);
+      return 0;
+    }
+    settings_ = std::move(parsed->settings);
+    library_ = std::move(parsed->library);
+    if (library_.folders.empty()) {
+      library_.folders.push_back(FavoriteFolder{.id = "default", .name = "Favorites"});
+    }
+    selected_folder_id_ = library_.folders.front().id;
+    if (!settings_.last_station_id.empty()) {
+      if (const auto* st = find_station(settings_.last_station_id)) {
+        current_station_ = *st;
+      }
+    } else if (!library_.saved_stations.empty()) {
+      current_station_ = library_.saved_stations.front();
+    }
+    engine_.set_buffer_ms(settings_.audio.buffer_ms);
+    engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
+    apply_engine_volume();
+    apply_engine_fx();
+    engine_.set_muted(settings_.audio.muted);
+    vault_.set_max_blocks(static_cast<std::size_t>(
+        std::max<std::int32_t>(100, settings_.uniqueness.max_fingerprint_blocks)));
+    restart_prober();
+    (void)config::save_settings(settings_);
+    (void)config::save_library(library_);
+    show_toast(std::format("Restored backup ({} stations, {} folders, {} alarms)",
+                           library_.saved_stations.size(),
+                           library_.folders.size(),
+                           library_.alarms.size()),
+               4500);
+    return 1;
   }
 
  private:
@@ -2010,6 +2369,7 @@ class IosBridge {
 
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {
     finalize_last_history(now_ms);
+    playing_recording_path_.clear();
     remember_history_entry(st.id, st.name, st.name, acoustic_.novelty_score, !manual, now_ms);
     current_station_ = st;
     current_track_ = TrackMeta{.station_name = st.name, .updated_epoch_ms = now_ms};
@@ -2037,6 +2397,7 @@ class IosBridge {
     engine_.set_auto_reconnect(settings_.audio.auto_reconnect);
     apply_engine_volume();
     apply_engine_fx();
+    recordings_ = recordings::list_recordings(recordings::recordings_dir());
     engine_.play(st);
     playback_state_ = PlaybackState::connecting;
     playback_detail_ = "Connecting to " + st.name;
@@ -2059,6 +2420,8 @@ class IosBridge {
 
   void stop_locked() {
     finish_recording_locked(true);
+    playing_recording_path_.clear();
+    dismiss_active_alarm_locked(false);
     cancel_ios_translations_locked();
     translation_status_ = "Stopped";
     engine_.stop();
@@ -2384,6 +2747,116 @@ class IosBridge {
       } else {
         audio_id_status_ = "No matching song found — waiting for next track";
         if (!automatic) show_toast("No matching song found");
+      }
+    }
+  }
+
+  void trigger_alarm_now_locked(const AlarmItem& alarm, std::int64_t now_ms) {
+    alarm_snooze_until_ms_ = 0;
+    alarm_ringing_ = true;
+    active_alarm_label_ = alarm.label.empty() ? std::string("Radio Alarm") : alarm.label;
+    active_alarm_station_id_ = alarm.station_id;
+    active_alarm_triggered_ms_ = now_ms;
+    active_alarm_fade_sec_ = std::clamp<std::int32_t>(alarm.fade_in_sec, 0, 300);
+    active_alarm_snooze_min_ = std::clamp<std::int32_t>(alarm.snooze_minutes, 1, 60);
+    active_alarm_chime_started_ = false;
+    settings_.audio.muted = false;
+    engine_.set_muted(false);
+    const Station* st = find_station(alarm.station_id);
+    if (st == nullptr && current_station_) st = &(*current_station_);
+    if (st == nullptr && !library_.saved_stations.empty()) st = &library_.saved_stations.front();
+    if (st != nullptr) {
+      const Station copy = *st;
+      start_station(copy, true, now_ms);
+    } else {
+      active_alarm_chime_started_ = true;
+      engine_.play_alarm_chime(active_alarm_label_);
+      playback_state_ = PlaybackState::playing;
+      playback_detail_ = "Alarm: " + active_alarm_label_;
+    }
+    if (active_alarm_fade_sec_ > 0) {
+      engine_.set_volume(static_cast<float>(settings_.audio.volume * 0.05));
+    }
+    show_toast("Alarm ringing: " + active_alarm_label_, 5000);
+  }
+
+  void dismiss_active_alarm_locked(bool stop_audio) {
+    const bool was = alarm_ringing_ || alarm_snooze_until_ms_ > 0;
+    alarm_ringing_ = false;
+    active_alarm_label_.clear();
+    alarm_snooze_until_ms_ = 0;
+    active_alarm_chime_started_ = false;
+    if (was) {
+      apply_engine_volume();
+      if (stop_audio) {
+        engine_.stop();
+        playback_state_ = PlaybackState::stopped;
+        playback_detail_ = "Stopped";
+      }
+    }
+  }
+
+  void tick_alarms_and_schedules(std::int64_t now_ms) {
+    if (alarm_snooze_until_ms_ > 0 && now_ms >= alarm_snooze_until_ms_) {
+      AlarmItem snoozed;
+      snoozed.label = active_alarm_label_.empty() ? "Snoozed Alarm" : active_alarm_label_;
+      snoozed.station_id = active_alarm_station_id_;
+      snoozed.fade_in_sec = active_alarm_fade_sec_;
+      snoozed.snooze_minutes = active_alarm_snooze_min_;
+      trigger_alarm_now_locked(snoozed, now_ms);
+    }
+    if (alarm_ringing_) {
+      const std::int64_t elapsed = std::max<std::int64_t>(0, now_ms - active_alarm_triggered_ms_);
+      if (active_alarm_fade_sec_ > 0) {
+        const double factor = scheduler::alarm_fade_factor(elapsed, active_alarm_fade_sec_);
+        engine_.set_volume(static_cast<float>(settings_.audio.volume * factor));
+      }
+      if (!active_alarm_chime_started_ && elapsed >= 10000 &&
+          engine_.state() != PlaybackState::playing) {
+        active_alarm_chime_started_ = true;
+        engine_.play_alarm_chime(active_alarm_label_);
+        playback_state_ = PlaybackState::playing;
+        playback_detail_ = "Alarm chime (offline fallback)";
+        show_toast("Stream offline — playing fallback alarm chime", 5000);
+      }
+    }
+    if (now_ms - last_schedule_poll_ms_ < 2000) return;
+    last_schedule_poll_ms_ = now_ms;
+    if (library_.alarms.empty() && library_.scheduled_recordings.empty()) return;
+    const auto clock = scheduler::current_local_clock();
+    const auto ev = scheduler::evaluate_schedules(
+        library_.alarms, library_.scheduled_recordings, clock);
+    if (ev.state_modified) {
+      (void)config::save_library(library_);
+    }
+    if (!ev.fired_alarms.empty()) {
+      trigger_alarm_now_locked(ev.fired_alarms.front(), now_ms);
+    }
+    if (!ev.fired_recordings.empty()) {
+      const auto& rec = ev.fired_recordings.front();
+      const Station* st = find_station(rec.station_id);
+      if (st == nullptr && current_station_) st = &(*current_station_);
+      if (st == nullptr && !library_.saved_stations.empty()) st = &library_.saved_stations.front();
+      if (st != nullptr) {
+        const Station copy = *st;
+        if (!current_station_ || current_station_->id != copy.id ||
+            engine_.state() != PlaybackState::playing) {
+          start_station(copy, true, now_ms);
+        }
+        const auto dir = recordings::recordings_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string fname = std::format("radio-{}.wav", now_ms);
+        const std::string path = (dir / fname).string();
+        if (engine_.start_recording(path, rec.duration_sec)) {
+          recording_active_ = true;
+          recording_limit_sec_ = rec.duration_sec;
+          recording_last_elapsed_sec_ = 0;
+          recording_path_ = path;
+          recording_status_ = std::format("Recording {} (limit {})",
+                                          fname, format_clock(rec.duration_sec));
+          show_toast("Scheduled recording started: " + copy.name, 4500);
+        }
       }
     }
   }
@@ -2780,6 +3253,18 @@ class IosBridge {
   std::int32_t recording_last_elapsed_sec_ = -1;
   std::string recording_status_;
   std::string recording_path_;
+  std::string playing_recording_path_;
+  double recording_playback_speed_ = 1.0;
+  std::vector<RecordingInfo> recordings_;
+  bool alarm_ringing_ = false;
+  std::string active_alarm_label_;
+  std::string active_alarm_station_id_;
+  std::int64_t active_alarm_triggered_ms_ = 0;
+  std::int32_t active_alarm_fade_sec_ = 20;
+  std::int32_t active_alarm_snooze_min_ = 5;
+  std::int64_t alarm_snooze_until_ms_ = 0;
+  bool active_alarm_chime_started_ = false;
+  std::int64_t last_schedule_poll_ms_ = 0;
   std::string last_metadata_translation_key_;
   std::int64_t last_stream_capture_ms_ = 0;
   std::uint64_t metadata_translation_generation_ = 0;
@@ -2986,6 +3471,80 @@ void pradio_ios_reset_settings(void) {
 
 void pradio_ios_clear_vault(void) {
   bridge().clear_vault();
+}
+
+void pradio_ios_rename_folder(const char* folder_id, const char* new_name) {
+  bridge().rename_folder(folder_id, new_name);
+}
+
+void pradio_ios_delete_folder(const char* folder_id) {
+  bridge().delete_folder(folder_id);
+}
+
+void pradio_ios_edit_station(const char* station_id, const char* name, const char* stream_url) {
+  bridge().edit_station(station_id, name, stream_url);
+}
+
+void pradio_ios_move_station_in_folder(const char* folder_id, const char* station_id, int delta) {
+  bridge().move_station_in_folder(folder_id, station_id, delta);
+}
+
+void pradio_ios_add_alarm(const char* label, const char* station_id, int hour, int minute,
+                          unsigned int weekdays_mask, int fade_in_sec, int snooze_minutes) {
+  bridge().add_alarm(label, station_id, hour, minute, weekdays_mask, fade_in_sec, snooze_minutes);
+}
+
+void pradio_ios_toggle_alarm(const char* alarm_id, int enabled) {
+  bridge().toggle_alarm(alarm_id, enabled != 0);
+}
+
+void pradio_ios_delete_alarm(const char* alarm_id) {
+  bridge().delete_alarm(alarm_id);
+}
+
+void pradio_ios_snooze_alarm(void) {
+  bridge().snooze_alarm();
+}
+
+void pradio_ios_dismiss_alarm(void) {
+  bridge().dismiss_alarm();
+}
+
+void pradio_ios_add_scheduled_recording(const char* label, const char* station_id, int hour,
+                                        int minute, int duration_sec, unsigned int weekdays_mask) {
+  bridge().add_scheduled_recording(label, station_id, hour, minute, duration_sec, weekdays_mask);
+}
+
+void pradio_ios_toggle_scheduled_recording(const char* id, int enabled) {
+  bridge().toggle_scheduled_recording(id, enabled != 0);
+}
+
+void pradio_ios_delete_scheduled_recording(const char* id) {
+  bridge().delete_scheduled_recording(id);
+}
+
+void pradio_ios_refresh_recordings(void) {
+  bridge().refresh_recordings();
+}
+
+void pradio_ios_play_recording(const char* path, double speed) {
+  bridge().play_recording(path, speed);
+}
+
+void pradio_ios_set_playback_speed(double speed) {
+  bridge().set_playback_speed(speed);
+}
+
+void pradio_ios_delete_recording(const char* path) {
+  bridge().delete_recording(path);
+}
+
+char* pradio_ios_export_backup_json(void) {
+  return dup_c_string(bridge().export_backup_json());
+}
+
+int pradio_ios_import_backup_json(const char* backup_json) {
+  return bridge().import_backup_json(backup_json);
 }
 
 }  // extern "C"

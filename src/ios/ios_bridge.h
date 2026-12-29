@@ -73,9 +73,33 @@ void pradio_ios_set_sleep_timer_minutes(int minutes);
 void pradio_ios_select_folder(const char* folder_id);
 void pradio_ios_set_active_switch_folder(const char* folder_id);
 void pradio_ios_create_folder(const char* name);
+void pradio_ios_rename_folder(const char* folder_id, const char* new_name);
+void pradio_ios_delete_folder(const char* folder_id);
 void pradio_ios_add_custom_station(const char* name, const char* url, const char* folder_id);
+void pradio_ios_edit_station(const char* station_id, const char* name, const char* stream_url);
+void pradio_ios_move_station_in_folder(const char* folder_id, const char* station_id, int delta);
 void pradio_ios_save_directory_station(int result_index, const char* folder_id);
 void pradio_ios_remove_station_from_folder(const char* station_id, const char* folder_id);
+
+// Alarms, scheduled recordings, and recordings library actions.
+void pradio_ios_add_alarm(const char* label, const char* station_id, int hour, int minute,
+                          unsigned int weekdays_mask, int fade_in_sec, int snooze_minutes);
+void pradio_ios_toggle_alarm(const char* alarm_id, int enabled);
+void pradio_ios_delete_alarm(const char* alarm_id);
+void pradio_ios_snooze_alarm(void);
+void pradio_ios_dismiss_alarm(void);
+void pradio_ios_add_scheduled_recording(const char* label, const char* station_id, int hour,
+                                        int minute, int duration_sec, unsigned int weekdays_mask);
+void pradio_ios_toggle_scheduled_recording(const char* id, int enabled);
+void pradio_ios_delete_scheduled_recording(const char* id);
+void pradio_ios_refresh_recordings(void);
+void pradio_ios_play_recording(const char* path, double speed);
+void pradio_ios_set_playback_speed(double speed);
+void pradio_ios_delete_recording(const char* path);
+
+// Full backup/restore (free export string with pradio_ios_free_string).
+char* pradio_ios_export_backup_json(void);
+int pradio_ios_import_backup_json(const char* backup_json);
 
 // Radio directory search actions.
 void pradio_ios_search_directory(const char* query, const char* tag, const char* country);

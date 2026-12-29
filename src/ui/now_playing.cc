@@ -251,6 +251,40 @@ public:
                     icons::timer(),
                     40.0f,
                     16.0f),
+        copy_info_btn_(queue,
+                       app::req::CopyCurrentTrackInfo{},
+                       "Copy Info",
+                       v.paints.button_bg,
+                       v.paints.button_hover,
+                       v.paints.text_primary,
+                       std::nullopt,
+                       40.0f,
+                       16.0f),
+        alarm_title_(v.active_alarm_label.empty()
+                         ? std::string("Radio Alarm Ringing")
+                         : ("Alarm: " + v.active_alarm_label),
+                     metrics::kFontHeadline,
+                     v.paints.on_accent,
+                     true,
+                     true),
+        alarm_snooze_btn_(queue,
+                          app::req::SnoozeAlarm{},
+                          "Snooze (5m)",
+                          v.paints.card_bg,
+                          v.paints.button_hover,
+                          v.paints.text_primary,
+                          icons::timer(),
+                          36.0f,
+                          14.0f),
+        alarm_dismiss_btn_(queue,
+                           app::req::DismissAlarm{},
+                           "Dismiss Alarm",
+                           v.paints.danger,
+                           v.paints.danger,
+                           v.paints.on_accent,
+                           icons::stop(),
+                           36.0f,
+                           14.0f),
         recording_note_(v.recording_status,
                         metrics::kFontCaption,
                         v.recording_active ? v.paints.danger : v.paints.text_secondary,
@@ -488,7 +522,27 @@ public:
     chips_row_.items = {&codec_chip_, &unique_chip_};
     transport_row_.items = {&prev_btn_, &play_stop_btn_, &next_btn_, &shuffle_btn_,
                             &next_unique_btn_, &mute_btn_};
-    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_, &check_btn_, &record_btn_};
+    actions_row_.items = {&mark_heard_btn_, &pin_btn_, &announce_btn_, &identify_btn_,
+                          &check_btn_, &record_btn_, &copy_info_btn_};
+    alarm_banner_.setGap(8.0f);
+    skiff::scene::Spec alarm_spec;
+    alarm_spec.fillX = true;
+    alarm_spec.autoSize = skiff::scene::axes::kY;
+    alarm_spec.padding = {12.0f, 14.0f, 12.0f, 14.0f};
+    alarm_spec.cornerRadius = metrics::kCardRadius;
+    alarm_spec.background = v.paints.accent;
+    alarm_banner_.apply(alarm_spec);
+    alarm_btn_row_.setHorizontal();
+    alarm_btn_row_.setGap(8.0f);
+    alarm_btn_row_.fStack.wrap = true;
+    skiff::scene::Spec ab_spec;
+    ab_spec.fillX = true;
+    ab_spec.autoSize = skiff::scene::axes::kY;
+    alarm_btn_row_.apply(ab_spec);
+    alarm_btn_row_.items = {&alarm_snooze_btn_, &alarm_dismiss_btn_};
+    alarm_banner_.title = &alarm_title_;
+    alarm_banner_.buttons = &alarm_btn_row_;
+    alarm_ringing_ = v.alarm_ringing;
     vol_row_.mode = &vol_mode_btn_;
     vol_row_.down = &vol_down_btn_;
     vol_row_.up = &vol_up_btn_;
@@ -533,6 +587,7 @@ public:
   void forEachChild(auto&& f) {
     f(header_title_);
     f(status_chip_);
+    if (alarm_ringing_) f(alarm_banner_);
     f(hero_card_);
     if (util_card_.vol_slider) f(util_card_);
     f(history_card_);
@@ -698,6 +753,15 @@ private:
     }
   };
 
+  struct AlarmBanner : public skiff::nodes::Stack {
+    TextLabel* title = nullptr;
+    ButtonsRow* buttons = nullptr;
+    void forEachChild(auto&& f) {
+      if (title) f(*title);
+      if (buttons) f(*buttons);
+    }
+  };
+
   TextLabel header_title_;
   BadgeChip status_chip_;
   TextLabel station_name_;
@@ -719,6 +783,13 @@ private:
   ActionPill identify_btn_;
   ActionPill check_btn_;
   ActionPill record_btn_;
+  ActionPill copy_info_btn_;
+  TextLabel alarm_title_;
+  ActionPill alarm_snooze_btn_;
+  ActionPill alarm_dismiss_btn_;
+  ButtonsRow alarm_btn_row_;
+  AlarmBanner alarm_banner_;
+  bool alarm_ringing_ = false;
   TextLabel recording_note_;
   TextLabel translation_note_;
   TextLabel audio_id_note_;

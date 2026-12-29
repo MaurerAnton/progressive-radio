@@ -56,4 +56,9 @@ void set_background_playback_active(bool playing, std::string_view station_name,
   pradio_macos_update_now_playing(playing ? 1 : 0, station.c_str(), track.c_str());
 }
 
+[[nodiscard]] bool set_clipboard_text(std::string_view text) noexcept {
+  const std::string copy(text);
+  return SDL_SetClipboardText(copy.c_str());
+}
+
 }  // namespace pradio::platform

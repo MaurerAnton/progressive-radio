@@ -45,6 +45,8 @@ struct ViewState {
 
   bool show_new_folder_form = false;
   bool show_add_station_form = false;
+  bool show_rename_folder_form = false;
+  std::string editing_station_id;
   bool show_custom_sleep_form = false;
   bool show_custom_sleep_dialog = false;
   std::int32_t sleep_draft_hours = 0;
@@ -114,7 +116,19 @@ struct ViewState {
   std::string stream_translation;
   std::string translation_status;
   bool translation_in_flight = false;
-  std::string app_version = "0.8.0";
+  bool alarm_ringing = false;
+  std::string active_alarm_label;
+  std::int32_t alarm_draft_hour = 7;
+  std::int32_t alarm_draft_minute = 0;
+  std::uint32_t alarm_draft_weekdays = 0x3Eu;
+  std::int32_t sched_draft_hour = 20;
+  std::int32_t sched_draft_minute = 0;
+  std::int32_t sched_draft_duration_sec = 1800;
+  std::uint32_t sched_draft_weekdays = 0;
+  std::vector<RecordingInfo> recordings;
+  std::string playing_recording_path;
+  double recording_playback_speed = 1.0;
+  std::string app_version = "0.9.0";
   float viewport_width = 430.0f;
   float viewport_height = 860.0f;
 };

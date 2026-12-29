@@ -29,8 +29,11 @@ public:
       : queue_(queue),
         explore_box_("Search radio-browser.info (name, genre, city)..."),
         folder_box_("New folder name..."),
+        rename_folder_box_("Renamed folder name..."),
         custom_name_box_("Custom station name..."),
         custom_url_box_("https://stream.example.org/radio.mp3"),
+        edit_station_name_box_("Station name..."),
+        edit_station_url_box_("https://stream.example.org/radio.mp3"),
         llm_url_box_("LLM Base URL (e.g. https://api.openai.com/v1)"),
         llm_key_box_("API Key (stored locally, masked)"),
         llm_model_box_("Model ID (e.g. gpt-4o-mini / claude-3-5-haiku-latest)"),
@@ -65,8 +68,11 @@ public:
       const auto wt = make_widget_theme(v.paints);
       explore_box_.setTheme(wt);
       folder_box_.setTheme(wt);
+      rename_folder_box_.setTheme(wt);
       custom_name_box_.setTheme(wt);
       custom_url_box_.setTheme(wt);
+      edit_station_name_box_.setTheme(wt);
+      edit_station_url_box_.setTheme(wt);
       llm_url_box_.setTheme(wt);
       llm_key_box_.setTheme(wt);
       llm_model_box_.setTheme(wt);
@@ -182,7 +188,31 @@ public:
 
     const bool show_explore = (active_tab_ == NavTab::explore);
     const bool show_new_folder = (active_tab_ == NavTab::favorites && v.show_new_folder_form);
+    const bool show_rename_folder = (active_tab_ == NavTab::favorites && v.show_rename_folder_form);
     const bool show_add_station = (active_tab_ == NavTab::favorites && v.show_add_station_form);
+    const bool show_edit_station =
+        (active_tab_ == NavTab::favorites && !v.editing_station_id.empty());
+    if (show_rename_folder && !was_rename_folder_) {
+      for (const auto& f : v.library.folders) {
+        if (f.id == v.selected_folder_id) {
+          rename_folder_box_.setText(f.name);
+          break;
+        }
+      }
+    }
+    was_rename_folder_ = show_rename_folder;
+    if (show_edit_station && v.editing_station_id != editing_station_id_) {
+      editing_station_id_ = v.editing_station_id;
+      for (const auto& st : v.library.saved_stations) {
+        if (st.id == editing_station_id_) {
+          edit_station_name_box_.setText(st.name);
+          edit_station_url_box_.setText(st.stream_url);
+          break;
+        }
+      }
+    } else if (!show_edit_station) {
+      editing_station_id_.clear();
+    }
     const bool show_llm = (active_tab_ == NavTab::settings && settings_section_ == 2);
     const bool show_llama_path = show_llm;
     const bool show_audio_id = (active_tab_ == NavTab::settings && settings_section_ == 3);
@@ -191,14 +221,17 @@ public:
         show_tts && (v.settings.tts.backend == TtsBackendKind::remote_openai);
     const bool show_translation = (active_tab_ == NavTab::settings && settings_section_ == 6);
     const bool any_visible =
-        show_explore || show_new_folder || show_add_station ||
-        show_llm || show_audio_id || show_tts || show_translation;
+        show_explore || show_new_folder || show_rename_folder || show_add_station ||
+        show_edit_station || show_llm || show_audio_id || show_tts || show_translation;
     this->setVisible(any_visible);
 
     explore_box_.setVisible(show_explore);
     folder_box_.setVisible(show_new_folder);
+    rename_folder_box_.setVisible(show_rename_folder);
     custom_name_box_.setVisible(show_add_station);
     custom_url_box_.setVisible(show_add_station);
+    edit_station_name_box_.setVisible(show_edit_station);
+    edit_station_url_box_.setVisible(show_edit_station);
     llm_url_box_.setVisible(show_llm);
     llm_key_box_.setVisible(show_llm);
     llm_model_box_.setVisible(show_llm);
@@ -226,6 +259,8 @@ public:
                            : show_audio_id ? 5
                            : show_tts ? 6
                            : show_translation ? 7
+                           : show_rename_folder ? 8
+                           : show_edit_station ? 9
                            : 0;
     if (form_kind != last_form_kind_ || !action_btn_) {
       last_form_kind_ = form_kind;
@@ -362,6 +397,39 @@ public:
             icons::check(),
             38.0f,
             16.0f);
+      } else if (show_rename_folder) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              return app::Request{app::req::RenameFolder{
+                  .folder_id = selected_folder_,
+                  .new_name = rename_folder_box_.text(),
+              }};
+            },
+            "Save Folder Name",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
+      } else if (show_edit_station) {
+        action_btn_ = std::make_unique<ActionPill>(
+            queue_,
+            [this]() {
+              return app::Request{app::req::EditStation{
+                  .station_id = editing_station_id_,
+                  .name = edit_station_name_box_.text(),
+                  .stream_url = edit_station_url_box_.text(),
+              }};
+            },
+            "Save Station",
+            paints_.accent,
+            paints_.accent_hover,
+            paints_.on_accent,
+            icons::check(),
+            38.0f,
+            16.0f);
       } else {
         action_btn_.reset();
       }
@@ -371,8 +439,11 @@ public:
   void forEachChild(auto&& f) {
     if (explore_box_.fState.fVisible) f(explore_box_);
     if (folder_box_.fState.fVisible) f(folder_box_);
+    if (rename_folder_box_.fState.fVisible) f(rename_folder_box_);
     if (custom_name_box_.fState.fVisible) f(custom_name_box_);
     if (custom_url_box_.fState.fVisible) f(custom_url_box_);
+    if (edit_station_name_box_.fState.fVisible) f(edit_station_name_box_);
+    if (edit_station_url_box_.fState.fVisible) f(edit_station_url_box_);
     if (llm_url_box_.fState.fVisible) f(llm_url_box_);
     if (llm_key_box_.fState.fVisible) f(llm_key_box_);
     if (llm_model_box_.fState.fVisible) f(llm_model_box_);
@@ -402,6 +473,8 @@ private:
   NavTab active_tab_ = NavTab::now_playing;
   std::int32_t settings_section_ = 0;
   std::string selected_folder_ = "default";
+  bool was_rename_folder_ = false;
+  std::string editing_station_id_;
   std::string explore_tag_;
   std::string explore_country_;
   std::string explore_country_code_;
@@ -420,8 +493,11 @@ private:
 
   skiff::widgets::TextBox<> explore_box_;
   skiff::widgets::TextBox<> folder_box_;
+  skiff::widgets::TextBox<> rename_folder_box_;
   skiff::widgets::TextBox<> custom_name_box_;
   skiff::widgets::TextBox<> custom_url_box_;
+  skiff::widgets::TextBox<> edit_station_name_box_;
+  skiff::widgets::TextBox<> edit_station_url_box_;
   skiff::widgets::TextBox<> llm_url_box_;
   skiff::widgets::TextBox<> llm_key_box_;
   skiff::widgets::TextBox<> llm_model_box_;
@@ -666,6 +742,8 @@ private:
     std::string stream_translation;
     std::string translation_status;
     bool translation_in_flight = false;
+    bool alarm_ringing = false;
+    std::string active_alarm_label;
     AudioConfig audio;
     UniquenessMode uniqueness_mode = UniquenessMode::algorithmic;
     TranslationConfig translation;
@@ -682,6 +760,8 @@ private:
     std::string active_switch_folder_id;
     bool show_new_folder_form = false;
     bool show_add_station_form = false;
+    bool show_rename_folder_form = false;
+    std::string editing_station_id;
     PlaybackState playback_state = PlaybackState::stopped;
     std::string current_station_id;
     theme::Paints paints;
@@ -714,6 +794,20 @@ private:
   struct SettingsSnapshot {
     std::int32_t settings_section = 0;
     AppSettings settings;
+    std::optional<Station> current_station;
+    std::vector<AlarmItem> alarms;
+    std::vector<ScheduledRecordingItem> scheduled_recordings;
+    std::int32_t alarm_draft_hour = 7;
+    std::int32_t alarm_draft_minute = 0;
+    std::uint32_t alarm_draft_weekdays = 0x3Eu;
+    std::int32_t sched_draft_hour = 20;
+    std::int32_t sched_draft_minute = 0;
+    std::int32_t sched_draft_duration_sec = 1800;
+    std::uint32_t sched_draft_weekdays = 0;
+    std::vector<RecordingInfo> recordings;
+    std::string playing_recording_path;
+    double recording_playback_speed = 1.0;
+    PlaybackState playback_state = PlaybackState::stopped;
     bool audio_id_in_flight = false;
     bool translation_in_flight = false;
     std::string app_version;
@@ -758,6 +852,8 @@ private:
     s.stream_translation = v.stream_translation;
     s.translation_status = v.translation_status;
     s.translation_in_flight = v.translation_in_flight;
+    s.alarm_ringing = v.alarm_ringing;
+    s.active_alarm_label = v.active_alarm_label;
     s.audio = v.settings.audio;
     s.uniqueness_mode = v.settings.uniqueness.mode;
     s.translation = v.settings.translation;
@@ -774,6 +870,8 @@ private:
     s.active_switch_folder_id = v.settings.uniqueness.active_folder_id;
     s.show_new_folder_form = v.show_new_folder_form;
     s.show_add_station_form = v.show_add_station_form;
+    s.show_rename_folder_form = v.show_rename_folder_form;
+    s.editing_station_id = v.editing_station_id;
     s.playback_state = v.playback_state;
     s.current_station_id = v.current_station ? v.current_station->id : std::string{};
     s.paints = v.paints;
@@ -807,6 +905,20 @@ private:
     SettingsSnapshot s;
     s.settings_section = v.settings_section;
     s.settings = v.settings;
+    s.current_station = v.current_station;
+    s.alarms = v.library.alarms;
+    s.scheduled_recordings = v.library.scheduled_recordings;
+    s.alarm_draft_hour = v.alarm_draft_hour;
+    s.alarm_draft_minute = v.alarm_draft_minute;
+    s.alarm_draft_weekdays = v.alarm_draft_weekdays;
+    s.sched_draft_hour = v.sched_draft_hour;
+    s.sched_draft_minute = v.sched_draft_minute;
+    s.sched_draft_duration_sec = v.sched_draft_duration_sec;
+    s.sched_draft_weekdays = v.sched_draft_weekdays;
+    s.recordings = v.recordings;
+    s.playing_recording_path = v.playing_recording_path;
+    s.recording_playback_speed = v.recording_playback_speed;
+    s.playback_state = v.playback_state;
     s.audio_id_in_flight = v.audio_id_in_flight;
     s.translation_in_flight = v.translation_in_flight;
     s.app_version = v.app_version;

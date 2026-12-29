@@ -78,6 +78,17 @@ EM_JS(void, pradio_web_update_media_session, (int playing, const char* station, 
   navigator.mediaSession.playbackState = "playing";
 });
 
+EM_JS(int, pradio_web_set_clipboard, (const char* text), {
+  try {
+    const s = text ? UTF8ToString(text) : "";
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(s).catch(() => {});
+      return 1;
+    }
+  } catch (e) {}
+  return 0;
+});
+
 }  // namespace
 
 extern "C" EMSCRIPTEN_KEEPALIVE void pradio_web_push_media_command(int cmd) {
@@ -145,6 +156,15 @@ void set_background_playback_active(bool playing, std::string_view station_name,
   (void)playing;
   (void)station_name;
   (void)track_title;
+#endif
+}
+
+[[nodiscard]] bool set_clipboard_text(std::string_view text) noexcept {
+  const std::string copy(text);
+#if defined(__EMSCRIPTEN__)
+  return pradio_web_set_clipboard(copy.c_str()) != 0;
+#else
+  return SDL_SetClipboardText(copy.c_str());
 #endif
 }
 
