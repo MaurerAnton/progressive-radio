@@ -209,7 +209,21 @@ PRADIO_TEST(dsp_fx, agc_normalizes_quiet_and_loud_and_gates_silence) {
     proc.reset();
     auto silence = make_stereo_sine(440.0, 0.001, 48000 * 3);
     proc.process_interleaved_stereo(silence);
-    EXPECT_NEAR(proc.current_agc_gain_db(), 0.0, 0.5);
+    EXPECT_NEAR(proc.current_agc_gain_db(), 0.0, 0.25);
+  }
+
+  // Transition from normal audio (-16 dBFS) into a 3s silent pause must freeze
+  // AGC gain instead of pumping background noise up by +10 dB.
+  {
+    AudioFxProcessor proc;
+    proc.configure(cfg, 0.0, kSampleRate);
+    proc.reset();
+    auto normal = make_stereo_sine(440.0, 0.224, 48000 * 2);
+    proc.process_interleaved_stereo(normal);
+    const double gain_before_pause = proc.current_agc_gain_db();
+    auto pause = make_stereo_sine(440.0, 0.001, 48000 * 3);
+    proc.process_interleaved_stereo(pause);
+    EXPECT_NEAR(proc.current_agc_gain_db(), gain_before_pause, 1.0);
   }
 }
 

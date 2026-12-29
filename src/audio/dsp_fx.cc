@@ -248,7 +248,9 @@ class AudioFxProcessor {
     // 20 ms smoothing coefficient for per-station gain changes.
     const double gain_alpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.020 * sr));
 
-    // AGC constants: target -16 dBFS RMS, attack 150 ms, release 1200 ms.
+    // AGC constants: fast 15 ms gate prevents noise pumping during silence;
+    // slower 300 ms RMS envelope targets -16 dBFS (attack 150 ms, release 1200 ms).
+    const double agc_gate_alpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.015 * sr));
     const double agc_rms_alpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.300 * sr));
     const double agc_att_alpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.150 * sr));
     const double agc_rel_alpha = 1.0 - std::exp(-1.0 / std::max(1.0, 1.200 * sr));
@@ -303,21 +305,30 @@ class AudioFxProcessor {
         }
       }
 
-      // 3. AGC loudness normalization.
+      // 3. AGC loudness normalization with fast noise gate.
       if (do_agc) {
         const double power = 0.5 * (l * l + r * r);
-        agc_power_env_ += (power - agc_power_env_) * agc_rms_alpha;
-        const double rms = std::sqrt(std::max(0.0, agc_power_env_));
-        double desired_gain = agc_gain_;
-        if (rms > kAgcGateRms) {
-          desired_gain = std::clamp(kAgcTargetRms / rms, kAgcMinGain, kAgcMaxGain);
+        agc_gate_power_ += (power - agc_gate_power_) * agc_gate_alpha;
+        const double gate_rms = std::sqrt(std::max(0.0, agc_gate_power_));
+        if (gate_rms > kAgcGateRms) {
+          if (!agc_primed_) {
+            agc_power_env_ = agc_gate_power_;
+            agc_primed_ = true;
+          } else {
+            agc_power_env_ += (power - agc_power_env_) * agc_rms_alpha;
+          }
+          const double rms = std::sqrt(std::max(1e-12, agc_power_env_));
+          const double desired_gain =
+              std::clamp(kAgcTargetRms / rms, kAgcMinGain, kAgcMaxGain);
+          const double coeff = (desired_gain < agc_gain_) ? agc_att_alpha : agc_rel_alpha;
+          agc_gain_ += (desired_gain - agc_gain_) * coeff;
         }
-        const double coeff = (desired_gain < agc_gain_) ? agc_att_alpha : agc_rel_alpha;
-        agc_gain_ += (desired_gain - agc_gain_) * coeff;
         l *= agc_gain_;
         r *= agc_gain_;
       } else {
         agc_gain_ = 1.0;
+        agc_gate_power_ = 0.0;
+        agc_primed_ = false;
       }
 
       // 4. DRC / Night Mode compressor.
@@ -392,7 +403,9 @@ class AudioFxProcessor {
   void reset_state_locked() noexcept {
     for (auto& b : bands_) b.reset();
     current_station_gain_ = target_station_gain_;
-    agc_power_env_ = 0.15848931924611134 * 0.15848931924611134;
+    agc_gate_power_ = 0.0;
+    agc_power_env_ = 0.0;
+    agc_primed_ = false;
     agc_gain_ = 1.0;
     drc_env_ = 0.0;
     last_drc_reduction_db_ = 0.0;
@@ -424,7 +437,9 @@ class AudioFxProcessor {
   bool any_eq_active_ = false;
   double target_station_gain_ = 1.0;
   double current_station_gain_ = 1.0;
-  double agc_power_env_ = 0.0251188643150958;
+  double agc_gate_power_ = 0.0;
+  double agc_power_env_ = 0.0;
+  bool agc_primed_ = false;
   double agc_gain_ = 1.0;
   double drc_env_ = 0.0;
   double last_drc_reduction_db_ = 0.0;
