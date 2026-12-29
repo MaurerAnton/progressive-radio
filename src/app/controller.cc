@@ -936,7 +936,7 @@ private:
                     return;
                   }
                 }
-                if (const auto* st = find_station_by_id(m.station_id)) {
+                if (const auto* st = find_station(m.station_id)) {
                   start_station(*st, true, now_ms);
                 }
               },

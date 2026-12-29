@@ -1779,6 +1779,29 @@ class IosBridge {
     return 1;
   }
 
+  void play_recent_station(const char* station_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_ || station_id == nullptr) return;
+    const std::string sid(station_id);
+    for (const Station& st : library_.recent_stations) {
+      if (st.id == sid) {
+        start_station(st, true, now_epoch_ms());
+        return;
+      }
+    }
+    if (const Station* st = find_station(sid)) {
+      start_station(*st, true, now_epoch_ms());
+    }
+  }
+
+  void clear_recent_stations() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_) return;
+    library_.recent_stations.clear();
+    (void)config::save_library(library_);
+    show_toast("Cleared recently played stations");
+  }
+
  private:
   static knot::value decision_to_knot(const UniquenessDecision& d) {
     knot::value::object obj;
@@ -2380,29 +2403,6 @@ class IosBridge {
         !stream_worker_running_.load(std::memory_order_acquire)) {
       stream_translation_worker_.join();
     }
-  }
-
-  void play_recent_station(const char* station_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!initialized_ || station_id == nullptr) return;
-    const std::string sid(station_id);
-    for (const Station& st : library_.recent_stations) {
-      if (st.id == sid) {
-        start_station(st, true, now_epoch_ms());
-        return;
-      }
-    }
-    if (const Station* st = find_station_by_id(sid)) {
-      start_station(*st, true, now_epoch_ms());
-    }
-  }
-
-  void clear_recent_stations() {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!initialized_) return;
-    library_.recent_stations.clear();
-    (void)config::save_library(library_);
-    show_toast("Cleared recently played stations");
   }
 
   void start_station(const Station& st, bool manual, std::int64_t now_ms) {

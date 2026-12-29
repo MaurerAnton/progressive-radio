@@ -61,7 +61,7 @@ PRADIO_TEST(app_workflow, recent_stations_mru_dedup_cap_and_backup_roundtrip) {
   settings.audio.fx.eq_preset = EqPreset::vocal_radio;
   settings.audio.fx.loudness_normalization = true;
   settings.audio.fx.drc_mode = DrcMode::night_strong;
-  settings.audio.fx.station_gains_db["st-15"] = 4.5;
+  settings.audio.fx.station_gain_db["st-15"] = 4.5;
 
   const std::string backup_json = json::serialize_backup(settings, lib);
   const auto restored = json::parse_backup(backup_json);
@@ -71,7 +71,7 @@ PRADIO_TEST(app_workflow, recent_stations_mru_dedup_cap_and_backup_roundtrip) {
     EXPECT_EQ(restored->library.recent_stations.front().name, "Station 10 Renamed");
     EXPECT_EQ(restored->settings.audio.fx.eq_preset, EqPreset::vocal_radio);
     EXPECT_EQ(restored->settings.audio.fx.drc_mode, DrcMode::night_strong);
-    EXPECT_NEAR(restored->settings.audio.fx.station_gains_db.at("st-15"), 4.5, 1e-6);
+    EXPECT_NEAR(restored->settings.audio.fx.station_gain_db.at("st-15"), 4.5, 1e-6);
   }
 }
 
